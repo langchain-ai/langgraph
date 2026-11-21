@@ -1456,6 +1456,10 @@ class LazyAtomicCounter:
                     self._counter = itertools.count(0).__next__
         return self._counter()
 
+    def reset(self) -> None:
+        with LAZY_ATOMIC_COUNTER_LOCK:
+            self._counter = None
+
 
 def sanitize_untracked_values_in_send(
     packet: Send, channels: Mapping[str, BaseChannel]

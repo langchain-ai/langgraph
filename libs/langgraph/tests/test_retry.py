@@ -825,6 +825,55 @@ async def test_entrypoint_timeout_allows_pre_timeout_child_task_to_run():
     assert child_started.wait(timeout=1.0)
 
 
+def test_retry_reuses_completed_child_task():
+    recorded: list[str] = []
+    attempts = 0
+
+    class State(TypedDict):
+        value: str
+
+    @task()
+    def allocate() -> str:
+        value = f"id-{len(recorded)}"
+        recorded.append(value)
+        return value
+
+    def node(state: State) -> dict[str, str]:
+        nonlocal attempts
+        value = allocate().result()
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("retry")
+        interrupt(value)
+        return {"value": value}
+
+    graph = (
+        StateGraph(State)
+        .add_node(
+            "node",
+            node,
+            retry_policy=RetryPolicy(
+                max_attempts=2,
+                initial_interval=0,
+                jitter=False,
+                retry_on=RuntimeError,
+            ),
+        )
+        .add_edge(START, "node")
+        .add_edge("node", END)
+        .compile(checkpointer=InMemorySaver())
+    )
+    config = {"configurable": {"thread_id": "retry-completed-child-task"}}
+
+    paused = graph.invoke({"value": ""}, config)
+    assert recorded == ["id-0"]
+    assert paused["__interrupt__"][0].value == "id-0"
+
+    resumed = graph.invoke(Command(resume=True), config)
+    assert resumed["value"] == "id-0"
+    assert recorded == ["id-0"]
+
+
 @pytest.mark.anyio
 async def test_arun_with_retry_timeout_accepts_timedelta():
     class SlowProc:

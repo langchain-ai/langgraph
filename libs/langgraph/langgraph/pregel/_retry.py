@@ -45,7 +45,6 @@ from langgraph.errors import (
     NodeTimeoutError,
     ParentCommand,
 )
-from langgraph.pregel._algo import LazyAtomicCounter
 from langgraph.pregel.protocol import StreamProtocol
 from langgraph.runtime import ExecutionInfo, Runtime
 from langgraph.types import Command, PregelExecutableTask, RetryPolicy, TimeoutPolicy
@@ -573,21 +572,16 @@ def _checkpoint_ns_for_parent_command(ns: str) -> str:
     return NS_SEP.join(parts)
 
 
-def _reset_interrupt_counter(config: RunnableConfig) -> RunnableConfig:
-    # A retry reruns the node from its first line, so its interrupt() calls count
-    # from the first again to reuse the answers its task already has, rather than
-    # asking again under an id the next resume can't match.
+def _reset_task_counters(config: RunnableConfig) -> RunnableConfig:
+    # A retry reruns the node from its first line, so its task() and interrupt()
+    # calls count from the first again. This lets task() reuse completed child
+    # results and interrupt() reuse answers already associated with the task.
     scratchpad = config[CONF].get(CONFIG_KEY_SCRATCHPAD)
     if scratchpad is None:
         return config
-    return patch_configurable(
-        config,
-        {
-            CONFIG_KEY_SCRATCHPAD: replace(
-                scratchpad, interrupt_counter=LazyAtomicCounter()
-            )
-        },
-    )
+    scratchpad.call_counter.reset()
+    scratchpad.interrupt_counter.reset()
+    return config
 
 
 def run_with_retry(
@@ -700,7 +694,7 @@ def run_with_retry(
             )
             # signal subgraphs to resume (if available)
             config = patch_configurable(config, {CONFIG_KEY_RESUMING: True})
-            config = _reset_interrupt_counter(config)
+            config = _reset_task_counters(config)
 
 
 async def arun_with_retry(
@@ -849,7 +843,7 @@ async def arun_with_retry(
             )
             # signal subgraphs to resume (if available)
             config = patch_configurable(config, {CONFIG_KEY_RESUMING: True})
-            config = _reset_interrupt_counter(config)
+            config = _reset_task_counters(config)
 
 
 def _return_value(task: PregelExecutableTask) -> Any:
