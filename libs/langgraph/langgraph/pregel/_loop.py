@@ -225,14 +225,15 @@ class PregelLoop:
     _migrate_checkpoint: Callable[[Checkpoint], None] | None
     submit: Submit
     channels: Mapping[str, BaseChannel]
-    # Futures from `checkpointer.put_writes` calls that produced delta-channel
-    # writes. `_put_checkpoint` hands this list to the save it submits, which
-    # waits for them first, so a checkpoint never becomes durable before the
-    # writes that produced it. If a write or the previous save failed, the
-    # save fails too: a DeltaChannel is rebuilt from its writes along the
-    # parent chain, so a checkpoint saved past either gap reads back short
-    # for good. Initialised to `[]` in both sync and async `__enter__`;
-    # stays `None` only when no checkpointer.
+    # Futures from `checkpointer.put_writes` calls. `_put_checkpoint` hands
+    # this list to the save it submits, which waits for them first, so a
+    # checkpoint never becomes durable before the writes that produced it, and
+    # a run that stops after a checkpoint can tell which of its tasks finished
+    # from the writes saved on the checkpoint before it. If a write or the
+    # previous save failed, the save fails too: a DeltaChannel is rebuilt from
+    # its writes along the parent chain, so a checkpoint saved past either gap
+    # reads back short for good. Initialised to `[]` in both sync and async
+    # `__enter__`; stays `None` only when no checkpointer.
     _delta_write_futs: list[Any] | None = None
 
     # Same pattern as `_delta_write_futs` but for error-handler writes.
@@ -561,9 +562,7 @@ class PregelLoop:
                     writes_to_save,
                     task_id,
                 )
-            if self._delta_write_futs is not None and any(
-                isinstance(self.specs.get(c), DeltaChannel) for c, _ in writes_to_save
-            ):
+            if self._delta_write_futs is not None:
                 self._delta_write_futs.append(fut)
             # ERROR_SOURCE_NODE is only appended by commit() when the task
             # has an error handler (_should_route_to_error_handler), so this
