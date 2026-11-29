@@ -9,7 +9,7 @@ import threading
 import time
 import uuid
 from collections import Counter, defaultdict, deque
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from random import randrange
@@ -5396,6 +5396,115 @@ def test_multiple_interrupt_state_persistence(
     assert result["steps"] == ["step1", "step2"]
     state = app.get_state(config)
     assert state.values["steps"] == ["step1", "step2"]
+
+
+@pytest.mark.parametrize("durability", ["exit", "async", "sync"])
+def test_put_writes_keeps_writes_of_tasks_finishing_concurrently(
+    durability: Durability, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two tasks that finish together call `put_writes` on two worker threads.
+    Each one replaces `checkpoint_pending_writes` with a filtered copy and then
+    extends it, so neither may work from a copy made before the other's writes
+    were added."""
+
+    class State(TypedDict, total=False):
+        items: Annotated[list[str], operator.add]
+
+    barrier = threading.Barrier(2)
+    gate_open = threading.Event()
+    c_started = threading.Event()
+    committed = threading.Semaphore(0)
+    loops: list[PregelLoop] = []
+    runs: Counter[str] = Counter()
+    pending_after_commits: list[tuple[str, str, Any]] = []
+
+    class GatedList(list):
+        # Hold each worker thread that reads the list in `put_writes` until the
+        # other one has read it too. Without a lock both copies are made before
+        # either thread adds its writes, and one thread's writes get dropped;
+        # with one, the barrier times out and the threads take turns.
+        def __iter__(self) -> Iterator[Any]:
+            yield from super().__iter__()
+            if (
+                gate_open.is_set()
+                and threading.current_thread() is not threading.main_thread()
+            ):
+                try:
+                    barrier.wait(timeout=0.5)
+                except threading.BrokenBarrierError:
+                    pass
+
+    def get_pending(loop: PregelLoop) -> list:
+        return loop.__dict__["checkpoint_pending_writes"]
+
+    def set_pending(loop: PregelLoop, value: list) -> None:
+        loop.__dict__["checkpoint_pending_writes"] = GatedList(value)
+
+    monkeypatch.setattr(
+        PregelLoop,
+        "checkpoint_pending_writes",
+        property(get_pending, set_pending),
+        raising=False,
+    )
+    original_put_writes = PregelLoop.put_writes
+
+    def put_writes(self: PregelLoop, task_id: str, writes: Any, **kwargs: Any):
+        loops.append(self)
+        result = original_put_writes(self, task_id, writes, **kwargs)
+        if any(chan == "items" for chan, _ in writes):
+            committed.release()
+        return result
+
+    monkeypatch.setattr(PregelLoop, "put_writes", put_writes)
+
+    def a(state: State) -> State:
+        runs["a"] += 1
+        # `c` is submitted after `a` and `b`, so once it runs, both of their
+        # futures are registered and they commit on their worker threads
+        assert c_started.wait(5)
+        return {"items": ["a"]}
+
+    def b(state: State) -> State:
+        runs["b"] += 1
+        assert c_started.wait(5)
+        return {"items": ["b"]}
+
+    def c(state: State) -> State:
+        runs["c"] += 1
+        if runs["c"] > 1:
+            return {"items": ["c"]}
+        c_started.set()
+        assert committed.acquire(timeout=5)
+        assert committed.acquire(timeout=5)
+        gate_open.clear()
+        pending_after_commits.extend(get_pending(loops[-1]))
+        raise ValueError("c failed")
+
+    builder = StateGraph(State)
+    for name, node in (("a", a), ("b", b), ("c", c)):
+        builder.add_node(name, node)
+        builder.add_edge(START, name)
+    graph = builder.compile(checkpointer=InMemorySaver())
+    config = {"configurable": {"thread_id": "1"}}
+
+    gate_open.set()
+    with pytest.raises(ValueError, match="c failed"):
+        graph.invoke({"items": []}, config, durability=durability)
+
+    assert sorted(v for _, chan, v in pending_after_commits if chan == "items") == [
+        ["a"],
+        ["b"],
+    ]
+    saved = graph.checkpointer.get_tuple(config)
+    assert sorted(v for _, chan, v in saved.pending_writes if chan == "items") == [
+        ["a"],
+        ["b"],
+    ]
+    # resuming runs only the failed task and keeps both writes
+    monkeypatch.undo()
+    result = graph.invoke(None, config, durability=durability)
+    assert sorted(result["items"]) == ["a", "b", "c"]
+    assert runs == {"a": 1, "b": 1, "c": 2}
 
 
 def test_concurrent_execution_thread_safety():

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import binascii
 import concurrent.futures
+import threading
 from collections import defaultdict, deque
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import (
@@ -273,6 +274,7 @@ class PregelLoop:
     _reapplied_task_ids: set[str]
     # Tasks that wrote during this run, the only ones exit mode saves at exit.
     _written_task_ids: set[str]
+    _pending_writes_lock: threading.Lock
     # A checkpoint addressed by `checkpoint_id` that the thread has moved past,
     # so it may already have children.
     _addressed_checkpoint_superseded: bool = False
@@ -430,6 +432,8 @@ class PregelLoop:
             else ()
         )
         self.prev_checkpoint_config = None
+        # tasks finish (and call `put_writes`) on worker threads
+        self._pending_writes_lock = threading.Lock()
         # Whether the run points this loop at a checkpoint: a truthy
         # `checkpoint_id`, this graph's `checkpoint_map` entry, or a replaying
         # parent. Every task config carries `checkpoint_id: None`, so a key
@@ -493,27 +497,35 @@ class PregelLoop:
         # Before the writes are saved, kept in `checkpoint_pending_writes` or
         # applied, so all of them hold the same message ids.
         ensure_message_ids(self.specs, writes)
-        if task_id == NULL_TASK_ID:
-            # writes for the null task are accumulated
+        # Sibling tasks finish on worker threads, so read the list and replace it
+        # as one step: otherwise a task can replace it with a copy made before
+        # another task's writes were added, dropping them. The new list is built
+        # first and assigned once, so a reader never sees it half-built.
+        with self._pending_writes_lock:
+            if task_id == NULL_TASK_ID:
+                # writes for the null task are accumulated
+                kept = [
+                    w
+                    for w in self.checkpoint_pending_writes
+                    if w[0] != task_id or w[1] not in WRITES_IDX_MAP
+                ]
+                # Savers key a regular write by its position in the list, and the
+                # special ones dropped above won't be there next time, so they go
+                # last: a resume saved ahead of an update would move it to a new
+                # slot once the list is saved again, and it would apply twice.
+                writes = sorted(writes, key=lambda w: w[0] in WRITES_IDX_MAP)
+                writes_to_save: WritesT = [
+                    w[1:] for w in kept if w[0] == task_id
+                ] + list(writes)
+            else:
+                # remove existing writes for this task
+                kept = [w for w in self.checkpoint_pending_writes if w[0] != task_id]
+                writes_to_save = writes
+            # save writes
             self.checkpoint_pending_writes = [
-                w
-                for w in self.checkpoint_pending_writes
-                if w[0] != task_id or w[1] not in WRITES_IDX_MAP
+                *kept,
+                *((task_id, c, v) for c, v in writes),
             ]
-            # Savers key a regular write by its position in the list, and the
-            # special ones dropped above won't be there next time, so they go
-            # last: a resume saved ahead of an update would move it to a new
-            # slot once the list is saved again, and it would apply twice.
-            writes = sorted(writes, key=lambda w: w[0] in WRITES_IDX_MAP)
-            writes_to_save: WritesT = [
-                w[1:] for w in self.checkpoint_pending_writes if w[0] == task_id
-            ] + list(writes)
-        else:
-            # remove existing writes for this task
-            self.checkpoint_pending_writes = [
-                w for w in self.checkpoint_pending_writes if w[0] != task_id
-            ]
-            writes_to_save = writes
 
         # check if any writes are to an UntrackedValue channel
         if self._has_untracked_channels:
@@ -530,8 +542,6 @@ class PregelLoop:
                 if not isinstance(self.specs.get(c), UntrackedValue)
             ]
 
-        # save writes
-        self.checkpoint_pending_writes.extend((task_id, c, v) for c, v in writes)
         if self.durability != "exit" and self.checkpointer_put_writes is not None:
             config = patch_configurable(
                 self.checkpoint_config,
