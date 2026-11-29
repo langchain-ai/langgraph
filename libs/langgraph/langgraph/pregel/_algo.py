@@ -317,8 +317,9 @@ def apply_writes(
     updated_channels: set[str] = set()
     for chan, vals in pending_writes_by_channel.items():
         if chan in channels:
-            if channels[chan].update(vals) and next_version is not None:
-                checkpoint["channel_versions"][chan] = next_version
+            if channels[chan].update(vals):
+                if next_version is not None:
+                    checkpoint["channel_versions"][chan] = next_version
                 # unavailable channels can't trigger tasks, so don't add them
                 if channels[chan].is_available():
                     updated_channels.add(chan)
@@ -327,8 +328,9 @@ def apply_writes(
     if bump_step:
         for chan in channels:
             if channels[chan].is_available() and chan not in updated_channels:
-                if channels[chan].update(EMPTY_SEQ) and next_version is not None:
-                    checkpoint["channel_versions"][chan] = next_version
+                if channels[chan].update(EMPTY_SEQ):
+                    if next_version is not None:
+                        checkpoint["channel_versions"][chan] = next_version
                     # unavailable channels can't trigger tasks, so don't add them
                     if channels[chan].is_available():
                         updated_channels.add(chan)
@@ -336,8 +338,9 @@ def apply_writes(
     # If this is (tentatively) the last superstep, notify all channels of finish
     if bump_step and updated_channels.isdisjoint(trigger_to_nodes):
         for chan in channels:
-            if channels[chan].finish() and next_version is not None:
-                checkpoint["channel_versions"][chan] = next_version
+            if channels[chan].finish():
+                if next_version is not None:
+                    checkpoint["channel_versions"][chan] = next_version
                 # unavailable channels can't trigger tasks, so don't add them
                 if channels[chan].is_available():
                     updated_channels.add(chan)

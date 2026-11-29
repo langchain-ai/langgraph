@@ -55,6 +55,7 @@ from syrupy import SnapshotAssertion
 from typing_extensions import NotRequired, TypedDict
 
 from langgraph._internal._constants import CONFIG_KEY_NODE_FINISHED, ERROR, PULL
+from langgraph.channels.any_value import AnyValue
 from langgraph.channels.binop import BinaryOperatorAggregate
 from langgraph.channels.delta import DeltaChannel
 from langgraph.channels.ephemeral_value import EphemeralValue
@@ -886,6 +887,62 @@ def test_invoke_checkpoint_two(
     checkpoint = sync_checkpointer.get({"configurable": {"thread_id": "2"}})
     assert checkpoint is not None
     assert checkpoint["channel_values"].get("total") == 5
+
+
+@pytest.mark.parametrize(
+    ("make_channel", "expected"),
+    [
+        pytest.param(lambda: LastValue(int), 7, id="last_value"),
+        pytest.param(lambda: AnyValue(int), 7, id="any_value"),
+        pytest.param(lambda: EphemeralValue(int), 7, id="ephemeral_value"),
+        pytest.param(lambda: Topic(int), [7], id="topic"),
+        pytest.param(lambda: Topic(int, accumulate=True), [1, 7], id="topic_acc"),
+    ],
+)
+@pytest.mark.parametrize("sibling", ["error", "interrupt"])
+def test_get_state_keeps_finished_task_writes_to_transient_channels(
+    sync_checkpointer: BaseCheckpointSaver,
+    make_channel: Any,
+    expected: Any,
+    sibling: str,
+) -> None:
+    """A live snapshot applies the writes of tasks that already finished in the
+    current step, even to channels that clear themselves on a step without
+    writes (e.g. EphemeralValue, AnyValue, non-accumulating Topic)."""
+
+    class State(TypedDict):
+        x: Annotated[int, make_channel()]
+
+    def succeed(state: State) -> dict:
+        return {"x": 7}
+
+    def other(state: State) -> dict:
+        if sibling == "interrupt":
+            interrupt("question")
+            return {}
+        raise ValueError("boom")
+
+    builder = StateGraph(State)
+    builder.add_node("succeed", succeed)
+    builder.add_node("other", other)
+    builder.add_edge(START, "succeed")
+    builder.add_edge(START, "other")
+    graph = builder.compile(checkpointer=sync_checkpointer)
+    config = {"configurable": {"thread_id": "1"}}
+
+    if sibling == "error":
+        with pytest.raises(ValueError, match="boom"):
+            graph.invoke({"x": 1}, config, durability="sync")
+    else:
+        graph.invoke({"x": 1}, config, durability="sync")
+
+    live = graph.get_state(config)
+    assert live.values == {"x": expected}
+    assert live.next == ("other",)
+    # reading a checkpoint by id shows the values at the start of its step
+    historical = graph.get_state(live.config)
+    assert historical.values["x"] in (1, [1])
+    assert set(historical.next) == {"other", "succeed"}
 
 
 def test_pending_writes_resume(

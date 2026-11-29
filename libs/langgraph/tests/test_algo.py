@@ -1,5 +1,11 @@
 from langgraph._internal._constants import PULL, PUSH
-from langgraph.pregel._algo import prepare_next_tasks, task_path_str
+from langgraph.channels.ephemeral_value import EphemeralValue
+from langgraph.pregel._algo import (
+    PregelTaskWrites,
+    apply_writes,
+    prepare_next_tasks,
+    task_path_str,
+)
 from langgraph.pregel._checkpoint import channels_from_checkpoint, empty_checkpoint
 
 
@@ -65,3 +71,48 @@ def test_tuple_str() -> None:
         f"~{PUSH}, ~{PUSH}, 0000000002, 0000000001",
         f"~{PUSH}, ~{PUSH}, ~{PUSH}, 0000000002, 0000000001, 0000000003",
     ]
+
+
+def test_apply_writes_without_next_version_tracks_updated_channels() -> None:
+    # get_next_version=None is how state snapshots replay finished task writes;
+    # the written channel must count as updated so the "no writes this step"
+    # pass doesn't clear it, while checkpoint versions stay untouched.
+    checkpoint = empty_checkpoint()
+    channels = {"x": EphemeralValue(int).from_checkpoint(None)}
+    channels["x"].key = "x"
+
+    updated = apply_writes(
+        checkpoint,
+        channels,
+        [PregelTaskWrites(("node",), "node", [("x", 7)], ["trigger"])],
+        None,
+        {},
+    )
+
+    assert updated == {"x"}
+    assert channels["x"].get() == 7
+    assert checkpoint["channel_versions"] == {}
+
+
+def test_apply_writes_without_next_version_still_clears_unwritten_channels() -> None:
+    checkpoint = empty_checkpoint()
+    channels = {
+        "x": EphemeralValue(int).from_checkpoint(None),
+        "y": EphemeralValue(int).from_checkpoint(3),
+    }
+    for key, chan in channels.items():
+        chan.key = key
+
+    updated = apply_writes(
+        checkpoint,
+        channels,
+        [PregelTaskWrites(("node",), "node", [("x", 7)], ["trigger"])],
+        None,
+        {},
+    )
+
+    # y was cleared, and an unavailable channel can't trigger anything
+    assert updated == {"x"}
+    assert channels["x"].get() == 7
+    assert not channels["y"].is_available()
+    assert checkpoint["channel_versions"] == {}
