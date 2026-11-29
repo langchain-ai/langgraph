@@ -860,6 +860,12 @@ class Pregel(
             checkpointer = self._apply_checkpointer_allowlist(checkpointer)
         return checkpointer
 
+    def _merge_bound_config(self, config: RunnableConfig) -> RunnableConfig:
+        """Merge the config bound with `with_config` under a state method's
+        config, before the method reads its `configurable` keys: the call's
+        keys take precedence over the bound ones."""
+        return merge_configs(self.config, config) if self.config else config
+
     def _state_checkpointer(self, config: RunnableConfig) -> BaseCheckpointSaver:
         checkpointer = self._resolve_checkpointer(ensure_config(config))
         if not isinstance(checkpointer, BaseCheckpointSaver):
@@ -1480,13 +1486,13 @@ class Pregel(
         self, config: RunnableConfig, *, subgraphs: bool = False
     ) -> StateSnapshot:
         """Get the current state of the graph."""
+        config = self._merge_bound_config(config)
         checkpointer = self._state_checkpointer(config)
 
         if subgraph := self._subgraph_for_namespace(config, checkpointer):
             pregel, subgraph_config = subgraph
             return pregel.get_state(subgraph_config, subgraphs=subgraphs)
 
-        config = merge_configs(self.config, config) if self.config else config
         config = self._own_checkpoint_config(config)
         thread_id = config[CONF][CONFIG_KEY_THREAD_ID]
         if not isinstance(thread_id, str):
@@ -1505,13 +1511,13 @@ class Pregel(
         self, config: RunnableConfig, *, subgraphs: bool = False
     ) -> StateSnapshot:
         """Get the current state of the graph."""
+        config = self._merge_bound_config(config)
         checkpointer = self._state_checkpointer(config)
 
         if subgraph := self._subgraph_for_namespace(config, checkpointer):
             pregel, subgraph_config = subgraph
             return await pregel.aget_state(subgraph_config, subgraphs=subgraphs)
 
-        config = merge_configs(self.config, config) if self.config else config
         config = self._own_checkpoint_config(config)
         thread_id = config[CONF][CONFIG_KEY_THREAD_ID]
         if not isinstance(thread_id, str):
@@ -1535,7 +1541,7 @@ class Pregel(
         limit: int | None = None,
     ) -> Iterator[StateSnapshot]:
         """Get the history of the state of the graph."""
-        config = ensure_config(config)
+        config = ensure_config(self.config, config)
         checkpointer = self._state_checkpointer(config)
 
         if subgraph := self._subgraph_for_namespace(config, checkpointer):
@@ -1546,7 +1552,6 @@ class Pregel(
             return
 
         config = merge_configs(
-            self.config,
             config,
             {
                 CONF: {
@@ -1575,7 +1580,7 @@ class Pregel(
         limit: int | None = None,
     ) -> AsyncIterator[StateSnapshot]:
         """Asynchronously get the history of the state of the graph."""
-        config = ensure_config(config)
+        config = ensure_config(self.config, config)
         checkpointer = self._state_checkpointer(config)
 
         if subgraph := self._subgraph_for_namespace(config, checkpointer):
@@ -1587,7 +1592,6 @@ class Pregel(
             return
 
         config = merge_configs(
-            self.config,
             config,
             {
                 CONF: {
@@ -1652,6 +1656,7 @@ class Pregel(
             RunnableConfig: The updated config.
         """
 
+        config = self._merge_bound_config(config)
         checkpointer = self._state_checkpointer(config)
 
         if len(supersteps) == 0:
@@ -2155,6 +2160,7 @@ class Pregel(
             RunnableConfig: The updated config.
         """
 
+        config = self._merge_bound_config(config)
         checkpointer = self._state_checkpointer(config)
 
         if len(supersteps) == 0:

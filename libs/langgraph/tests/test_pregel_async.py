@@ -9757,6 +9757,68 @@ async def test_supersteps_populate_task_results(
     assert bulk_double_result == ref_double_result == {"num": 2, "text": "oneone"}
 
 
+async def test_state_methods_use_bound_config(
+    async_checkpointer: BaseCheckpointSaver,
+) -> None:
+    class State(TypedDict):
+        value: Annotated[list[str], operator.add]
+
+    async def node(state: State) -> dict:
+        return {"value": ["node"]}
+
+    builder = StateGraph(State)
+    builder.add_node("node", node)
+    builder.add_edge(START, "node")
+    graph = builder.compile(checkpointer=async_checkpointer)
+    bound = graph.with_config(configurable={"thread_id": "bound"})
+    other = {"configurable": {"thread_id": "other"}}
+
+    await bound.ainvoke({"value": ["input"]})
+    await graph.ainvoke({"value": ["other-input"]}, other)
+
+    # reads take the thread from the bound config
+    assert (await bound.aget_state({})).values == {"value": ["input", "node"]}
+    history = [s async for s in bound.aget_state_history({})]
+    assert [s.config for s in history] == [
+        s.config
+        async for s in graph.aget_state_history(
+            {"configurable": {"thread_id": "bound"}}
+        )
+    ]
+    assert len(history) == 3
+
+    # so do updates
+    updated = await bound.aupdate_state({}, {"value": ["update"]})
+    assert updated["configurable"]["thread_id"] == "bound"
+    assert (
+        await graph.aget_state({"configurable": {"thread_id": "bound"}})
+    ).values == {"value": ["input", "node", "update"]}
+    updated = await bound.abulk_update_state(
+        {}, [[StateUpdate({"value": ["bulk"]}, "node")]]
+    )
+    assert updated["configurable"]["thread_id"] == "bound"
+    assert (await bound.aget_state({})).values == {
+        "value": ["input", "node", "update", "bulk"]
+    }
+
+    # an explicit thread in the call's config takes precedence
+    assert (await bound.aget_state(other)).values == {"value": ["other-input", "node"]}
+    assert len([s async for s in bound.aget_state_history(other)]) == 3
+    updated = await bound.aupdate_state(other, {"value": ["other-update"]})
+    assert updated["configurable"]["thread_id"] == "other"
+    assert (await graph.aget_state(other)).values == {
+        "value": ["other-input", "node", "other-update"]
+    }
+    assert (await bound.aget_state({})).values == {
+        "value": ["input", "node", "update", "bulk"]
+    }
+    # a checkpoint id in the call's config reads that checkpoint of the bound thread
+    first = history[-1].config["configurable"]["checkpoint_id"]
+    assert (
+        await bound.aget_state({"configurable": {"checkpoint_id": first}})
+    ).values == {"value": []}
+
+
 async def test_fork_does_not_apply_pending_writes(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:

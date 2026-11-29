@@ -9695,6 +9695,60 @@ def _graph_never_run() -> Any:
     )
 
 
+def test_state_methods_use_bound_config(
+    sync_checkpointer: BaseCheckpointSaver,
+) -> None:
+    class State(TypedDict):
+        value: Annotated[list[str], operator.add]
+
+    def node(state: State) -> dict:
+        return {"value": ["node"]}
+
+    builder = StateGraph(State)
+    builder.add_node("node", node)
+    builder.add_edge(START, "node")
+    graph = builder.compile(checkpointer=sync_checkpointer)
+    bound = graph.with_config(configurable={"thread_id": "bound"})
+    other = {"configurable": {"thread_id": "other"}}
+
+    bound.invoke({"value": ["input"]})
+    graph.invoke({"value": ["other-input"]}, other)
+
+    # reads take the thread from the bound config
+    assert bound.get_state({}).values == {"value": ["input", "node"]}
+    history = list(bound.get_state_history({}))
+    assert [s.config for s in history] == [
+        s.config
+        for s in graph.get_state_history({"configurable": {"thread_id": "bound"}})
+    ]
+    assert len(history) == 3
+
+    # so do updates
+    updated = bound.update_state({}, {"value": ["update"]})
+    assert updated["configurable"]["thread_id"] == "bound"
+    assert graph.get_state({"configurable": {"thread_id": "bound"}}).values == {
+        "value": ["input", "node", "update"]
+    }
+    updated = bound.bulk_update_state({}, [[StateUpdate({"value": ["bulk"]}, "node")]])
+    assert updated["configurable"]["thread_id"] == "bound"
+    assert bound.get_state({}).values == {"value": ["input", "node", "update", "bulk"]}
+
+    # an explicit thread in the call's config takes precedence
+    assert bound.get_state(other).values == {"value": ["other-input", "node"]}
+    assert len(list(bound.get_state_history(other))) == 3
+    updated = bound.update_state(other, {"value": ["other-update"]})
+    assert updated["configurable"]["thread_id"] == "other"
+    assert graph.get_state(other).values == {
+        "value": ["other-input", "node", "other-update"]
+    }
+    assert bound.get_state({}).values == {"value": ["input", "node", "update", "bulk"]}
+    # a checkpoint id in the call's config reads that checkpoint of the bound thread
+    first = history[-1].config["configurable"]["checkpoint_id"]
+    assert bound.get_state({"configurable": {"checkpoint_id": first}}).values == {
+        "value": []
+    }
+
+
 def test_update_state_on_a_thread_seeded_by_updates_applies_as_input() -> None:
     graph = _graph_never_run()
     config = {"configurable": {"thread_id": "t"}}
