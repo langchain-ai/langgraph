@@ -1328,9 +1328,14 @@ class Pregel(
                 if tid in next_tasks:
                     next_tasks[tid].writes.extend(status.output)
             if tasks := [t for t in next_tasks.values() if t.writes]:
-                apply_writes(
-                    saved.checkpoint, channels, tasks, None, self.trigger_to_nodes
-                )
+                try:
+                    apply_writes(
+                        saved.checkpoint, channels, tasks, None, self.trigger_to_nodes
+                    )
+                except InvalidUpdateError as exc:
+                    raise _pending_writes_error(
+                        exc, [t.name for t in tasks], saved.checkpoint["id"]
+                    ) from exc
         tasks_with_writes = tasks_w_writes(
             next_tasks.values(),
             saved.pending_writes,
@@ -1453,9 +1458,14 @@ class Pregel(
                 if tid in next_tasks:
                     next_tasks[tid].writes.extend(status.output)
             if tasks := [t for t in next_tasks.values() if t.writes]:
-                apply_writes(
-                    saved.checkpoint, channels, tasks, None, self.trigger_to_nodes
-                )
+                try:
+                    apply_writes(
+                        saved.checkpoint, channels, tasks, None, self.trigger_to_nodes
+                    )
+                except InvalidUpdateError as exc:
+                    raise _pending_writes_error(
+                        exc, [t.name for t in tasks], saved.checkpoint["id"]
+                    ) from exc
 
         tasks_with_writes = tasks_w_writes(
             next_tasks.values(),
@@ -4378,6 +4388,23 @@ async def _astore_or_fork_delta_writes(
                 task_id,
                 **(_task_path_kwarg(checkpointer.aput_writes, task) if task else {}),
             )
+
+
+def _pending_writes_error(
+    exc: InvalidUpdateError, task_names: Sequence[str], checkpoint_id: str
+) -> InvalidUpdateError:
+    """Add recovery guidance to an error raised while applying saved writes."""
+    names = ", ".join(sorted(set(task_names)))
+    return InvalidUpdateError(
+        f"{exc}\n"
+        f"The pending writes saved by tasks ({names}) on checkpoint "
+        f"{checkpoint_id!r} cannot be applied, so the current state of this "
+        "thread cannot be built. To inspect that checkpoint, pass its "
+        "`checkpoint_id` in the config to `get_state`. To recover the thread, "
+        "call `update_state(config, values, as_node=...)`, choosing `as_node` for "
+        "the intended continuation: the values are recorded as that node's output "
+        "instead of replaying the failed parallel step."
+    )
 
 
 def _update_task_id(checkpoint_id: str, i: int) -> str:

@@ -9975,3 +9975,50 @@ async def test_delta_channel_async_write_ordering() -> None:
 
     state = await graph.aget_state(config)
     assert len(state.values["messages"]) == 6  # 3 human + 3 AI
+
+
+def test_get_state_with_conflicting_pending_writes_explains_recovery(
+    sync_checkpointer: BaseCheckpointSaver,
+) -> None:
+    class State(TypedDict):
+        x: int
+
+    builder = StateGraph(State)
+    builder.add_node("a", lambda _: {"x": 1})
+    builder.add_node("b", lambda _: {"x": 2})
+    builder.add_edge(START, "a")
+    builder.add_edge(START, "b")
+    graph = builder.compile(checkpointer=sync_checkpointer)
+    config = {"configurable": {"thread_id": "1"}}
+
+    with pytest.raises(InvalidUpdateError):
+        graph.invoke({"x": 0}, config)
+    saved = sync_checkpointer.get_tuple(config)
+    assert sorted(w[2] for w in saved.pending_writes if w[1] == "x") == [1, 2]
+    checkpoint_id = saved.checkpoint["id"]
+
+    with pytest.raises(InvalidUpdateError) as exc_info:
+        graph.get_state(config)
+    message = str(exc_info.value)
+    assert "Can receive only one value per step" in message
+    assert "(a, b)" in message
+    assert repr(checkpoint_id) in message
+    assert "`checkpoint_id`" in message
+    assert "`update_state(config, values, as_node=...)`" in message
+    assert "instead of replaying the failed parallel step" in message
+    assert isinstance(exc_info.value.__cause__, InvalidUpdateError)
+
+    historical = graph.get_state(
+        {"configurable": {"thread_id": "1", "checkpoint_id": checkpoint_id}}
+    )
+    assert historical.values == {"x": 0}
+    assert historical.next == ("a", "b")
+
+    graph.update_state(config, {"x": 3}, as_node="a")
+    state = graph.get_state(config)
+    assert state.values == {"x": 3}
+    assert state.next == ()
+    assert graph.invoke(None, config) == {"x": 3}
+    history = list(graph.get_state_history(config))
+    assert history[1].config["configurable"]["checkpoint_id"] == checkpoint_id
+    assert sync_checkpointer.get_tuple(history[1].config).pending_writes

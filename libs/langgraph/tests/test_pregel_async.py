@@ -9916,3 +9916,50 @@ async def test_node_error_handler_handles_subgraph_internal_failure_async() -> N
     assert result["foo"] == "handled_async_subgraph"
     assert captured["from_node_name"] == "subgraph_node"
     assert isinstance(captured["from_node_error"], BaseException)
+
+
+async def test_aget_state_with_conflicting_pending_writes_explains_recovery(
+    async_checkpointer: BaseCheckpointSaver,
+) -> None:
+    class State(TypedDict):
+        x: int
+
+    builder = StateGraph(State)
+    builder.add_node("a", lambda _: {"x": 1})
+    builder.add_node("b", lambda _: {"x": 2})
+    builder.add_edge(START, "a")
+    builder.add_edge(START, "b")
+    graph = builder.compile(checkpointer=async_checkpointer)
+    config = {"configurable": {"thread_id": "1"}}
+
+    with pytest.raises(InvalidUpdateError):
+        await graph.ainvoke({"x": 0}, config)
+    saved = await async_checkpointer.aget_tuple(config)
+    assert sorted(w[2] for w in saved.pending_writes if w[1] == "x") == [1, 2]
+    checkpoint_id = saved.checkpoint["id"]
+
+    with pytest.raises(InvalidUpdateError) as exc_info:
+        await graph.aget_state(config)
+    message = str(exc_info.value)
+    assert "Can receive only one value per step" in message
+    assert "(a, b)" in message
+    assert repr(checkpoint_id) in message
+    assert "`checkpoint_id`" in message
+    assert "`update_state(config, values, as_node=...)`" in message
+    assert "instead of replaying the failed parallel step" in message
+    assert isinstance(exc_info.value.__cause__, InvalidUpdateError)
+
+    historical = await graph.aget_state(
+        {"configurable": {"thread_id": "1", "checkpoint_id": checkpoint_id}}
+    )
+    assert historical.values == {"x": 0}
+    assert historical.next == ("a", "b")
+
+    await graph.aupdate_state(config, {"x": 3}, as_node="a")
+    state = await graph.aget_state(config)
+    assert state.values == {"x": 3}
+    assert state.next == ()
+    assert await graph.ainvoke(None, config) == {"x": 3}
+    history = [s async for s in graph.aget_state_history(config)]
+    assert history[1].config["configurable"]["checkpoint_id"] == checkpoint_id
+    assert (await async_checkpointer.aget_tuple(history[1].config)).pending_writes
