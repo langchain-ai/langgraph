@@ -1,6 +1,7 @@
 import asyncio
 import os
 import tempfile
+import threading
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Generator, Iterable
 from contextlib import asynccontextmanager
@@ -809,3 +810,97 @@ async def test_sync_methods_reject_invalid_namespace_labels(
 
     item = await store.aget(("foo", "bar"), "key")
     assert item is not None and item.value == {"original": True}
+
+
+async def test_failed_batch_rolls_back_earlier_operations() -> None:
+    namespace = ("ns",)
+    unrefreshed = "2999-01-01 00:00:00"
+    ttl = {"default_ttl": 60, "refresh_on_read": True}
+    async with AsyncSqliteStore.from_conn_string(":memory:", ttl=ttl) as store:
+        await store.setup()
+        await store.aput(namespace, "a", {"v": 1})
+        await store.conn.execute("UPDATE store SET expires_at = ?", (unrefreshed,))
+
+        # The GetOp refreshes the TTL of "a" before the PutOp fails to serialize.
+        with pytest.raises(TypeError):
+            await store.abatch(
+                [
+                    GetOp(namespace, "a", refresh_ttl=True),
+                    PutOp(namespace, "b", {"v": object()}),
+                ]
+            )
+
+        assert not store.conn.in_transaction
+        async with store.conn.execute("SELECT key, expires_at FROM store") as cur:
+            assert await cur.fetchall() == [("a", unrefreshed)]
+
+        await store.abatch(
+            [GetOp(namespace, "a", refresh_ttl=True), PutOp(namespace, "b", {"v": 2})]
+        )
+
+        async with store.conn.execute("SELECT key, expires_at FROM store") as cur:
+            rows = {key: expires_at for key, expires_at in await cur.fetchall()}
+        assert rows.keys() == {"a", "b"}
+        assert rows["a"] != unrefreshed
+
+
+async def test_cancelled_transaction_rolls_back() -> None:
+    async with AsyncSqliteStore.from_conn_string(":memory:") as store:
+        await store.setup()
+        written = asyncio.Event()
+
+        async def write_then_wait() -> None:
+            async with store._cursor() as cur:
+                await cur.execute(
+                    "INSERT INTO store (prefix, key, value) VALUES ('ns', 'a', '{}')"
+                )
+                written.set()
+                await asyncio.Event().wait()
+
+        task = asyncio.create_task(write_then_wait())
+        await written.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert not store.conn.in_transaction
+        assert await store.aget(("ns",), "a") is None
+        await store.aput(("ns",), "b", {"v": 1})
+        item = await store.aget(("ns",), "b")
+        assert item is not None and item.value == {"v": 1}
+
+
+@pytest.mark.parametrize("statement", ["BEGIN", "COMMIT"])
+async def test_cancelled_begin_or_commit_leaves_store_usable(statement: str) -> None:
+    """aiosqlite still runs a queued statement after the awaiting task is cancelled."""
+    async with AsyncSqliteStore.from_conn_string(":memory:") as store:
+        await store.setup()
+        loop = asyncio.get_running_loop()
+        reached = asyncio.Event()
+        release = threading.Event()
+
+        def hold(sql: str) -> None:  # runs on the aiosqlite worker thread
+            if sql == statement and not release.is_set():
+                loop.call_soon_threadsafe(reached.set)
+                release.wait(5)
+
+        await store.conn.set_trace_callback(hold)
+        task = asyncio.create_task(store.abatch([PutOp(("ns",), "a", {"v": 1})]))
+        try:
+            await asyncio.wait_for(reached.wait(), 5)
+            task.cancel()
+            for _ in range(5):  # let the task handle the cancellation
+                await asyncio.sleep(0)
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await store.conn.set_trace_callback(None)
+
+        assert not store.conn.in_transaction
+        # A cancelled BEGIN is rolled back; a cancelled COMMIT still completes.
+        item = await store.aget(("ns",), "a")
+        assert (item is not None) == (statement == "COMMIT")
+        await store.aput(("ns",), "b", {"v": 2})
+        item = await store.aget(("ns",), "b")
+        assert item is not None and item.value == {"v": 2}

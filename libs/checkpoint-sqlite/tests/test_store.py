@@ -1495,3 +1495,35 @@ def test_batch_allows_empty_search_prefix_and_listing_wildcards(
 
     assert [item.namespace for item in found] == [("foo", "bar")]
     assert listed == [("foo", "bar")]
+
+
+def test_failed_batch_rolls_back_earlier_operations() -> None:
+    namespace = ("ns",)
+    unrefreshed = "2999-01-01 00:00:00"
+    ttl = {"default_ttl": 60, "refresh_on_read": True}
+    with SqliteStore.from_conn_string(":memory:", ttl=ttl) as store:
+        store.setup()
+        store.put(namespace, "a", {"v": 1})
+        store.conn.execute("UPDATE store SET expires_at = ?", (unrefreshed,))
+
+        # The GetOp refreshes the TTL of "a" before the PutOp fails to serialize.
+        with pytest.raises(TypeError):
+            store.batch(
+                [
+                    GetOp(namespace, "a", refresh_ttl=True),
+                    PutOp(namespace, "b", {"v": object()}),
+                ]
+            )
+
+        assert not store.conn.in_transaction
+        assert store.conn.execute("SELECT key, expires_at FROM store").fetchall() == [
+            ("a", unrefreshed)
+        ]
+
+        store.batch(
+            [GetOp(namespace, "a", refresh_ttl=True), PutOp(namespace, "b", {"v": 2})]
+        )
+
+        rows = dict(store.conn.execute("SELECT key, expires_at FROM store").fetchall())
+        assert rows.keys() == {"a", "b"}
+        assert rows["a"] != unrefreshed

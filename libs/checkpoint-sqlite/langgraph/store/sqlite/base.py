@@ -1056,9 +1056,13 @@ class SqliteStore(BaseSqliteStore, BaseStore):
             cur = self.conn.cursor()
             try:
                 yield cur
-            finally:
                 if transaction:
                     self.conn.execute("COMMIT")
+            except BaseException:
+                if transaction and self.conn.in_transaction:
+                    self.conn.execute("ROLLBACK")
+                raise
+            finally:
                 cur.close()
 
     def setup(self) -> None:

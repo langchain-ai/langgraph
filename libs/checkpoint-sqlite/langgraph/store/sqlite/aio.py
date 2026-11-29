@@ -38,6 +38,35 @@ from langgraph.store.sqlite.base import (
 logger = logging.getLogger(__name__)
 
 
+async def _rollback_before_unlock(conn: aiosqlite.Connection) -> None:
+    """Roll back the open transaction, even if the caller is cancelled again.
+
+    aiosqlite runs statements in order on its worker thread, so the ROLLBACK runs
+    after any BEGIN or COMMIT that was still queued when the caller was cancelled.
+    The rollback runs in its own task and is awaited to completion so the store
+    lock is not released while it is still pending. Errors are logged rather than raised so the
+    caller's original exception propagates.
+    """
+
+    async def rollback() -> None:
+        try:
+            await conn.execute("ROLLBACK")
+        except aiosqlite.OperationalError as e:
+            # A queued COMMIT completed before the ROLLBACK ran.
+            if "no transaction is active" not in str(e):
+                raise
+
+    task = asyncio.ensure_future(rollback())
+    while not task.done():
+        try:
+            # asyncio.wait neither cancels the task nor raises its exception.
+            await asyncio.wait([task])
+        except asyncio.CancelledError:
+            continue
+    if not task.cancelled() and (exc := task.exception()) is not None:
+        logger.error("Failed to roll back store transaction", exc_info=exc)
+
+
 class AsyncSqliteStore(AsyncBatchedBaseStore, BaseSqliteStore):
     """Asynchronous SQLite-backed store with optional vector search.
 
@@ -235,15 +264,25 @@ class AsyncSqliteStore(AsyncBatchedBaseStore, BaseSqliteStore):
         if not self.is_setup:
             await self.setup()
         async with self.lock:
-            if transaction:
-                await self.conn.execute("BEGIN")
-
-            async with self.conn.cursor() as cur:
-                try:
+            began = False
+            try:
+                if transaction:
+                    # Mark the transaction as ours before awaiting: aiosqlite still
+                    # runs a queued BEGIN after the awaiting task is cancelled.
+                    began = True
+                    try:
+                        await self.conn.execute("BEGIN")
+                    except aiosqlite.Error:
+                        began = False  # BEGIN failed, so no transaction is ours
+                        raise
+                async with self.conn.cursor() as cur:
                     yield cur
-                finally:
-                    if transaction:
-                        await self.conn.execute("COMMIT")
+                if transaction:
+                    await self.conn.execute("COMMIT")
+            except BaseException:
+                if began:
+                    await _rollback_before_unlock(self.conn)
+                raise
 
     async def sweep_ttl(self) -> int:
         """Delete expired store items based on TTL.
