@@ -19,6 +19,8 @@ from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage, HumanMessage
 from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
 from langchain_core.runnables import RunnableConfig, RunnableLambda, RunnableParallel
+from langgraph.cache.memory import InMemoryCache
+from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.memory import InMemorySaver, MemorySaver
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from typing_extensions import TypedDict
@@ -33,6 +35,7 @@ from langgraph._internal._constants import (
     CONFIG_KEY_TASK_ID,
     CONFIG_KEY_THREAD_ID,
     CONFIG_KEY_TIMED_ATTEMPT_OBSERVER,
+    RETURN,
 )
 from langgraph._internal._runnable import RunnableCallable
 from langgraph._internal._timeout import coerce_timeout_policy
@@ -60,6 +63,7 @@ from langgraph.pregel._retry import (
 from langgraph.pregel.protocol import StreamProtocol
 from langgraph.runtime import DEFAULT_RUNTIME, ExecutionInfo, Runtime
 from langgraph.types import (
+    CachePolicy,
     Command,
     PregelExecutableTask,
     RetryPolicy,
@@ -2983,3 +2987,401 @@ async def test_pregel_user_raised_cancellederror_fails_run():
     with pytest.raises(NodeCancelledError) as excinfo:
         await graph.ainvoke({"vals": []})
     assert excinfo.value.node == "boom"
+
+
+def test_retried_node_reuses_results_of_completed_tasks(
+    sync_checkpointer: BaseCheckpointSaver,
+) -> None:
+    calls: list[str] = []
+    attempts = 0
+
+    @task
+    def allocate() -> str:
+        calls.append(f"id-{len(calls)}")
+        return calls[-1]
+
+    class State(TypedDict):
+        value: str
+
+    def node(state: State) -> State:
+        nonlocal attempts
+        allocated = allocate().result()
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("transient")
+        interrupt(allocated)
+        return {"value": allocated}
+
+    graph = (
+        StateGraph(State)
+        .add_node(
+            "node",
+            node,
+            retry_policy=RetryPolicy(
+                max_attempts=2, initial_interval=0, jitter=False, retry_on=RuntimeError
+            ),
+        )
+        .add_edge(START, "node")
+        .compile(checkpointer=sync_checkpointer)
+    )
+    config = {"configurable": {"thread_id": "1"}}
+
+    # the retry gets the result of the task the first attempt completed
+    paused = graph.invoke({"value": ""}, config)
+    assert [i.value for i in paused["__interrupt__"]] == ["id-0"]
+    assert calls == ["id-0"]
+
+    # and so does the resumed run
+    assert graph.invoke(Command(resume=True), config) == {"value": "id-0"}
+    assert calls == ["id-0"]
+    assert attempts == 3
+
+
+def test_retried_entrypoint_reuses_results_of_completed_tasks(
+    sync_checkpointer: BaseCheckpointSaver,
+) -> None:
+    calls: list[str] = []
+    attempts = 0
+
+    @task
+    def allocate() -> str:
+        calls.append(f"id-{len(calls)}")
+        return calls[-1]
+
+    @entrypoint(
+        checkpointer=sync_checkpointer,
+        retry_policy=RetryPolicy(
+            max_attempts=2, initial_interval=0, jitter=False, retry_on=RuntimeError
+        ),
+    )
+    def main(value: str) -> list[str]:
+        nonlocal attempts
+        allocated = [allocate().result(), allocate().result()]
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("transient")
+        return allocated
+
+    assert main.invoke("", {"configurable": {"thread_id": "1"}}) == ["id-0", "id-1"]
+    assert calls == ["id-0", "id-1"]
+    assert attempts == 2
+
+
+@pytest.mark.anyio
+async def test_async_retried_node_reuses_results_of_completed_tasks(
+    async_checkpointer: BaseCheckpointSaver,
+) -> None:
+    calls: list[str] = []
+    attempts = 0
+
+    @task
+    async def allocate() -> str:
+        calls.append(f"id-{len(calls)}")
+        return calls[-1]
+
+    class State(TypedDict):
+        value: str
+
+    async def node(state: State) -> State:
+        nonlocal attempts
+        allocated = await allocate()
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("transient")
+        interrupt(allocated)
+        return {"value": allocated}
+
+    graph = (
+        StateGraph(State)
+        .add_node(
+            "node",
+            node,
+            retry_policy=RetryPolicy(
+                max_attempts=2, initial_interval=0, jitter=False, retry_on=RuntimeError
+            ),
+        )
+        .add_edge(START, "node")
+        .compile(checkpointer=async_checkpointer)
+    )
+    config = {"configurable": {"thread_id": "1"}}
+
+    # the retry gets the result of the task the first attempt completed
+    paused = await graph.ainvoke({"value": ""}, config)
+    assert [i.value for i in paused["__interrupt__"]] == ["id-0"]
+    assert calls == ["id-0"]
+
+    # and so does the resumed run
+    assert await graph.ainvoke(Command(resume=True), config) == {"value": "id-0"}
+    assert calls == ["id-0"]
+    assert attempts == 3
+
+
+@pytest.mark.anyio
+async def test_async_retried_entrypoint_reuses_results_of_completed_tasks(
+    async_checkpointer: BaseCheckpointSaver,
+) -> None:
+    calls: list[str] = []
+    attempts = 0
+
+    @task
+    async def allocate() -> str:
+        calls.append(f"id-{len(calls)}")
+        return calls[-1]
+
+    @entrypoint(
+        checkpointer=async_checkpointer,
+        retry_policy=RetryPolicy(
+            max_attempts=2, initial_interval=0, jitter=False, retry_on=RuntimeError
+        ),
+    )
+    async def main(value: str) -> list[str]:
+        nonlocal attempts
+        allocated = [await allocate(), await allocate()]
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("transient")
+        return allocated
+
+    assert await main.ainvoke("", {"configurable": {"thread_id": "1"}}) == [
+        "id-0",
+        "id-1",
+    ]
+    assert calls == ["id-0", "id-1"]
+    assert attempts == 2
+
+
+def test_retried_entrypoint_reuses_task_call_still_running(
+    sync_checkpointer: BaseCheckpointSaver,
+) -> None:
+    child_started = threading.Event()
+    release_child = threading.Event()
+    child_runs = 0
+    attempts = 0
+
+    @task
+    def child() -> str:
+        nonlocal child_runs
+        child_runs += 1
+        run = child_runs
+        child_started.set()
+        assert release_child.wait(5)
+        return f"child-{run}"
+
+    @entrypoint(
+        checkpointer=sync_checkpointer,
+        retry_policy=RetryPolicy(
+            max_attempts=2, initial_interval=0, jitter=False, retry_on=RuntimeError
+        ),
+    )
+    def main(value: str) -> str:
+        nonlocal attempts
+        attempts += 1
+        fut = child()
+        if attempts == 1:
+            # fail while the call is still running
+            assert child_started.wait(5)
+            raise RuntimeError("transient")
+        release_child.set()
+        return fut.result()
+
+    config = {"configurable": {"thread_id": "1"}}
+    assert main.invoke("", config) == "child-1"
+    assert child_runs == 1
+    assert attempts == 2
+    # the call's saved result is the one the entrypoint returned
+    saved_returns = [
+        value
+        for checkpoint in sync_checkpointer.list(config)
+        for _, channel, value in checkpoint.pending_writes or []
+        if channel == RETURN
+    ]
+    assert saved_returns == ["child-1"]
+
+
+def test_retried_entrypoint_reruns_task_call_that_failed(
+    sync_checkpointer: BaseCheckpointSaver,
+) -> None:
+    child_runs = 0
+    attempts = 0
+
+    @task(retry_policy=RetryPolicy(max_attempts=1))
+    def child() -> str:
+        nonlocal child_runs
+        child_runs += 1
+        if child_runs == 1:
+            raise RuntimeError("transient")
+        return "ok"
+
+    @entrypoint(
+        checkpointer=sync_checkpointer,
+        retry_policy=RetryPolicy(
+            max_attempts=2, initial_interval=0, jitter=False, retry_on=RuntimeError
+        ),
+    )
+    def main(value: str) -> str:
+        nonlocal attempts
+        attempts += 1
+        return child().result()
+
+    assert main.invoke("", {"configurable": {"thread_id": "1"}}) == "ok"
+    assert child_runs == 2
+    assert attempts == 2
+
+
+@pytest.mark.anyio
+async def test_async_retried_entrypoint_reuses_task_call_still_running(
+    async_checkpointer: BaseCheckpointSaver,
+) -> None:
+    child_started = asyncio.Event()
+    release_child = asyncio.Event()
+    child_runs = 0
+    attempts = 0
+
+    @task
+    async def child() -> str:
+        nonlocal child_runs
+        child_runs += 1
+        run = child_runs
+        child_started.set()
+        await asyncio.wait_for(release_child.wait(), 5)
+        return f"child-{run}"
+
+    @entrypoint(
+        checkpointer=async_checkpointer,
+        retry_policy=RetryPolicy(
+            max_attempts=2, initial_interval=0, jitter=False, retry_on=RuntimeError
+        ),
+    )
+    async def main(value: str) -> str:
+        nonlocal attempts
+        attempts += 1
+        fut = child()
+        if attempts == 1:
+            # fail while the call is still running
+            await asyncio.wait_for(child_started.wait(), 5)
+            raise RuntimeError("transient")
+        release_child.set()
+        return await fut
+
+    config = {"configurable": {"thread_id": "1"}}
+    assert await main.ainvoke("", config) == "child-1"
+    assert child_runs == 1
+    assert attempts == 2
+    # the call's saved result is the one the entrypoint returned
+    saved_returns = [
+        value
+        async for checkpoint in async_checkpointer.alist(config)
+        for _, channel, value in checkpoint.pending_writes or []
+        if channel == RETURN
+    ]
+    assert saved_returns == ["child-1"]
+
+
+@pytest.mark.anyio
+async def test_async_retried_entrypoint_reruns_task_call_that_failed(
+    async_checkpointer: BaseCheckpointSaver,
+) -> None:
+    child_runs = 0
+    attempts = 0
+
+    @task(retry_policy=RetryPolicy(max_attempts=1))
+    async def child() -> str:
+        nonlocal child_runs
+        child_runs += 1
+        if child_runs == 1:
+            raise RuntimeError("transient")
+        return "ok"
+
+    @entrypoint(
+        checkpointer=async_checkpointer,
+        retry_policy=RetryPolicy(
+            max_attempts=2, initial_interval=0, jitter=False, retry_on=RuntimeError
+        ),
+    )
+    async def main(value: str) -> str:
+        nonlocal attempts
+        attempts += 1
+        return await child()
+
+    assert await main.ainvoke("", {"configurable": {"thread_id": "1"}}) == "ok"
+    assert child_runs == 2
+    assert attempts == 2
+
+
+def test_retried_entrypoint_caches_task_call_still_running() -> None:
+    child_started = threading.Event()
+    release_child = threading.Event()
+    child_runs = 0
+    attempts = 0
+
+    @task(cache_policy=CachePolicy())
+    def child(value: int) -> int:
+        nonlocal child_runs
+        child_runs += 1
+        child_started.set()
+        assert release_child.wait(5)
+        return value
+
+    @entrypoint(
+        checkpointer=InMemorySaver(),
+        cache=InMemoryCache(),
+        retry_policy=RetryPolicy(
+            max_attempts=2, initial_interval=0, jitter=False, retry_on=RuntimeError
+        ),
+    )
+    def main(value: int) -> int:
+        nonlocal attempts
+        attempts += 1
+        fut = child(value)
+        if attempts == 1:
+            # fail while the call is still running
+            assert child_started.wait(5)
+            raise RuntimeError("transient")
+        release_child.set()
+        return fut.result()
+
+    assert main.invoke(1, {"configurable": {"thread_id": "1"}}) == 1
+    assert child_runs == 1
+    # the reused call's result was cached, so another thread doesn't run it
+    assert main.invoke(1, {"configurable": {"thread_id": "2"}}) == 1
+    assert child_runs == 1
+
+
+@pytest.mark.anyio
+async def test_async_retried_entrypoint_caches_task_call_still_running() -> None:
+    child_started = asyncio.Event()
+    release_child = asyncio.Event()
+    child_runs = 0
+    attempts = 0
+
+    @task(cache_policy=CachePolicy())
+    async def child(value: int) -> int:
+        nonlocal child_runs
+        child_runs += 1
+        child_started.set()
+        await asyncio.wait_for(release_child.wait(), 5)
+        return value
+
+    @entrypoint(
+        checkpointer=InMemorySaver(),
+        cache=InMemoryCache(),
+        retry_policy=RetryPolicy(
+            max_attempts=2, initial_interval=0, jitter=False, retry_on=RuntimeError
+        ),
+    )
+    async def main(value: int) -> int:
+        nonlocal attempts
+        attempts += 1
+        fut = child(value)
+        if attempts == 1:
+            # fail while the call is still running
+            await asyncio.wait_for(child_started.wait(), 5)
+            raise RuntimeError("transient")
+        release_child.set()
+        return await fut
+
+    assert await main.ainvoke(1, {"configurable": {"thread_id": "1"}}) == 1
+    assert child_runs == 1
+    # the reused call's result was cached, so another thread doesn't run it
+    assert await main.ainvoke(1, {"configurable": {"thread_id": "2"}}) == 1
+    assert child_runs == 1

@@ -40,6 +40,7 @@ from langgraph._internal._constants import (
 from langgraph._internal._future import chain_future, run_coroutine_threadsafe
 from langgraph._internal._scratchpad import PregelScratchpad
 from langgraph._internal._typing import MISSING
+from langgraph.config import get_config
 from langgraph.constants import TAG_HIDDEN
 from langgraph.errors import GraphBubbleUp, GraphInterrupt, is_invalid_resume
 from langgraph.pregel._algo import Call
@@ -712,6 +713,18 @@ def _panic_or_proceed(
         raise timeout_exc_cls("Timed out")
 
 
+def _reusable_future(futures: FuturesDict[F, Any], task_id: str) -> F | None:
+    """The future of a call made by an earlier attempt of a retried task, if it
+    is still running or succeeded. A failed or cancelled call runs again."""
+    for fut, task in list(futures.items()):
+        if task is None or task.id != task_id:
+            continue
+        if fut.done() and (fut.cancelled() or fut.exception() is not None):
+            continue
+        return fut
+    return None
+
+
 def _call(
     task: weakref.ref[PregelExecutableTask],
     func: Callable[[Any], Awaitable[Any] | Any],
@@ -732,7 +745,8 @@ def _call(
 
     fut: concurrent.futures.Future | None = None
     # schedule PUSH tasks, collect futures
-    scratchpad: PregelScratchpad = task().config[CONF][CONFIG_KEY_SCRATCHPAD]  # type: ignore[union-attr]
+    # read the scratchpad of the running attempt, which a retry replaces
+    scratchpad: PregelScratchpad = get_config()[CONF][CONFIG_KEY_SCRATCHPAD]
     # schedule the next task, if the callback returns one
     if next_task := schedule_task(
         task(),  # type: ignore[arg-type]
@@ -746,14 +760,7 @@ def _call(
             timeout=timeout,
         ),
     ):
-        if fut := next(
-            (
-                f
-                for f, t in list(futures().items())  # type: ignore[union-attr]
-                if t is not None and t == next_task.id
-            ),
-            None,
-        ):
+        if fut := _reusable_future(futures(), next_task.id):  # type: ignore[arg-type]
             # if the parent task was retried,
             # the next task might already be running
             pass
@@ -840,6 +847,8 @@ def _acall(
             task,
             func,
             input,
+            # the scratchpad of the running attempt, which a retry replaces
+            scratchpad=get_config()[CONF][CONFIG_KEY_SCRATCHPAD],
             retry_policy=retry_policy,
             cache_policy=cache_policy,
             timeout=timeout,
@@ -862,6 +871,7 @@ async def _acall_impl(
     func: Callable[[Any], Awaitable[Any] | Any],
     input: Any,
     *,
+    scratchpad: PregelScratchpad,
     retry_policy: Sequence[RetryPolicy] | None = None,
     cache_policy: CachePolicy | None = None,
     timeout: TimeoutPolicy | None = None,
@@ -879,7 +889,6 @@ async def _acall_impl(
     try:
         fut: asyncio.Future | None = None
         # schedule PUSH tasks, collect futures
-        scratchpad: PregelScratchpad = task().config[CONF][CONFIG_KEY_SCRATCHPAD]  # type: ignore[union-attr]
         # schedule the next task, if the callback returns one
         if next_task := await schedule_task(
             task(),  # type: ignore[arg-type]
@@ -893,14 +902,7 @@ async def _acall_impl(
                 timeout=timeout,
             ),
         ):
-            if fut := next(
-                (
-                    f
-                    for f, t in list(futures().items())  # type: ignore[union-attr]
-                    if t is not None and t == next_task.id
-                ),
-                None,
-            ):
+            if fut := _reusable_future(futures(), next_task.id):  # type: ignore[arg-type]
                 # if the parent task was retried,
                 # the next task might already be running
                 pass

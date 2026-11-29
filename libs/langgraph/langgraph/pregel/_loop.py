@@ -647,6 +647,16 @@ class PregelLoop:
                 cache_policy=self.cache_policy,
             ),
         ):
+            # A retried task calls again with the ids of its earlier attempt. Keep
+            # that attempt's call while it's running or after it succeeded: the
+            # runner reuses its future, and its commit must find this task. A call
+            # that failed or was interrupted is replaced, so it runs again.
+            if (existing := self.tasks.get(pushed.id)) is not None:
+                status = read_task_statuses(
+                    w for w in self.checkpoint_pending_writes if w[0] == pushed.id
+                ).get(pushed.id)
+                if status is None or (status.error is None and not status.interrupts):
+                    return existing
             # produce debug output
             self._emit("tasks", map_debug_tasks, [pushed])
             # save the new task

@@ -576,7 +576,9 @@ def _checkpoint_ns_for_parent_command(ns: str) -> str:
 def _reset_interrupt_counter(config: RunnableConfig) -> RunnableConfig:
     # A retry reruns the node from its first line, so its interrupt() calls count
     # from the first again to reuse the answers its task already has, rather than
-    # asking again under an id the next resume can't match.
+    # asking again under an id the next resume can't match. Its task calls
+    # count from the first again too, so each call gets the id (and the saved
+    # result) of the same call in the earlier attempt instead of running again.
     scratchpad = config[CONF].get(CONFIG_KEY_SCRATCHPAD)
     if scratchpad is None:
         return config
@@ -584,7 +586,9 @@ def _reset_interrupt_counter(config: RunnableConfig) -> RunnableConfig:
         config,
         {
             CONFIG_KEY_SCRATCHPAD: replace(
-                scratchpad, interrupt_counter=LazyAtomicCounter()
+                scratchpad,
+                interrupt_counter=LazyAtomicCounter(),
+                call_counter=LazyAtomicCounter(),
             )
         },
     )
