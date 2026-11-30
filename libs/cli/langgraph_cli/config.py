@@ -987,7 +987,7 @@ def _update_graph_paths(
                     if resolved.is_relative_to(path):
                         container_path = (
                             pathlib.Path("/deps")
-                            / path.name
+                            / local_deps.real_pkgs[path][1]
                             / resolved.relative_to(path)
                         )
                         module_str = container_path.as_posix()
@@ -1039,9 +1039,7 @@ def _update_auth_path(
     # Check real packages
     for real_path in local_deps.real_pkgs:
         if resolved.is_relative_to(real_path):
-            new_path = (
-                f"/deps/{real_path.name}/{resolved.relative_to(real_path)}:{attr_str}"
-            )
+            new_path = f"/deps/{local_deps.real_pkgs[real_path][1]}/{resolved.relative_to(real_path)}:{attr_str}"
             auth_conf["path"] = new_path
             return
 
@@ -1082,9 +1080,7 @@ def _update_encryption_path(
     # Check real packages
     for real_path in local_deps.real_pkgs:
         if resolved.is_relative_to(real_path):
-            new_path = (
-                f"/deps/{real_path.name}/{resolved.relative_to(real_path)}:{attr_str}"
-            )
+            new_path = f"/deps/{local_deps.real_pkgs[real_path][1]}/{resolved.relative_to(real_path)}:{attr_str}"
             encryption_conf["path"] = new_path
             return
 
@@ -1125,9 +1121,7 @@ def _update_priority_path(
     # Check real packages
     for real_path in local_deps.real_pkgs:
         if resolved.is_relative_to(real_path):
-            new_path = (
-                f"/deps/{real_path.name}/{resolved.relative_to(real_path)}:{attr_str}"
-            )
+            new_path = f"/deps/{local_deps.real_pkgs[real_path][1]}/{resolved.relative_to(real_path)}:{attr_str}"
             priority_conf["path"] = new_path
             return
 
@@ -1170,9 +1164,7 @@ def _update_checkpointer_path(
     # Check real packages
     for real_path in local_deps.real_pkgs:
         if resolved.is_relative_to(real_path):
-            new_path = (
-                f"/deps/{real_path.name}/{resolved.relative_to(real_path)}:{attr_str}"
-            )
+            new_path = f"/deps/{local_deps.real_pkgs[real_path][1]}/{resolved.relative_to(real_path)}:{attr_str}"
             checkpointer_conf["path"] = new_path
             return
 
@@ -1216,7 +1208,9 @@ def _update_http_app_path(
             for path in local_deps.real_pkgs:
                 if resolved.is_relative_to(path):
                     container_path = (
-                        pathlib.Path("/deps") / path.name / resolved.relative_to(path)
+                        pathlib.Path("/deps")
+                        / local_deps.real_pkgs[path][1]
+                        / resolved.relative_to(path)
                     )
                     module_str = container_path.as_posix()
                     break

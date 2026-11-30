@@ -11,7 +11,9 @@ import pytest
 
 from langgraph_cli.config import (
     _BUILD_TOOLS,
+    _assemble_local_deps,
     _get_pip_cleanup_lines,
+    _update_graph_paths,
     config_to_compose,
     config_to_docker,
     default_base_image,
@@ -3812,3 +3814,25 @@ class TestHasDisallowedBuildCommandContent:
     )
     def test_valid_commands_allowed(self, cmd: str) -> None:
         assert not has_disallowed_build_command_content(cmd)
+
+
+def test_graph_path_uses_unique_container_name_for_duplicate_local_package_names(
+    tmp_path,
+):
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    for parent in ("a", "b"):
+        pkg = config_dir / parent / "pkg"
+        pkg.mkdir(parents=True)
+        (pkg / "pyproject.toml").write_text(
+            "[project]\nname = 'pkg'\nversion = '0.1'\n"
+        )
+        (pkg / "graph.py").write_text("graph = 1\n")
+    config = {
+        "dependencies": ["./a/pkg", "./b/pkg"],
+        "graphs": {"agent": "./b/pkg/graph.py:graph"},
+    }
+    config_path = config_dir / "langgraph.json"
+    local_deps = _assemble_local_deps(config_path, config)
+    _update_graph_paths(config_path, config, local_deps)
+    assert config["graphs"]["agent"] == "/deps/pkg_1/graph.py:graph"
