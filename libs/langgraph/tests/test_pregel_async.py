@@ -5231,14 +5231,12 @@ async def test_stream_buffering_single_node(
     graph = builder.compile(checkpointer=async_checkpointer)
 
     config = {"configurable": {"thread_id": "2"}}
-    stream = graph.astream({"my_key": ""}, config, stream_mode="custom")
-    try:
-        assert await anext(stream) == "Before wait"
+    chunks: list[str] = []
+    async for chunk in graph.astream({"my_key": ""}, config, stream_mode="custom"):
+        chunks.append(chunk)
         received.set()
-        assert [chunk async for chunk in stream] == ["After wait"]
-    finally:
-        received.set()
-        await stream.aclose()
+
+    assert chunks == ["Before wait", "After wait"]
 
 
 async def test_nested_graph_interrupts_parallel(
