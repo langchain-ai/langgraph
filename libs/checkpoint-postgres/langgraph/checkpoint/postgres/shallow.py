@@ -237,6 +237,11 @@ class ShallowPostgresSaver(BasePostgresSaver):
         the first time checkpointer is used.
         """
         with self._cursor() as cur:
+            if _internal.migrations_applied(cur, self.MIGRATIONS):
+                if self.pipe:
+                    self.pipe.sync()
+                return
+        with self._cursor() as cur, _internal.migrations_lock(cur, self.pipe):
             cur.execute(self.MIGRATIONS[0])
             results = cur.execute(
                 "SELECT v FROM checkpoint_migrations ORDER BY v DESC LIMIT 1"
@@ -603,6 +608,14 @@ class AsyncShallowPostgresSaver(BasePostgresSaver):
         the first time checkpointer is used.
         """
         async with self._cursor() as cur:
+            if await _ainternal.migrations_applied(cur, self.MIGRATIONS):
+                if self.pipe:
+                    await self.pipe.sync()
+                return
+        async with (
+            self._cursor() as cur,
+            _ainternal.migrations_lock(cur, self.pipe),
+        ):
             await cur.execute(self.MIGRATIONS[0])
             results = await cur.execute(
                 "SELECT v FROM checkpoint_migrations ORDER BY v DESC LIMIT 1"

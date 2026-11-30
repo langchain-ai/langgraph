@@ -95,6 +95,11 @@ class PostgresSaver(BasePostgresSaver):
         the first time checkpointer is used.
         """
         with self._cursor() as cur:
+            if _internal.migrations_applied(cur, self.MIGRATIONS):
+                if self.pipe:
+                    self.pipe.sync()
+                return
+        with self._cursor() as cur, _internal.migrations_lock(cur, self.pipe):
             cur.execute(self.MIGRATIONS[0])
             results = cur.execute(
                 "SELECT v FROM checkpoint_migrations ORDER BY v DESC LIMIT 1"
