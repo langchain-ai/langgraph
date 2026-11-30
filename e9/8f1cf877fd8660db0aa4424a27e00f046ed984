@@ -1,0 +1,21 @@
+libs/cli/langgraph_cli/deploy.py
+  s_08bd3e548e1070::t_cdcee0eb5f8744 1566,1568-1569,1574,1578,1581-1591,1593-1594,1886-1898,1902,1918,2380-2381
+libs/cli/tests/unit_tests/cli/test_deploy_command.py
+  s_08bd3e548e1070::t_12abf4cc905315 1818-1878
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "e98f1cf877fd8660db0aa4424a27e00f046ed984",
+  "prompts": {},
+  "sessions": {
+    "s_08bd3e548e1070": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "3f79e94c-c172-4104-a2de-c241e7d5e6f5",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "syachamaneni-lc <sreekara.yachamaneni@langchain.dev>"
+    }
+  }
+}
