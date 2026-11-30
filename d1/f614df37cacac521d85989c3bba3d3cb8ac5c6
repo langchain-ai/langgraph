@@ -1,0 +1,22 @@
+libs/langgraph/tests/test_errors.py
+  s_43c69d63d51d49::t_ffdffdbf984fc0 1-19
+libs/langgraph/langgraph/errors.py
+  s_43c69d63d51d49::t_edc360c9eaafc9 135-137
+  s_43c69d63d51d49::t_ae9c418f7a91c2 108-110
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "d1f614df37cacac521d85989c3bba3d3cb8ac5c6",
+  "prompts": {},
+  "sessions": {
+    "s_43c69d63d51d49": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "917622b5-d49a-4f61-b9d0-239db9f85795",
+        "model": "claude-sonnet-5-5"
+      },
+      "human_author": "Kiewan Villatel <kiewan@langchain.dev>"
+    }
+  }
+}
