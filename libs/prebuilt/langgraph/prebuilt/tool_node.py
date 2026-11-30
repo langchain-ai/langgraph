@@ -819,6 +819,7 @@ class ToolNode(RunnableCallable):
         runtime: Runtime,
     ) -> Any:
         tool_calls, input_type = self._parse_input(input)
+        self._validate_tool_call_ids(tool_calls)
         config_list = get_config_list(config, len(tool_calls))
 
         # Construct ToolRuntime instances at the top level for each tool call
@@ -854,6 +855,7 @@ class ToolNode(RunnableCallable):
         runtime: Runtime,
     ) -> Any:
         tool_calls, input_type = self._parse_input(input)
+        self._validate_tool_call_ids(tool_calls)
         config_list = get_config_list(config, len(tool_calls))
 
         # Construct ToolRuntime instances at the top level for each tool call
@@ -1312,6 +1314,18 @@ class ToolNode(RunnableCallable):
 
         tool_calls = list(latest_ai_message.tool_calls)
         return tool_calls, input_type
+
+    def _validate_tool_call_ids(self, tool_calls: list[ToolCall]) -> None:
+        """Validate that every tool call has a non-empty ID."""
+        for call in tool_calls:
+            tool_call_id = call.get("id")
+
+            if not isinstance(tool_call_id, str) or not tool_call_id.strip():
+                raise ValueError(
+                    f"Tool call '{call.get('name', '<unknown>')}' "
+                    "is missing a valid tool_call_id. "
+                    "Every tool call must have a non-empty string ID."
+                )
 
     def _validate_tool_call(self, call: ToolCall) -> ToolMessage | None:
         requested_tool = call["name"]
