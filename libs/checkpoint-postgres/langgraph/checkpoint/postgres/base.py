@@ -175,29 +175,83 @@ PRUNE_DELETE_THREADS_SQL = (
 # threads worth pruning, and can go quadratic. They look rows up by primary key
 # instead (`LATERAL ... LIMIT 1`, `= ANY`).
 
-# A `DeltaChannel` leaves update counters in checkpoint metadata, or a
-# snapshot: an inline `true` marker with a blob behind it, which a plain `True`
-# value never has. LangGraph.js inlines no values, but marks the threads its
-# DeltaChannel graphs start with `delta_writes_versioned`.
-PRUNE_DELTA_THREADS_SQL = """
-SELECT thread_id FROM checkpoints
-WHERE thread_id = ANY(%s) AND (
-    metadata ? 'counters_since_delta_snapshot'
-    OR metadata ? 'delta_writes_versioned'
-)
-UNION
-SELECT c.thread_id
+# Discover channels once per thread, including evidence on older checkpoints:
+# some older update_state paths omitted the counters on their latest checkpoint.
+# A NULL channel marks JS delta threads whose channel names may be unknown.
+PRUNE_DELTA_CHANNELS_SQL = """
+SELECT DISTINCT c.checkpoint_ns, d.channel
 FROM checkpoints c
-CROSS JOIN LATERAL jsonb_each(c.checkpoint -> 'channel_values') AS v
 CROSS JOIN LATERAL (
-    SELECT 1 FROM checkpoint_blobs b
-    WHERE b.thread_id = c.thread_id
-    AND b.checkpoint_ns = c.checkpoint_ns
-    AND b.channel = v.key
-    AND b.version = c.checkpoint -> 'channel_versions' ->> v.key
-    LIMIT 1
-) AS snapshot
-WHERE c.thread_id = ANY(%s) AND v.value = 'true'::jsonb
+    SELECT jsonb_object_keys(
+        COALESCE(c.metadata -> 'counters_since_delta_snapshot', '{}')
+    ) AS channel
+    UNION ALL
+    SELECT v.key FROM jsonb_each(c.checkpoint -> 'channel_values') AS v
+    WHERE v.value = 'true'::jsonb AND EXISTS (
+        SELECT 1 FROM checkpoint_blobs b
+        WHERE b.thread_id = c.thread_id AND b.checkpoint_ns = c.checkpoint_ns
+        AND b.channel = v.key
+        AND b.version = c.checkpoint -> 'channel_versions' ->> v.key
+        AND b.type <> 'empty'
+    )
+    UNION ALL
+    SELECT NULL::text WHERE c.metadata ? 'delta_writes_versioned'
+) AS d
+WHERE c.thread_id = %s
+"""
+
+# One query for all namespace heads and legacy pending-send parents. Each
+# recursive step is a primary-key probe, not a scan of the thread's history.
+# Test stored values per channel: metadata alone is not a snapshot boundary.
+# LIMIT bounds both cycles and very deep histories before any deletion starts.
+_PRUNE_MAX_ANCESTORS = 10_000
+PRUNE_DELTA_ANCESTORS_SQL = """
+WITH RECURSIVE settings AS (SELECT %s::jsonb AS channels), ancestry AS (
+    SELECT r.checkpoint_ns, r.checkpoint_id AS head, c.checkpoint_id,
+        c.parent_checkpoint_id,
+        ARRAY(
+            SELECT ch FROM jsonb_object_keys(c.checkpoint -> 'channel_versions') ch
+            WHERE ((settings.channels -> r.checkpoint_ns) ? ch
+                OR settings.channels -> r.checkpoint_ns = 'null'::jsonb)
+            AND COALESCE(c.checkpoint -> 'channel_values' -> ch, 'null') = 'null'
+            AND NOT EXISTS (
+                SELECT 1 FROM checkpoint_blobs b
+                WHERE b.thread_id = %s AND b.checkpoint_ns = r.checkpoint_ns
+                AND b.channel = ch
+                AND b.version = c.checkpoint -> 'channel_versions' ->> ch
+                AND b.type <> 'empty'
+            )
+        ) AS remaining
+    FROM unnest(%s::text[], %s::text[]) r(checkpoint_ns, checkpoint_id)
+    CROSS JOIN settings
+    CROSS JOIN LATERAL (
+        SELECT checkpoint_id, parent_checkpoint_id, checkpoint FROM checkpoints
+        WHERE thread_id = %s AND checkpoint_ns = r.checkpoint_ns
+        AND checkpoint_id = r.checkpoint_id LIMIT 1
+    ) c
+    UNION ALL
+    SELECT a.checkpoint_ns, a.head, c.checkpoint_id, c.parent_checkpoint_id,
+        ARRAY(
+            SELECT ch FROM unnest(a.remaining) ch
+            WHERE COALESCE(c.checkpoint -> 'channel_values' -> ch, 'null') = 'null'
+            AND NOT EXISTS (
+                SELECT 1 FROM checkpoint_blobs b
+                WHERE b.thread_id = %s AND b.checkpoint_ns = a.checkpoint_ns
+                AND b.channel = ch
+                AND b.version = c.checkpoint -> 'channel_versions' ->> ch
+                AND b.type <> 'empty'
+            )
+        )
+    FROM ancestry a
+    CROSS JOIN LATERAL (
+        SELECT checkpoint_id, parent_checkpoint_id, checkpoint FROM checkpoints
+        WHERE thread_id = %s AND checkpoint_ns = a.checkpoint_ns
+        AND checkpoint_id = a.parent_checkpoint_id LIMIT 1
+    ) c
+    WHERE cardinality(a.remaining) > 0
+)
+SELECT checkpoint_ns, head, checkpoint_id, parent_checkpoint_id, remaining
+FROM ancestry LIMIT %s
 """
 
 # Per namespace: the latest checkpoint, the parent it reads its pending sends
@@ -299,12 +353,78 @@ def _garbage_blobs(
 _Statements = Generator[tuple[str, Sequence[Any], bool], list[DictRow], None]
 
 
-def _refuse_delta_threads(thread_ids: Sequence[str]) -> _Statements:
-    rows = yield PRUNE_DELTA_THREADS_SQL, (thread_ids, thread_ids), True
-    if delta := sorted(r["thread_id"] for r in rows):
-        raise NotImplementedError(
-            f"keep_latest can't prune threads that use a DeltaChannel: {', '.join(delta)}"
+def _delta_channels(
+    thread_id: str,
+) -> Generator[
+    tuple[str, Sequence[Any], bool], list[DictRow], dict[str, set[str] | None]
+]:
+    evidence = yield PRUNE_DELTA_CHANNELS_SQL, (thread_id,), True
+    channels: dict[str, set[str] | None] = {}
+    for row in evidence:
+        ns = row["checkpoint_ns"]
+        if row["channel"] is None:
+            channels[ns] = None
+        elif ns not in channels:
+            channels[ns] = {row["channel"]}
+        else:
+            known = channels[ns]
+            if known is not None:
+                known.add(row["channel"])
+    return channels
+
+
+def _keep_delta_ancestors(
+    thread_id: str,
+    kept: dict[str, list[str]],
+    channels: Mapping[str, set[str] | None],
+) -> _Statements:
+    anchors = [(ns, cid) for ns, ids in kept.items() if ns in channels for cid in ids]
+    if not anchors:
+        return
+    rows = yield (
+        PRUNE_DELTA_ANCESTORS_SQL,
+        (
+            Jsonb(
+                {
+                    ns: sorted(names) if names is not None else None
+                    for ns, names in channels.items()
+                }
+            ),
+            thread_id,
+            [ns for ns, _ in anchors],
+            [cid for _, cid in anchors],
+            thread_id,
+            thread_id,
+            thread_id,
+            _PRUNE_MAX_ANCESTORS + 1,
+        ),
+        True,
+    )
+    seen: set[tuple[str, str, str]] = set()
+    for row in rows:
+        key = row["checkpoint_ns"], row["head"], row["checkpoint_id"]
+        if key in seen:
+            raise ValueError(
+                f"Cannot prune thread {thread_id!r}: cyclic delta ancestry"
+            )
+        seen.add(key)
+    if len(rows) > _PRUNE_MAX_ANCESTORS:
+        raise ValueError(
+            f"Cannot prune thread {thread_id!r}: delta ancestry exceeds {_PRUNE_MAX_ANCESTORS} checkpoints"
         )
+    required = {ns: set(ids) for ns, ids in kept.items()}
+    for row in rows:
+        parent = row["parent_checkpoint_id"]
+        if (
+            row["remaining"]
+            and parent is not None
+            and (row["checkpoint_ns"], row["head"], parent) not in seen
+        ):
+            raise ValueError(
+                f"Cannot prune thread {thread_id!r}: missing delta ancestor {parent!r}"
+            )
+        required[row["checkpoint_ns"]].add(row["checkpoint_id"])
+    kept.update({ns: sorted(ids) for ns, ids in required.items()})
 
 
 def _keep_latest(thread_id: str) -> _Statements:
@@ -316,23 +436,38 @@ def _keep_latest(thread_id: str) -> _Statements:
     """
     yield PRUNE_SNAPSHOT_SQL, (), False
     heads = yield PRUNE_HEADS_SQL, (thread_id,) * 4, True
-    # Catches a thread that started using a DeltaChannel after the batch check.
-    yield from _refuse_delta_threads([thread_id])
     kept = {
         h["checkpoint_ns"]: [i for i in (h["head"], h["sends_parent"]) if i]
         for h in heads
     }
+
+    def _finished_calls() -> set[str]:
+        root_kept = set(kept.get("", ()))
+        return {
+            h["checkpoint_ns"]
+            for h in heads
+            if ":" in h["checkpoint_ns"]
+            and h["root_saved"]
+            and h["root"] not in root_kept
+        }
+
     # A subgraph call's namespace has its task ID after a ":", unlike a
     # `checkpointer=True` subgraph's, whose state outlives each call. A call
     # goes with the root checkpoint it started from, but only once that one is
     # saved: runs save in the background, so a call can commit first.
-    calls = {
-        h["checkpoint_ns"]
-        for h in heads
-        if ":" in h["checkpoint_ns"]
-        and h["root_saved"]
-        and h["root"] not in kept.get("", ())
-    }
+    channels = yield from _delta_channels(thread_id)
+    calls: set[str] | None = None
+    if channels:
+        has_call_delta = any(":" in ns for ns in channels)
+        if has_call_delta and "" in channels:
+            yield from _keep_delta_ancestors(thread_id, kept, {"": channels.pop("")})
+        if has_call_delta:
+            calls = _finished_calls()
+            channels = {ns: ch for ns, ch in channels.items() if ns not in calls}
+        if channels:
+            yield from _keep_delta_ancestors(thread_id, kept, channels)
+    if calls is None:
+        calls = _finished_calls()
     if calls:
         for sql in PRUNE_SUBGRAPH_CALLS_SQL:
             yield sql, (thread_id, list(calls)), False

@@ -14,7 +14,8 @@ from psycopg import AsyncConnection
 
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.checkpoint.postgres.base import (
-    PRUNE_DELTA_THREADS_SQL,
+    PRUNE_DELTA_ANCESTORS_SQL,
+    PRUNE_DELTA_CHANNELS_SQL,
     PRUNE_HEADS_SQL,
     PRUNE_REFERENCED_BLOBS_SQL,
 )
@@ -221,19 +222,38 @@ async def test_keep_latest_keeps_each_namespace_head_with_its_writes_and_blobs(
 
 @pytest.mark.parametrize("evidence", ["counters", "snapshot", "versioned"])
 @pytest.mark.parametrize("name", SAVERS)
-async def test_keep_latest_refuses_a_batch_with_a_delta_channel_thread(
+async def test_keep_latest_prunes_a_batch_with_a_delta_channel_thread(
     name: str, evidence: str
 ) -> None:
     async with _saver(name) as saver:
         ordinary_id, delta_id = str(uuid4()), str(uuid4())
         await _three_checkpoints(saver, ordinary_id)
         await _delta_thread(saver, delta_id, evidence)
-        before = [await _rows(saver, t) for t in (ordinary_id, delta_id)]
+        head = await _call(
+            saver, "get_tuple", {"configurable": {"thread_id": delta_id}}
+        )
+        history = await _call(
+            saver, "get_delta_channel_history", config=head.config, channels=["m"]
+        )
 
-        with pytest.raises(NotImplementedError, match=delta_id):
-            await _call(saver, "prune", [ordinary_id, delta_id])
+        await _call(saver, "prune", [ordinary_id, delta_id])
 
-        assert [await _rows(saver, t) for t in (ordinary_id, delta_id)] == before
+        assert len((await _rows(saver, ordinary_id))["checkpoints"]) == 1
+        assert len((await _rows(saver, delta_id))["checkpoints"]) == (
+            1 if evidence == "versioned" else 2
+        )
+        loaded = await _call(saver, "get_tuple", head.config)
+        assert loaded.checkpoint == head.checkpoint
+        if evidence != "versioned":
+            assert (
+                await _call(
+                    saver,
+                    "get_delta_channel_history",
+                    config=head.config,
+                    channels=["m"],
+                )
+                == history
+            )
 
 
 @pytest.mark.parametrize("name", SAVERS)
@@ -251,6 +271,248 @@ async def test_keep_latest_prunes_a_thread_storing_a_plain_true(name: str) -> No
 
         assert (await _rows(saver, thread_id))["checkpoints"] == [
             ("", head["configurable"]["checkpoint_id"])
+        ]
+
+
+@pytest.mark.parametrize("name", SAVERS)
+@pytest.mark.parametrize("seed", ["snapshot", "blob", "inline"])
+async def test_keep_latest_preserves_each_channels_seed_and_only_on_path_writes(
+    name: str, seed: str
+) -> None:
+    async with _saver(name) as saver:
+        thread_id = str(uuid4())
+        obsolete = await _put(
+            saver,
+            thread_id,
+            None,
+            0,
+            {"m": ["old"], "slow": ["old"]},
+            {"m": "0", "slow": "0"},
+        )
+        value = {"snapshot": _DeltaSnapshot([1]), "blob": [1], "inline": 1}[seed]
+        start = await _put(
+            saver,
+            thread_id,
+            obsolete,
+            1,
+            {"m": value, "slow": value},
+            {"m": "1", "slow": "1"},
+        )
+        middle = await _put(saver, thread_id, start, 2, {}, {"m": "2", "slow": "2"})
+        await _call(saver, "put_writes", middle, [("m", 2), ("slow", 20)], "on-path")
+        fork = await _put(
+            saver,
+            thread_id,
+            start,
+            3,
+            {"m": [999], "slow": [999]},
+            {"m": "fork", "slow": "fork"},
+        )
+        await _call(saver, "put_writes", fork, [("m", 999)], "off-path")
+        fast_seed = await _put(
+            saver,
+            thread_id,
+            middle,
+            4,
+            {"m": _DeltaSnapshot([1, 2])},
+            {"m": "3", "slow": "3"},
+        )
+        await _call(
+            saver, "put_writes", fast_seed, [("m", 3), ("slow", 30)], "on-path-2"
+        )
+        head = await _put(
+            saver,
+            thread_id,
+            fast_seed,
+            5,
+            {},
+            {"m": "4", "slow": "4"},
+            metadata={"counters_since_delta_snapshot": {"m": [1, 1], "slow": [3, 3]}},
+        )
+        before = await _call(
+            saver, "get_delta_channel_history", config=head, channels=["m", "slow"]
+        )
+
+        await _call(saver, "prune", [thread_id])
+
+        assert (
+            await _call(
+                saver, "get_delta_channel_history", config=head, channels=["m", "slow"]
+            )
+            == before
+        )
+        assert (await _rows(saver, thread_id))["checkpoints"] == [
+            ("", c["configurable"]["checkpoint_id"])
+            for c in (start, middle, fast_seed, head)
+        ]
+        assert all(
+            version not in {"0", "fork"}
+            for _, _, version in (await _rows(saver, thread_id))["blobs"]
+        )
+        await _call(saver, "prune", [thread_id])
+        assert (
+            await _call(
+                saver, "get_delta_channel_history", config=head, channels=["m", "slow"]
+            )
+            == before
+        )
+
+
+@pytest.mark.parametrize("name", ["base", "aio_base"])
+@pytest.mark.parametrize("damage", ["missing", "cycle", "budget"])
+async def test_keep_latest_rolls_back_invalid_or_excessive_delta_ancestry(
+    name: str, damage: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with _saver(name) as saver:
+        thread_id = str(uuid4())
+        await _delta_thread(saver, thread_id, "counters")
+        head = await _call(
+            saver, "get_tuple", {"configurable": {"thread_id": thread_id}}
+        )
+        if damage == "budget":
+            monkeypatch.setattr(
+                "langgraph.checkpoint.postgres.base._PRUNE_MAX_ANCESTORS", 1
+            )
+        else:
+            parent = "missing" if damage == "missing" else head.checkpoint["id"]
+            sql = "UPDATE checkpoints SET parent_checkpoint_id = %s WHERE thread_id = %s AND checkpoint_id = %s"
+            params = (parent, thread_id, head.checkpoint["id"])
+            if isinstance(saver, AsyncPostgresSaver):
+                async with saver._cursor() as cur:
+                    await cur.execute(sql, params)
+            else:
+                with saver._cursor() as cur:
+                    cur.execute(sql, params)
+        before = await _rows(saver, thread_id)
+
+        with pytest.raises(ValueError, match="Cannot prune thread"):
+            await _call(saver, "prune", [thread_id])
+
+        assert await _rows(saver, thread_id) == before
+
+
+async def test_keep_latest_batches_delta_ancestry_for_all_namespaces() -> None:
+    async with _saver("aio_base") as saver:
+        thread_id = str(uuid4())
+        for ns in ["", *[f"sub{i}" for i in range(12)]]:
+            seed = await _put(
+                saver, thread_id, None, 0, {"m": _DeltaSnapshot([1])}, {"m": "1"}, ns=ns
+            )
+            await _put(
+                saver,
+                thread_id,
+                seed,
+                1,
+                {},
+                {"m": "2"},
+                ns=ns,
+                metadata={"counters_since_delta_snapshot": {"m": [1, 1]}},
+            )
+
+        async def second_walk() -> None:
+            pytest.fail("ancestry discovery must be batched across namespaces")
+
+        _run_once_after(saver, PRUNE_DELTA_ANCESTORS_SQL, second_walk, nth=2)
+        await saver.aprune([thread_id])
+        assert len((await _rows(saver, thread_id))["checkpoints"]) == 26
+
+
+async def test_keep_latest_keeps_all_channels_when_versioned_coexists_with_named_delta() -> (
+    None
+):
+    async with _saver("aio_base") as saver:
+        thread_id = str(uuid4())
+        js_seed = await _put(
+            saver,
+            thread_id,
+            None,
+            0,
+            {"m": _DeltaSnapshot([1]), "js_only": [10]},
+            {"m": "1", "js_only": "1"},
+            metadata={"delta_writes_versioned": True},
+        )
+        middle = await _put(
+            saver,
+            thread_id,
+            js_seed,
+            1,
+            {"m": _DeltaSnapshot([1, 2])},
+            {"m": "2", "js_only": "2"},
+            metadata={"counters_since_delta_snapshot": {"m": [1, 1]}},
+        )
+        await saver.aput_writes(middle, [("js_only", 20)], "task-1")
+        head = await _put(
+            saver,
+            thread_id,
+            middle,
+            2,
+            {},
+            {"m": "3", "js_only": "3"},
+            metadata={"counters_since_delta_snapshot": {"m": [1, 1]}},
+        )
+        before = await saver.aget_delta_channel_history(
+            config=head, channels=["m", "js_only"]
+        )
+
+        await saver.aprune([thread_id])
+
+        assert (
+            await saver.aget_delta_channel_history(
+                config=head, channels=["m", "js_only"]
+            )
+            == before
+        )
+        assert (await _rows(saver, thread_id))["checkpoints"] == [
+            ("", c["configurable"]["checkpoint_id"]) for c in (js_seed, middle, head)
+        ]
+
+
+async def test_keep_latest_skips_delta_ancestry_walk_for_finished_subgraph_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with _saver("aio_base") as saver:
+        thread_id = str(uuid4())
+        old_root = await _put(
+            saver, thread_id, None, 0, {"m": _DeltaSnapshot([1])}, {"m": "1"}
+        )
+        old_root_id = old_root["configurable"]["checkpoint_id"]
+        for i in range(4):
+            ns = f"sub:call-{i}"
+            s0 = await _put(
+                saver,
+                thread_id,
+                None,
+                0,
+                {"sub_m": _DeltaSnapshot([i])},
+                {"sub_m": "1"},
+                ns=ns,
+                metadata={"parents": {"": old_root_id}},
+            )
+            await _put(
+                saver,
+                thread_id,
+                s0,
+                1,
+                {},
+                {"sub_m": "2"},
+                ns=ns,
+                metadata={
+                    "parents": {"": old_root_id},
+                    "counters_since_delta_snapshot": {"sub_m": [1, 1]},
+                },
+            )
+        new_root = await _put(
+            saver, thread_id, old_root, 1, {"m": _DeltaSnapshot([2])}, {"m": "2"}
+        )
+        # Budget is tight enough that walking the doomed subgraph calls would fail.
+        monkeypatch.setattr(
+            "langgraph.checkpoint.postgres.base._PRUNE_MAX_ANCESTORS", 2
+        )
+
+        await saver.aprune([thread_id])
+
+        assert (await _rows(saver, thread_id))["checkpoints"] == [
+            ("", new_root["configurable"]["checkpoint_id"])
         ]
 
 
@@ -381,7 +643,7 @@ async def test_keep_latest_keeps_a_checkpoint_saved_while_it_runs(after: str) ->
         assert loaded.parent_config == head
 
 
-async def test_keep_latest_refuses_a_thread_that_turns_delta_after_the_batch_check() -> (
+async def test_keep_latest_keeps_a_thread_that_turns_delta_after_reading_the_heads() -> (
     None
 ):
     async with _saver("aio_base") as saver, _second_saver(saver) as other:
@@ -399,11 +661,10 @@ async def test_keep_latest_refuses_a_thread_that_turns_delta_after_the_batch_che
                 metadata={"counters_since_delta_snapshot": {"a": [1, 1]}},
             )
 
-        _run_once_after(saver, PRUNE_DELTA_THREADS_SQL, save_a_delta_checkpoint)
-        with pytest.raises(NotImplementedError, match=thread_id):
-            await saver.aprune([thread_id])
+        _run_once_after(saver, PRUNE_HEADS_SQL, save_a_delta_checkpoint)
+        await saver.aprune([thread_id])
 
-        assert len((await _rows(saver, thread_id))["checkpoints"]) == 4
+        assert len((await _rows(saver, thread_id))["checkpoints"]) == 2
 
 
 async def test_keep_latest_keeps_the_history_of_a_delta_checkpoint_saved_after_the_thread_check() -> (
@@ -427,7 +688,7 @@ async def test_keep_latest_keeps_the_history_of_a_delta_checkpoint_saved_after_t
                 )
             )
 
-        _run_once_after(saver, PRUNE_DELTA_THREADS_SQL, save_a_delta_checkpoint, nth=2)
+        _run_once_after(saver, PRUNE_DELTA_CHANNELS_SQL, save_a_delta_checkpoint)
         await saver.aprune([thread_id])
 
         assert (await _rows(saver, thread_id))["checkpoints"] == [

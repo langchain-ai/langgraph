@@ -9,7 +9,7 @@ import pytest
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.postgres import PostgresSaver
-from langgraph.checkpoint.postgres.base import PRUNE_DELTA_THREADS_SQL, PRUNE_HEADS_SQL
+from langgraph.checkpoint.postgres.base import PRUNE_DELTA_CHANNELS_SQL, PRUNE_HEADS_SQL
 from typing_extensions import TypedDict
 
 from langgraph.channels.delta import DeltaChannel
@@ -367,7 +367,7 @@ def test_keep_latest_keeps_a_turn_saved_after_it_read_the_heads() -> None:
         )
 
 
-def test_keep_latest_refuses_a_thread_that_switches_to_a_delta_channel_mid_batch() -> (
+def test_keep_latest_keeps_a_thread_that_switches_to_a_delta_channel_mid_batch() -> (
     None
 ):
     with (
@@ -382,12 +382,11 @@ def test_keep_latest_refuses_a_thread_that_switches_to_a_delta_channel_mid_batch
                 graph.invoke(_say(i), _config(thread_id))
         _run_once_after(
             pruner,
-            PRUNE_DELTA_THREADS_SQL,
+            PRUNE_HEADS_SQL,
             lambda: delta_graph.invoke(_say(3), _config("switched")),
         )
 
-        with pytest.raises(NotImplementedError, match="switched"):
-            pruner.prune(["switched"])
+        pruner.prune(["switched"])
 
         delta_graph.invoke(_say(3), _config("twin"))
         assert (
@@ -410,9 +409,8 @@ def test_keep_latest_keeps_a_delta_channel_turn_saved_after_the_thread_check() -
         head = _checkpoint_ids(checkpointer, "switched")[0]
         _run_once_after(
             pruner,
-            PRUNE_DELTA_THREADS_SQL,
+            PRUNE_DELTA_CHANNELS_SQL,
             lambda: delta_graph.invoke(_say(3), _config("switched")),
-            nth=2,
         )
 
         pruner.prune(["switched"])
@@ -426,7 +424,7 @@ def test_keep_latest_keeps_a_delta_channel_turn_saved_after_the_thread_check() -
 
 
 @pytest.mark.parametrize("make_checkpointer", SYNC)
-def test_keep_latest_refuses_a_batch_with_a_delta_channel_thread(
+def test_keep_latest_prunes_a_batch_with_a_delta_channel_thread(
     make_checkpointer: Any,
 ) -> None:
     with make_checkpointer() as checkpointer:
@@ -434,14 +432,14 @@ def test_keep_latest_refuses_a_batch_with_a_delta_channel_thread(
         for i in range(3):
             graph.invoke(_say(i), _config("ordinary"))
             delta_graph.invoke(_say(i), _config("delta"))
-        before = {t: _checkpoint_ids(checkpointer, t) for t in ("ordinary", "delta")}
         delta_before = delta_graph.get_state(_config("delta"))
 
-        with pytest.raises(NotImplementedError, match="delta"):
-            checkpointer.prune(["ordinary", "delta"])
+        checkpointer.prune(["ordinary", "delta"])
 
-        assert {t: _checkpoint_ids(checkpointer, t) for t in before} == before
+        assert len(_checkpoint_ids(checkpointer, "ordinary")) == 1
         assert delta_graph.get_state(_config("delta")) == delta_before
+        delta_graph.invoke(_say(3), _config("delta"))
+        assert len(delta_graph.get_state(_config("delta")).values["messages"]) == 8
 
 
 @NEEDS_CONTEXTVARS
@@ -472,7 +470,7 @@ async def test_akeep_latest_keeps_a_pending_interrupt_resumable(
 
 
 @pytest.mark.parametrize("make_checkpointer", ASYNC)
-async def test_akeep_latest_refuses_a_batch_with_a_delta_channel_thread(
+async def test_akeep_latest_prunes_a_batch_with_a_delta_channel_thread(
     make_checkpointer: Any,
 ) -> None:
     async with make_checkpointer() as checkpointer:
@@ -480,11 +478,119 @@ async def test_akeep_latest_refuses_a_batch_with_a_delta_channel_thread(
         for i in range(3):
             await graph.ainvoke(_say(i), _config("ordinary"))
             await delta_graph.ainvoke(_say(i), _config("delta"))
-        before = {
-            t: await _acheckpoint_ids(checkpointer, t) for t in ("ordinary", "delta")
-        }
+        before = await delta_graph.aget_state(_config("delta"))
 
-        with pytest.raises(NotImplementedError, match="delta"):
-            await checkpointer.aprune(["ordinary", "delta"])
+        await checkpointer.aprune(["ordinary", "delta"])
 
-        assert {t: await _acheckpoint_ids(checkpointer, t) for t in before} == before
+        assert len(await _acheckpoint_ids(checkpointer, "ordinary")) == 1
+        assert await delta_graph.aget_state(_config("delta")) == before
+        await delta_graph.ainvoke(_say(3), _config("delta"))
+        assert (
+            len((await delta_graph.aget_state(_config("delta"))).values["messages"])
+            == 8
+        )
+
+
+class MixedDeltaState(TypedDict):
+    fast: Annotated[list[int], DeltaChannel(operator.add, snapshot_frequency=3)]
+    slow: Annotated[list[int], DeltaChannel(operator.add, snapshot_frequency=8)]
+
+
+def _mixed_delta_graph(checkpointer: Any, *, ask: bool = False) -> Any:
+    def reply(state: MixedDeltaState) -> dict:
+        if ask:
+            interrupt("approve?")
+        return {"fast": [100], "slow": [200]}
+
+    builder = StateGraph(MixedDeltaState)
+    builder.add_node("reply", reply)
+    builder.add_edge(START, "reply")
+    return builder.compile(checkpointer=checkpointer)
+
+
+@pytest.mark.parametrize("make_checkpointer", SYNC)
+def test_delta_prune_keeps_an_interrupted_subgraph_resumable(
+    make_checkpointer: Any,
+) -> None:
+    with make_checkpointer() as checkpointer:
+        parent = StateGraph(MixedDeltaState)
+        parent.add_node("sub", _mixed_delta_graph(None, ask=True))
+        parent.add_edge(START, "sub")
+        graph = parent.compile(checkpointer=checkpointer)
+        for i in range(6):
+            for thread in ("pruned", "twin"):
+                graph.invoke({"fast": [i], "slow": [i]}, _config(thread))
+                graph.invoke(Command(resume=True), _config(thread))
+        for thread in ("pruned", "twin"):
+            graph.invoke({"fast": [6], "slow": [6]}, _config(thread))
+        before = graph.get_state(_config("pruned"), subgraphs=True)
+        assert before.tasks[0].state.interrupts
+
+        checkpointer.prune(["pruned"])
+
+        after = graph.get_state(_config("pruned"), subgraphs=True)
+        assert after.values == before.values
+        assert after.tasks[0].state.interrupts == before.tasks[0].state.interrupts
+        for thread in ("pruned", "twin"):
+            graph.invoke(Command(resume=True), _config(thread))
+        assert (
+            graph.get_state(_config("pruned")).values
+            == graph.get_state(_config("twin")).values
+        )
+
+
+@pytest.mark.parametrize("durability", ["sync", "async", "exit"])
+@pytest.mark.parametrize("make_checkpointer", SYNC)
+def test_delta_prune_across_snapshots_keeps_state_and_continuation(
+    make_checkpointer: Any, durability: str
+) -> None:
+    with make_checkpointer() as checkpointer:
+        graph = _mixed_delta_graph(checkpointer)
+        for i in range(13):
+            for thread in ("pruned", "twin"):
+                graph.invoke(
+                    {"fast": [i], "slow": [i]}, _config(thread), durability=durability
+                )
+        before = graph.get_state(_config("pruned"))
+        old_count = len(_checkpoint_ids(checkpointer, "pruned"))
+
+        checkpointer.prune(["pruned"])
+
+        assert graph.get_state(_config("pruned")).values == before.values
+        assert 1 < len(_checkpoint_ids(checkpointer, "pruned")) < old_count
+        for i in range(13, 18):
+            for thread in ("pruned", "twin"):
+                graph.invoke(
+                    {"fast": [i], "slow": [i]}, _config(thread), durability=durability
+                )
+            checkpointer.prune(["pruned"])
+            assert (
+                graph.get_state(_config("pruned")).values
+                == graph.get_state(_config("twin")).values
+            )
+
+
+@NEEDS_CONTEXTVARS
+@pytest.mark.parametrize("make_checkpointer", ASYNC)
+async def test_delta_prune_keeps_interrupt_and_resume(make_checkpointer: Any) -> None:
+    async with make_checkpointer() as checkpointer:
+        graph = _mixed_delta_graph(checkpointer, ask=True)
+        for i in range(6):
+            for thread in ("pruned", "twin"):
+                await graph.ainvoke({"fast": [i], "slow": [i]}, _config(thread))
+                await graph.ainvoke(Command(resume=True), _config(thread))
+        for thread in ("pruned", "twin"):
+            await graph.ainvoke({"fast": [6], "slow": [6]}, _config(thread))
+        before = await graph.aget_state(_config("pruned"))
+
+        await checkpointer.aprune(["pruned"])
+
+        assert (await graph.aget_state(_config("pruned"))).values == before.values
+        assert (
+            await graph.aget_state(_config("pruned"))
+        ).interrupts == before.interrupts
+        for thread in ("pruned", "twin"):
+            await graph.ainvoke(Command(resume=True), _config(thread))
+        assert (await graph.aget_state(_config("pruned"))).values == (
+            await graph.aget_state(_config("twin"))
+        ).values
