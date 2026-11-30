@@ -86,7 +86,7 @@ from langgraph.types import (
     StreamWriter,
     interrupt,
 )
-from tests.any_str import AnyStr, AnyVersion, FloatBetween, UnsortedSequence
+from tests.any_str import AnyStr, AnyVersion, UnsortedSequence
 from tests.fake_tracer import FakeTracer
 from tests.memory_assert import MemorySaverNoPending
 from tests.messages import (
@@ -5215,10 +5215,12 @@ async def test_stream_buffering_single_node(
     class State(TypedDict):
         my_key: Annotated[str, operator.add]
 
+    received = asyncio.Event()
+
     async def node(state: State, writer: StreamWriter):
-        writer("Before sleep")
-        await asyncio.sleep(0.2)
-        writer("After sleep")
+        writer("Before wait")
+        await asyncio.wait_for(received.wait(), timeout=10)
+        writer("After wait")
         return {"my_key": "got here"}
 
     builder = StateGraph(State)
@@ -5228,16 +5230,15 @@ async def test_stream_buffering_single_node(
 
     graph = builder.compile(checkpointer=async_checkpointer)
 
-    start = perf_counter()
-    chunks: list[tuple[float, Any]] = []
     config = {"configurable": {"thread_id": "2"}}
-    async for c in graph.astream({"my_key": ""}, config, stream_mode="custom"):
-        chunks.append((round(perf_counter() - start, 1), c))
-
-    assert chunks == [
-        (FloatBetween(0.0, 0.1), "Before sleep"),
-        (FloatBetween(0.2, 0.3), "After sleep"),
-    ]
+    stream = graph.astream({"my_key": ""}, config, stream_mode="custom")
+    try:
+        assert await anext(stream) == "Before wait"
+        received.set()
+        assert [chunk async for chunk in stream] == ["After wait"]
+    finally:
+        received.set()
+        await stream.aclose()
 
 
 async def test_nested_graph_interrupts_parallel(
