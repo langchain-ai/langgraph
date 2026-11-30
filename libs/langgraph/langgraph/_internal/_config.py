@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from collections import ChainMap
 from collections.abc import Mapping, Sequence
 from os import getenv
@@ -476,6 +477,9 @@ _PROPAGATE_TO_METADATA = frozenset(
 )
 
 
+_INTERNAL_STEP_TAG = re.compile(r"seq:step:\d+")
+
+
 def filter_to_user_tags(tags: Sequence[str] | None) -> list[str] | None:
     """Drop langgraph's internal `seq:step:*` bookkeeping tags.
 
@@ -486,5 +490,5 @@ def filter_to_user_tags(tags: Sequence[str] | None) -> list[str] | None:
     """
     if not tags:
         return None
-    filtered = [t for t in tags if not t.startswith("seq:step")]
+    filtered = [t for t in tags if not _INTERNAL_STEP_TAG.fullmatch(t)]
     return filtered or None
