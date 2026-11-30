@@ -196,8 +196,8 @@ class TestSyncGraphSyncTool:
             assert part.keys() == ToolsStreamPart.__annotations__.keys()
             payload = part["data"]
             assert (
-                payload.keys() == declared[payload["event"]].__annotations__.keys()
-            ), f"{payload['event']} payload keys differ from its declared type"
+                payload.keys() <= declared[payload["event"]].__annotations__.keys()
+            ), f"{payload['event']} payload has keys its declared type lacks"
 
     def test_interrupt_in_tool_is_not_a_tool_error(self) -> None:
         @tool
@@ -454,6 +454,33 @@ class TestConcurrentToolCalls:
                 by_id.setdefault(p["tool_call_id"], []).append(p["delta"])
         assert by_id["a"] == ["A-1", "A-2"]
         assert by_id["b"] == ["B-1", "B-2"]
+
+
+class TestNestedToolCalls:
+    def test_tool_called_inside_a_tool_points_at_its_parent(self) -> None:
+        @tool
+        def inner(text: str) -> str:
+            """inner."""
+            return text.upper()
+
+        @tool
+        def outer(text: str) -> str:
+            """calls inner."""
+            return inner.invoke({"text": text})
+
+        graph = _build_graph(_caller_sync("outer", {"text": "hi"}), [outer])
+        events = _tool_events(
+            graph.stream(
+                {"messages": []},
+                stream_mode=["tools"],
+                subgraphs=True,
+            )
+        )
+
+        started = [p for _, p in events if p["event"] == "tool-started"]
+        assert [p["tool_name"] for p in started] == ["outer", "inner"]
+        assert "parent_tool_call_id" not in started[0]
+        assert started[1]["parent_tool_call_id"] == "tc1"
 
 
 class TestSubgraphNamespacePropagation:
