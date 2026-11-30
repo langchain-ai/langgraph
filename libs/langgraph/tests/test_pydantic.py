@@ -406,9 +406,10 @@ def test_nested_pydantic_models() -> None:
     assert {**new_inputs, **update} == graph.invoke(new_inputs.copy())
 
 
-def test_pydantic_state_field_validator():
+@pytest.mark.parametrize("alias", [None, "full_name"])
+def test_pydantic_state_field_validator(alias):
     class State(BaseModel):
-        name: str
+        name: str = Field(alias=alias) if alias else Field()
         text: str = ""
         only_root: int = 13
 
@@ -424,7 +425,7 @@ def test_pydantic_state_field_validator():
         def validate_amodel(cls, values: "State"):
             return values | {"only_root": 392}
 
-    input_state = {"name": "John"}
+    input_state = {alias or "name": "John"}
 
     def process_node(state: State):
         assert State.model_validate(input_state) == state
@@ -437,6 +438,25 @@ def test_pydantic_state_field_validator():
     g = builder.compile()
     res = g.invoke(input_state)
     assert res["text"] == "Hello, Validated John!"
+
+
+def test_pydantic_state_with_validation_alias() -> None:
+    class State(BaseModel):
+        foo: str = Field(alias="bar")
+
+    seen: list[str] = []
+
+    def node(state: State) -> None:
+        seen.append(state.foo)
+
+    builder = StateGraph(State)
+    builder.add_node("node", node)
+    builder.add_edge(START, "node")
+    builder.add_edge("node", END)
+    graph = builder.compile()
+
+    assert graph.invoke({"bar": "hello"}) == {"foo": "hello"}
+    assert seen == ["hello"]
 
 
 class FunctionalState(BaseModel):
