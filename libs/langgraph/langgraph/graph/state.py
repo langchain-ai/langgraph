@@ -256,6 +256,7 @@ class StateGraph(Generic[StateT, ContextT, InputT, OutputT]):
         self.schemas = {}
         self.channels = {}
         self.managed = {}
+        self._private_channels: set[str] = set()
         self.compiled = False
         self.waiting_edges = set()
 
@@ -353,6 +354,9 @@ class StateGraph(Generic[StateT, ContextT, InputT, OutputT]):
                     " Managed channels are not permitted in Input/Output schema."
                 )
             self.schemas[schema] = {**channels, **managed}
+            self._private_channels.update(
+                key for key, typ in type_hints.items() if _is_field_private(typ)
+            )
             for key, channel in channels.items():
                 if key in self.channels:
                     if self.channels[key] != channel:
@@ -1282,7 +1286,9 @@ class StateGraph(Generic[StateT, ContextT, InputT, OutputT]):
             ROOT
             if len(self.channels) == 1 and ROOT in self.channels
             else [
-                key for key, val in self.channels.items() if not is_managed_value(val)
+                key
+                for key, val in self.channels.items()
+                if not is_managed_value(val) and key not in self._private_channels
             ]
         )
         # Apply builder defaults to node specs. Per-node values always win.
@@ -1815,6 +1821,28 @@ def _get_root(input: Any) -> Sequence[tuple[str, Any]] | None:
         return updates
     elif input is not None:
         return [(ROOT, input)]
+
+
+class _Private:
+    def __repr__(self) -> str:
+        return "Private"
+
+
+Private = _Private()
+"""Marks a state key as private: checkpointed and visible to nodes, but left out
+of public state reads (`get_state`, `get_state_history`, `stream_mode="values"`).
+
+```python
+class State(TypedDict):
+    blob: Annotated[bytes, Private]
+```
+"""
+
+
+def _is_field_private(typ: Any) -> bool:
+    if get_origin(typ) in (Required, NotRequired):
+        typ = get_args(typ)[0]
+    return any(item is Private for item in getattr(typ, "__metadata__", ()))
 
 
 def _get_channels(

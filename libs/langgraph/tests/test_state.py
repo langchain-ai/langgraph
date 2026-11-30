@@ -7,12 +7,14 @@ from typing import Annotated as Annotated2
 
 import pytest
 from langchain_core.runnables import RunnableConfig
+from langgraph.checkpoint.memory import InMemorySaver
 from pydantic import BaseModel
 from typing_extensions import NotRequired, Required, TypedDict
 
 from langgraph.channels.binop import BinaryOperatorAggregate
 from langgraph.channels.ephemeral_value import EphemeralValue
 from langgraph.graph.state import (
+    Private,
     StateGraph,
     _get_node_name,
     _is_field_channel,
@@ -371,3 +373,31 @@ def test_is_field_channel() -> None:
     # No channel cases
     assert _is_field_channel(int) is None
     assert _is_field_channel(Annotated[int, "just_metadata"]) is None
+
+
+def test_private_channel_hidden_from_state_reads() -> None:
+    class PrivateState(TypedDict):
+        messages: Annotated[list[str], operator.add]
+        blob: NotRequired[Annotated[bytes, Private]]
+
+    def node(state: PrivateState) -> dict:
+        # nodes still see the value restored from the checkpoint
+        return {"messages": [f"saw {state.get('blob')!r}"], "blob": b"vm"}
+
+    graph = (
+        StateGraph(PrivateState)
+        .add_node("node", node)
+        .add_edge("__start__", "node")
+        .compile(checkpointer=InMemorySaver())
+    )
+    config: RunnableConfig = {"configurable": {"thread_id": "1"}}
+
+    values = list(graph.stream({"messages": ["hi"]}, config, stream_mode="values"))
+    graph.invoke({"messages": ["again"]}, config)
+
+    assert all("blob" not in v for v in values)
+    state = graph.get_state(config)
+    assert state.values == {"messages": ["hi", "saw None", "again", "saw b'vm'"]}
+    assert all("blob" not in s.values for s in graph.get_state_history(config))
+    saved = graph.checkpointer.get(config)
+    assert saved is not None and saved["channel_values"]["blob"] == b"vm"
