@@ -325,34 +325,40 @@ class AsyncSqliteSaver(BaseCheckpointSaver[str]):
             if self.is_setup:
                 return
             await _ensure_connected(self.conn)
-            async with self.conn.executescript(
-                """
-                PRAGMA journal_mode=WAL;
-                CREATE TABLE IF NOT EXISTS checkpoints (
-                    thread_id TEXT NOT NULL,
-                    checkpoint_ns TEXT NOT NULL DEFAULT '',
-                    checkpoint_id TEXT NOT NULL,
-                    parent_checkpoint_id TEXT,
-                    type TEXT,
-                    checkpoint BLOB,
-                    metadata BLOB,
-                    PRIMARY KEY (thread_id, checkpoint_ns, checkpoint_id)
-                );
-                CREATE TABLE IF NOT EXISTS writes (
-                    thread_id TEXT NOT NULL,
-                    checkpoint_ns TEXT NOT NULL DEFAULT '',
-                    checkpoint_id TEXT NOT NULL,
-                    task_id TEXT NOT NULL,
-                    task_path TEXT NOT NULL DEFAULT '',
-                    idx INTEGER NOT NULL,
-                    channel TEXT NOT NULL,
-                    type TEXT,
-                    value BLOB,
-                    PRIMARY KEY (thread_id, checkpoint_ns, checkpoint_id, task_id, idx)
-                );
-                """
-            ):
-                await self.conn.commit()
+            try:
+                async with self.conn.executescript(
+                    """
+                    PRAGMA journal_mode=WAL;
+                    CREATE TABLE IF NOT EXISTS checkpoints (
+                        thread_id TEXT NOT NULL,
+                        checkpoint_ns TEXT NOT NULL DEFAULT '',
+                        checkpoint_id TEXT NOT NULL,
+                        parent_checkpoint_id TEXT,
+                        type TEXT,
+                        checkpoint BLOB,
+                        metadata BLOB,
+                        PRIMARY KEY (thread_id, checkpoint_ns, checkpoint_id)
+                    );
+                    CREATE TABLE IF NOT EXISTS writes (
+                        thread_id TEXT NOT NULL,
+                        checkpoint_ns TEXT NOT NULL DEFAULT '',
+                        checkpoint_id TEXT NOT NULL,
+                        task_id TEXT NOT NULL,
+                        task_path TEXT NOT NULL DEFAULT '',
+                        idx INTEGER NOT NULL,
+                        channel TEXT NOT NULL,
+                        type TEXT,
+                        value BLOB,
+                        PRIMARY KEY (thread_id, checkpoint_ns, checkpoint_id, task_id, idx)
+                    );
+                    """
+                ):
+                    await self.conn.commit()
+            except aiosqlite.OperationalError as e:
+                # See the sync counterpart: a read-only database cannot run
+                # the PRAGMA/DDL, but its existing schema can still be read.
+                if "readonly database" not in str(e):
+                    raise
 
             # sqlite has no ADD COLUMN IF NOT EXISTS; this migrates databases
             # created before `task_path` existed and is a no-op on the rest.

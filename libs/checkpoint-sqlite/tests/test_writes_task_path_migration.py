@@ -138,11 +138,45 @@ def test_read_only_legacy_database_still_reads_delta_history(tmp_path: Path) -> 
     assert got["ch"] == {"seed": "seed", "writes": [("task", "ch", "write")]}
 
 
+def _use_rollback_journal(db: Path) -> None:
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0] == "delete"
+
+
+def test_read_only_legacy_database_without_wal_still_reads(tmp_path: Path) -> None:
+    db = tmp_path / "legacy.sqlite"
+    child = _legacy_database_with_history(db)
+    _use_rollback_journal(db)
+
+    saver = SqliteSaver(sqlite3.connect(f"file:{db}?mode=ro", uri=True))
+    history = list(saver.list({"configurable": {"thread_id": "t"}}))
+    assert len(history) == 2
+    assert history[0].checkpoint["id"] == child["configurable"]["checkpoint_id"]
+    assert history[1].pending_writes == [("task", "ch", "write")]
+
+    got = saver.get_delta_channel_history(config=child, channels=["ch"])
+    assert got["ch"] == {"seed": "seed", "writes": [("task", "ch", "write")]}
+
+
 async def test_async_read_only_legacy_database_still_reads_delta_history(
     tmp_path: Path,
 ) -> None:
     db = tmp_path / "legacy.sqlite"
     child = _legacy_database_with_history(db)
+
+    async with aiosqlite.connect(f"file:{db}?mode=ro", uri=True) as conn:
+        saver = AsyncSqliteSaver(conn)
+        got = await saver.aget_delta_channel_history(config=child, channels=["ch"])
+
+    assert got["ch"] == {"seed": "seed", "writes": [("task", "ch", "write")]}
+
+
+async def test_async_read_only_legacy_database_without_wal_still_reads(
+    tmp_path: Path,
+) -> None:
+    db = tmp_path / "legacy.sqlite"
+    child = _legacy_database_with_history(db)
+    _use_rollback_journal(db)
 
     async with aiosqlite.connect(f"file:{db}?mode=ro", uri=True) as conn:
         saver = AsyncSqliteSaver(conn)
