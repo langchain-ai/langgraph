@@ -7,7 +7,7 @@ name = "langgraph-sdk"
 dynamic = ["version"]
 description = "SDK for interacting with LangGraph API"
 authors = []
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 readme = "README.md"
 license = "MIT"
 license-files = ['LICENSE']
@@ -44,7 +44,7 @@ lint = [
 dev = [
   { include-group = "test" },
   { include-group = "lint" },
-  "langgraph ; python_version >= '3.11'",
+  "langgraph",
   "pydantic>=2.12.4",
 ]
 
