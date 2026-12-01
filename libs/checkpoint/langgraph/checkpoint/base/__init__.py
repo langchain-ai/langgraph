@@ -3,18 +3,19 @@ from __future__ import annotations
 import copy
 import logging
 from collections.abc import AsyncIterator, Collection, Iterator, Mapping, Sequence
+from datetime import UTC
 from typing import (
     Any,
     Generic,
     Literal,
     NamedTuple,
+    NotRequired,
     TypedDict,
     TypeVar,
     cast,
 )
 
 from langchain_core.runnables import RunnableConfig
-from typing_extensions import NotRequired
 
 from langgraph.checkpoint.base.id import uuid6
 from langgraph.checkpoint.serde.base import SerializerProtocol, maybe_add_typed_methods
@@ -841,12 +842,12 @@ LATEST_VERSION = 2
 
 
 def empty_checkpoint() -> Checkpoint:
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     return Checkpoint(
         v=LATEST_VERSION,
         id=str(uuid6(clock_seq=-2)),
-        ts=datetime.now(timezone.utc).isoformat(),
+        ts=datetime.now(UTC).isoformat(),
         channel_values={},
         channel_versions={},
         versions_seen={},
@@ -863,9 +864,9 @@ def create_checkpoint(
     id: str | None = None,
 ) -> Checkpoint:
     """Create a checkpoint for the given channels."""
-    from datetime import datetime, timezone
+    from datetime import datetime
 
-    ts = datetime.now(timezone.utc).isoformat()
+    ts = datetime.now(UTC).isoformat()
     if channels is None:
         values = checkpoint["channel_values"]
     else:

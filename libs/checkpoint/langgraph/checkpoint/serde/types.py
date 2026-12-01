@@ -3,11 +3,10 @@ from typing import (
     Any,
     NamedTuple,
     Protocol,
+    Self,
     TypeVar,
     runtime_checkable,
 )
-
-from typing_extensions import Self
 
 ERROR = "__error__"
 SCHEDULED = "__scheduled__"

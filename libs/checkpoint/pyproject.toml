@@ -7,7 +7,7 @@ name = "langgraph-checkpoint"
 version = "4.3.2"
 description = "Library with base interfaces for LangGraph checkpoint savers."
 authors = []
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 readme = "README.md"
 license = "MIT"
 license-files = ['LICENSE']
@@ -68,7 +68,7 @@ lint.ignore = ["E501", "B008"]
 # still has deferred imports that have not been reviewed, so it stays exempt
 # for now.
 lint.per-file-ignores = { "langgraph/**" = ["PLC0415"] }
-target-version = "py310"
+target-version = "py311"
 
 [tool.ty.rules]
 deprecated = "ignore"

@@ -10,7 +10,7 @@ import tempfile
 import types
 import uuid
 from collections import deque
-from datetime import date, datetime, time, timezone
+from datetime import UTC, date, datetime, time, timezone
 from decimal import Decimal
 from enum import Enum
 from ipaddress import IPv4Address
@@ -800,7 +800,7 @@ def test_msgpack_safe_types_no_warning(caplog: pytest.LogCaptureFixture) -> None
         datetime.now(),
         date.today(),
         time(12, 30),
-        timezone.utc,
+        UTC,
         uuid.uuid4(),
         Decimal("123.45"),
         {1, 2, 3},
