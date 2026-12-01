@@ -11,7 +11,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Generic, Protocol, TypeVar
 from uuid import UUID
 
@@ -753,7 +753,7 @@ REVISIONS_TABLE = Table(
 def format_timestamp(ts) -> str:
     """Convert a timestamp (epoch ms or string) to a readable string."""
     if isinstance(ts, (int, float)):
-        dt = datetime.fromtimestamp(ts / 1000, tz=timezone.utc)
+        dt = datetime.fromtimestamp(ts / 1000, tz=UTC)
         return dt.strftime("%Y-%m-%d %H:%M:%S")
     return str(ts) if ts else ""
 
@@ -2903,7 +2903,7 @@ def deploy_metrics(
 ) -> None:
     if summary and raw:
         raise click.UsageError("--summary and --raw are mutually exclusive.")
-    end_time = end_time or datetime.now(timezone.utc).isoformat()
+    end_time = end_time or datetime.now(UTC).isoformat()
     if start_time is None:
         try:
             end = datetime.fromisoformat(end_time.replace("Z", "+00:00"))
@@ -2911,7 +2911,7 @@ def deploy_metrics(
             raise click.BadParameter(
                 "Expected an ISO8601 timestamp.", param_hint="--end-time"
             ) from exc
-        end = end.replace(tzinfo=end.tzinfo or timezone.utc).astimezone(timezone.utc)
+        end = end.replace(tzinfo=end.tzinfo or UTC).astimezone(UTC)
         start_time = (end - timedelta(minutes=15)).isoformat()
     params = {
         key: value
@@ -3234,7 +3234,7 @@ def deploy_logs(
         if ts is None:
             return
         if isinstance(ts, (int, float)):
-            dt = datetime.fromtimestamp(ts / 1000, tz=timezone.utc)
+            dt = datetime.fromtimestamp(ts / 1000, tz=UTC)
             payload["start_time"] = dt.isoformat()
         else:
             payload["start_time"] = str(ts)
