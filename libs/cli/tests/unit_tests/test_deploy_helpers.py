@@ -14,8 +14,6 @@ import pytest
 import langgraph_cli.deploy as deploy_mod
 from langgraph_cli.deploy import (
     BuildAndPush,
-    ById,
-    ByName,
     CreateOnlySettings,
     CustomerRegistrySource,
     DockerBuildCommand,
@@ -27,6 +25,7 @@ from langgraph_cli.deploy import (
     PublishedImage,
     RemoteBuildSource,
     RequestedPlacement,
+    StoredPlacement,
     Unplaced,
     _call_host_backend_with_optional_tenant,
     _create_host_backend_client,
@@ -816,7 +815,6 @@ class TestSelectSource:
         "remote_build_flag": None,
         "placement": RequestedPlacement(),
         "image_pull_secrets": (),
-        "selector": ByName("my-app"),
     }
     REPOSITORY = "registry.example.com/app"
 
@@ -1466,48 +1464,125 @@ def test_a_listener_without_an_id_is_refused(resource):
         Listener.from_resource(resource)
 
 
-def test_a_deployment_id_with_listener_flags_is_refused_without_probing_docker(
-    monkeypatch,
-):
-    def explode() -> tuple[bool, str | None]:
-        raise AssertionError("docker must not be probed for an argv-only conflict")
+class TestExistingDeploymentFromResource:
+    @pytest.mark.parametrize(
+        ("source_config", "placement", "image_pull_secrets"),
+        [
+            pytest.param(None, None, None, id="not_reported"),
+            pytest.param({}, None, None, id="empty_source_config"),
+            pytest.param(
+                {
+                    "listener_id": "listener-1",
+                    "listener_config": {"k8s_namespace": "a"},
+                },
+                StoredPlacement("listener-1", "a"),
+                None,
+                id="listener_and_namespace",
+            ),
+            pytest.param(
+                {"listener_id": "listener-1", "listener_config": {}},
+                StoredPlacement("listener-1", None),
+                None,
+                id="listener_without_a_reported_namespace",
+            ),
+            pytest.param(
+                {"listener_id": None, "listener_config": None},
+                StoredPlacement(None, None),
+                None,
+                id="created_without_a_listener",
+            ),
+            pytest.param({"listener_id": 1}, None, None, id="malformed_listener_id"),
+            pytest.param(
+                {"resource_spec": None}, None, frozenset(), id="no_resource_spec"
+            ),
+            pytest.param(
+                {"resource_spec": {"image_pull_secrets": None}},
+                None,
+                frozenset(),
+                id="no_image_pull_secrets",
+            ),
+            pytest.param(
+                {
+                    "resource_spec": {
+                        "image_pull_secrets": [{"name": "b"}, {"name": "a"}]
+                    }
+                },
+                None,
+                frozenset({"a", "b"}),
+                id="image_pull_secrets",
+            ),
+            pytest.param(
+                {"resource_spec": "unexpected"},
+                None,
+                None,
+                id="malformed_resource_spec",
+            ),
+        ],
+    )
+    def test_the_stored_create_only_values_are_read_or_left_unknown(
+        self, source_config, placement, image_pull_secrets
+    ):
+        resource = {"id": "dep-1", "source": "external_docker"}
+        if source_config is not None:
+            resource["source_config"] = source_config
 
-    monkeypatch.setattr(deploy_mod, "can_build_locally", explode)
-
-    with pytest.raises(click.UsageError, match="dep-1"):
-        _select_source(
-            push_to="registry.example.com/app",
-            image=None,
-            image_uri=None,
-            image_name=None,
-            tag=None,
-            remote_build_flag=None,
-            placement=RequestedPlacement(listener_id="listener-1"),
-            image_pull_secrets=(),
-            selector=ById("dep-1"),
+        assert ExistingDeployment.from_resource(
+            "dep-1", resource
+        ) == ExistingDeployment(
+            "dep-1", "external_docker", placement, image_pull_secrets
         )
 
 
-def test_a_deployment_id_with_image_pull_secrets_is_refused_without_probing_docker(
-    monkeypatch,
-):
-    def explode() -> tuple[bool, str | None]:
-        raise AssertionError("docker must not be probed for an argv-only conflict")
-
-    monkeypatch.setattr(deploy_mod, "can_build_locally", explode)
-
-    with pytest.raises(click.UsageError, match="dep-1"):
-        _select_source(
-            push_to="registry.example.com/app",
-            image=None,
-            image_uri=None,
-            image_name=None,
-            tag=None,
-            remote_build_flag=None,
-            placement=RequestedPlacement(),
-            image_pull_secrets=("regcred",),
-            selector=ById("dep-1"),
-        )
+class TestStoredPlacement:
+    @pytest.mark.parametrize(
+        ("stored", "requested", "allowed"),
+        [
+            pytest.param(
+                StoredPlacement("listener-1", "a"),
+                RequestedPlacement("listener-1", "a"),
+                True,
+                id="same_listener_and_namespace",
+            ),
+            pytest.param(
+                StoredPlacement("listener-1", "a"),
+                RequestedPlacement(k8s_namespace="a"),
+                True,
+                id="same_namespace_alone",
+            ),
+            pytest.param(
+                StoredPlacement("listener-1", "a"),
+                RequestedPlacement("listener-2"),
+                False,
+                id="other_listener",
+            ),
+            pytest.param(
+                StoredPlacement("listener-1", "a"),
+                RequestedPlacement("listener-1", "b"),
+                False,
+                id="other_namespace",
+            ),
+            pytest.param(
+                StoredPlacement(None, None),
+                RequestedPlacement("listener-1"),
+                False,
+                id="created_without_a_listener",
+            ),
+            pytest.param(
+                StoredPlacement("listener-1", None),
+                RequestedPlacement("listener-1"),
+                True,
+                id="known_listener_with_an_unreported_namespace",
+            ),
+            pytest.param(
+                StoredPlacement("listener-1", None),
+                RequestedPlacement("listener-1", "a"),
+                False,
+                id="namespace_that_was_not_reported",
+            ),
+        ],
+    )
+    def test_only_the_passed_values_must_match(self, stored, requested, allowed):
+        assert stored.allows(requested) is allowed
 
 
 class TestResourceSpec:
@@ -1540,18 +1615,55 @@ class TestCreateOnlySettings:
     def test_a_valid_secret_name_is_accepted(self):
         CreateOnlySettings(RequestedPlacement(), ("regcred-1.example",))
 
-    def test_ensure_not_existing_mentions_the_api_and_ui_for_pull_secrets(self):
+    def test_unknown_pull_secrets_point_to_the_api_and_ui(self):
         settings = CreateOnlySettings(RequestedPlacement(), ("regcred",))
         with pytest.raises(click.UsageError, match="API or the LangSmith UI"):
-            settings.ensure_not_existing("dep-1")
+            settings.ensure_unchanged(ExistingDeployment("dep-1", "external_docker"))
 
-    def test_ensure_not_existing_keeps_the_placement_message_unchanged(self):
+    def test_an_unknown_placement_keeps_the_original_message(self):
         settings = CreateOnlySettings(RequestedPlacement(listener_id="listener-1"))
         with pytest.raises(
             click.UsageError,
-            match="Listener and namespace are fixed when an Agent Server is created",
+            match=(
+                "Listener and namespace are fixed when an Agent Server is created. "
+                "Agent Server dep-1 already exists, so drop --listener-id and "
+                "--k8s-namespace, or create a new Agent Server with a different --name."
+            ),
         ):
-            settings.ensure_not_existing("dep-1")
+            settings.ensure_unchanged(ExistingDeployment("dep-1", "external_docker"))
+
+    def test_an_unreported_namespace_names_the_listener_and_asks_to_drop_the_namespace(
+        self,
+    ):
+        settings = CreateOnlySettings(RequestedPlacement("listener-1", "a"))
+        with pytest.raises(
+            click.UsageError,
+            match=(
+                "Agent Server dep-1 runs on listener listener-1, but its namespace "
+                "was not reported, so pass --listener-id listener-1 without "
+                "--k8s-namespace, or drop both flags, or create a new Agent Server "
+                "with a different --name."
+            ),
+        ):
+            settings.ensure_unchanged(
+                ExistingDeployment(
+                    "dep-1", "external_docker", StoredPlacement("listener-1", None)
+                )
+            )
+
+    def test_equal_values_pass_without_a_refusal(self):
+        settings = CreateOnlySettings(
+            RequestedPlacement("listener-1", "a"), ("regcred",)
+        )
+
+        settings.ensure_unchanged(
+            ExistingDeployment(
+                "dep-1",
+                "external_docker",
+                StoredPlacement("listener-1", "a"),
+                frozenset({"regcred"}),
+            )
+        )
 
 
 class TestPlacementOnAKnownListener:

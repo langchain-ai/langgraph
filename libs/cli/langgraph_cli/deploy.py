@@ -290,6 +290,17 @@ class RequestedPlacement:
         return self.k8s_namespace
 
 
+@dataclass(frozen=True, slots=True)
+class StoredPlacement:
+    listener_id: str | None
+    k8s_namespace: str | None
+
+    def allows(self, requested: RequestedPlacement) -> bool:
+        return requested.listener_id in (None, self.listener_id) and (
+            requested.k8s_namespace in (None, self.k8s_namespace)
+        )
+
+
 def _describe_listeners(listeners: Sequence[Listener]) -> str:
     shown = listeners[:_LISTENERS_SHOWN]
     lines = [
@@ -306,6 +317,21 @@ def _describe_listeners(listeners: Sequence[Listener]) -> str:
 class ExistingDeployment:
     id: str
     source: str | None
+    placement: StoredPlacement | None = None
+    image_pull_secrets: frozenset[str] | None = None
+
+    @classmethod
+    def from_resource(
+        cls, deployment_id: str, resource: Mapping[str, object]
+    ) -> "ExistingDeployment":
+        source_config = resource.get("source_config")
+        stored = source_config if isinstance(source_config, Mapping) else {}
+        return cls(
+            deployment_id,
+            _source_of(resource),
+            _stored_placement(stored),
+            _stored_image_pull_secrets(stored),
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -517,12 +543,47 @@ def _source_of(resource: object) -> str | None:
     return source if isinstance(source, str) else None
 
 
+def _stored_placement(source_config: Mapping[str, object]) -> StoredPlacement | None:
+    if "listener_id" not in source_config:
+        return None
+    listener_id = source_config["listener_id"]
+    if listener_id is not None and not isinstance(listener_id, str):
+        return None
+    listener_config = source_config.get("listener_config")
+    namespace = (
+        listener_config.get("k8s_namespace")
+        if isinstance(listener_config, Mapping)
+        else None
+    )
+    return StoredPlacement(
+        listener_id, namespace if isinstance(namespace, str) else None
+    )
+
+
+def _stored_image_pull_secrets(
+    source_config: Mapping[str, object],
+) -> frozenset[str] | None:
+    if "resource_spec" not in source_config:
+        return None
+    resource_spec = source_config["resource_spec"] or {}
+    if not isinstance(resource_spec, Mapping):
+        return None
+    entries = resource_spec.get("image_pull_secrets") or []
+    if not isinstance(entries, list):
+        return None
+    return frozenset(
+        entry["name"]
+        for entry in entries
+        if isinstance(entry, Mapping) and isinstance(entry.get("name"), str)
+    )
+
+
 def find_deployment_by_name(
     client: HostBackendClient, name: str
 ) -> ExistingDeployment | None:
     for resource in client.list_deployments(name=name, name_contains=name):
         if resource.get("name") == name and resource.get("id"):
-            return ExistingDeployment(str(resource["id"]), _source_of(resource))
+            return ExistingDeployment.from_resource(str(resource["id"]), resource)
     return None
 
 
@@ -829,7 +890,7 @@ def _fetch_deployment(
     resource = _call_host_backend_with_optional_tenant(
         client, lambda c: c.get_deployment(selector.deployment_id)
     )
-    return ExistingDeployment(selector.deployment_id, _source_of(resource)), step + 1
+    return ExistingDeployment.from_resource(selector.deployment_id, resource), step + 1
 
 
 def _find_deployment(
@@ -858,7 +919,7 @@ def _find_deployment(
             )
         found = next(
             (
-                ExistingDeployment(str(dep["id"]), _source_of(dep))
+                ExistingDeployment.from_resource(str(dep["id"]), dep)
                 for dep in existing
                 if dep.get("id") and not dep.get("is_preview")
             ),
@@ -1773,11 +1834,39 @@ _K8S_SECRET_NAME_RE = re.compile(
 )
 
 
+def _placement_refusal(stored: StoredPlacement | None) -> str:
+    if stored is None:
+        return "already exists, so drop --listener-id and --k8s-namespace"
+    if stored.listener_id is None:
+        return (
+            "was created without a listener, so drop --listener-id and --k8s-namespace"
+        )
+    if stored.k8s_namespace is None:
+        return (
+            f"runs on listener {stored.listener_id}, but its namespace was not "
+            f"reported, so pass --listener-id {stored.listener_id} without "
+            "--k8s-namespace, or drop both flags"
+        )
+    return (
+        f"runs on listener {stored.listener_id} in namespace "
+        f"{stored.k8s_namespace}, so pass those values or drop --listener-id "
+        "and --k8s-namespace"
+    )
+
+
+def _pull_secrets_refusal(stored: frozenset[str] | None) -> str:
+    remedy = (
+        "drop --image-pull-secret and update resource_spec through the API or "
+        "the LangSmith UI instead"
+    )
+    if stored is None:
+        return f"already exists, so {remedy}"
+    held = ", ".join(sorted(stored)) or "no image pull secrets"
+    return f"uses {held}, so pass the same secrets or {remedy}"
+
+
 @dataclass(frozen=True, slots=True)
 class CreateOnlySettings:
-    """Options for an external-image deployment that only apply when
-    creating one, never when updating an existing deployment."""
-
     placement: RequestedPlacement
     image_pull_secrets: tuple[str, ...] = ()
 
@@ -1801,21 +1890,26 @@ class CreateOnlySettings:
                 "apply when creating an Agent Server with --push-to or --image-uri."
             )
 
-    def ensure_not_existing(self, deployment_id: str) -> None:
-        if self.placement.requested:
+    def ensure_unchanged(self, existing: ExistingDeployment) -> None:
+        stored_placement = existing.placement
+        if self.placement.requested and not (
+            stored_placement is not None and stored_placement.allows(self.placement)
+        ):
             raise click.UsageError(
                 "Listener and namespace are fixed when an Agent Server is "
-                f"created. Agent Server {deployment_id} already exists, so "
-                "drop --listener-id and --k8s-namespace, or create a new "
-                "Agent Server with a different --name."
+                f"created. Agent Server {existing.id} "
+                f"{_placement_refusal(stored_placement)}, or create a new Agent "
+                "Server with a different --name."
             )
-        if self.image_pull_secrets:
+        stored_secrets = existing.image_pull_secrets
+        if self.image_pull_secrets and stored_secrets != frozenset(
+            self.image_pull_secrets
+        ):
             raise click.UsageError(
                 "langgraph deploy does not update image pull secrets on an "
-                f"existing Agent Server. Agent Server {deployment_id} already "
-                "exists, so drop --image-pull-secret and update resource_spec "
-                "through the API or the LangSmith UI instead, or create a "
-                "new Agent Server with a different --name."
+                f"existing Agent Server. Agent Server {existing.id} "
+                f"{_pull_secrets_refusal(stored_secrets)}, or create a new "
+                "Agent Server with a different --name."
             )
 
 
@@ -1844,7 +1938,7 @@ class CustomerRegistrySource:
         self, ctx: DeployContext, existing: ExistingDeployment, step: int
     ) -> DeployOutcome:
         _ensure_customer_registry_source(existing)
-        self.create_only.ensure_not_existing(existing.id)
+        self.create_only.ensure_unchanged(existing)
         image_uri, step = self._publish(ctx, step)
         _log_deploy_step(step, f"Updating Agent Server {existing.id}")
         updated = ctx.client.update_deployment(
@@ -1985,12 +2079,9 @@ def _select_source(
     remote_build_flag: bool | None,
     placement: RequestedPlacement,
     image_pull_secrets: tuple[str, ...],
-    selector: DeploymentSelector,
 ) -> DeploymentSource:
     create_only = CreateOnlySettings(placement, image_pull_secrets)
     create_only.ensure_creatable(push_to, image_uri)
-    if create_only.requested and isinstance(selector, ById):
-        create_only.ensure_not_existing(selector.deployment_id)
     if image_uri is not None:
         if push_to is not None:
             raise click.UsageError("--image-uri cannot be combined with --push-to.")
@@ -2624,7 +2715,6 @@ def _deploy_cmd(
         remote_build_flag=remote_build_flag,
         placement=RequestedPlacement(listener_id, k8s_namespace),
         image_pull_secrets=image_pull_secrets,
-        selector=selector,
     )
 
     client = _create_host_backend_client(host_url, api_key, env_vars=env_vars)
