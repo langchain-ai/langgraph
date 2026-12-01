@@ -291,7 +291,7 @@ class AsyncSqliteStore(AsyncBatchedBaseStore, BaseSqliteStore):
                             timeout=interval * 60,
                         )
                         break
-                    except asyncio.TimeoutError:
+                    except TimeoutError:
                         pass
 
                     expired_items = await self.sweep_ttl()
@@ -328,7 +328,7 @@ class AsyncSqliteStore(AsyncBatchedBaseStore, BaseSqliteStore):
             try:
                 await asyncio.wait_for(self._ttl_sweeper_task, timeout=timeout)
                 success = True
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 success = False
         else:
             await self._ttl_sweeper_task

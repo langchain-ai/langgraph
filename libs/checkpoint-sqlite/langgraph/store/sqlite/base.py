@@ -376,7 +376,7 @@ class BaseSqliteStore:
             insertion_params = []
             vector_values = []
             embedding_request_params = []
-            now = datetime.datetime.now(datetime.timezone.utc)
+            now = datetime.datetime.now(datetime.UTC)
 
             # First handle main store insertions
             for op in inserts:
