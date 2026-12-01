@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import logging
-import sys
 import warnings
 from collections.abc import AsyncIterator, Callable, Mapping
 from typing import Any, cast
@@ -26,8 +24,6 @@ from langgraph_sdk.errors import (
 )
 from langgraph_sdk.schema import QueryParamTypes, StreamPart
 from langgraph_sdk.sse import SSEDecoder, aiter_lines_raw
-
-logger = logging.getLogger(__name__)
 
 
 class HttpClient:
@@ -167,10 +163,7 @@ class HttpClient:
                 r.raise_for_status()
             except httpx.HTTPStatusError as e:
                 body = (await r.aread()).decode()
-                if sys.version_info >= (3, 11):
-                    e.add_note(body)
-                else:
-                    logger.error(f"Error from langgraph-api: {body}", exc_info=e)
+                e.add_note(body)
                 raise e
             loc = r.headers.get("location")
             if reconnect_limit <= 0 or not loc:

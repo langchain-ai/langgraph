@@ -10,12 +10,13 @@ from typing import (
     ClassVar,
     Literal,
     NamedTuple,
+    NotRequired,
     Protocol,
     TypeAlias,
     Union,
 )
 
-from typing_extensions import NotRequired, TypedDict
+from typing_extensions import TypedDict
 
 Json = dict[str, Any] | None
 """Represents a JSON-like structure, which can be None or a dictionary with string keys and any values."""

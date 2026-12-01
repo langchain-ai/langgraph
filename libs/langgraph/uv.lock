@@ -1831,7 +1831,7 @@ requires-dist = [
 [package.metadata.requires-dev]
 dev = [
     { name = "codespell" },
-    { name = "langgraph", marker = "python_full_version >= '3.11'", editable = "." },
+    { name = "langgraph", editable = "." },
     { name = "pydantic", specifier = ">=2.12.4" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
