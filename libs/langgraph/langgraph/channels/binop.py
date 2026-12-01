@@ -1,9 +1,8 @@
 import collections.abc
 from collections.abc import Callable, Sequence
-from typing import Any, Generic
+from typing import Any, Generic, NotRequired, Required, Self
 
 from langgraph.checkpoint.serde.types import _DeltaSnapshot
-from typing_extensions import NotRequired, Required, Self
 
 from langgraph._internal._constants import OVERWRITE
 from langgraph._internal._typing import MISSING

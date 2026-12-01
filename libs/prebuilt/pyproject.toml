@@ -41,7 +41,7 @@ test = [
     "pytest-mock",
     "pytest-watcher",
     "langchain-core",
-    "langgraph",
+    "langgraph ; python_version >= '3.11'",
     "langgraph-checkpoint",
     "langgraph-checkpoint-sqlite",
     "langgraph-checkpoint-postgres",

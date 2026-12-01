@@ -44,7 +44,7 @@ lint = [
 dev = [
   { include-group = "test" },
   { include-group = "lint" },
-  "langgraph",
+  "langgraph ; python_version >= '3.11'",
   "pydantic>=2.12.4",
 ]
 

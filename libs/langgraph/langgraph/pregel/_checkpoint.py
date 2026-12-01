@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from inspect import signature
 from typing import Any, Literal
 
@@ -46,7 +46,7 @@ def empty_checkpoint() -> Checkpoint:
     return Checkpoint(
         v=LATEST_VERSION,
         id=str(uuid6(clock_seq=-2)),
-        ts=datetime.now(timezone.utc).isoformat(),
+        ts=datetime.now(UTC).isoformat(),
         channel_values={},
         channel_versions={},
         versions_seen={},
@@ -290,7 +290,7 @@ def create_checkpoint(
     saver stored. A snapshotted channel whose version has not moved since
     then is bumped.
     """
-    ts = datetime.now(timezone.utc).isoformat()
+    ts = datetime.now(UTC).isoformat()
     channels_to_snapshot = channels_to_snapshot or set()
     bumped: dict[str, tuple[Any, Any]] = {}
     if channels is None:

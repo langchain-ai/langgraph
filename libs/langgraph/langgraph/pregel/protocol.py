@@ -2,11 +2,10 @@ from __future__ import annotations
 
 from abc import abstractmethod
 from collections.abc import AsyncIterator, Callable, Iterator, Sequence
-from typing import Any, Generic, Literal, overload
+from typing import Any, Generic, Literal, Self, overload
 
 from langchain_core.runnables import Runnable, RunnableConfig
 from langchain_core.runnables.graph import Graph as DrawableGraph
-from typing_extensions import Self
 
 from langgraph.types import (
     All,

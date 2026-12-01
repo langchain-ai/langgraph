@@ -12,6 +12,7 @@ from typing import (
     Generic,
     Literal,
     NamedTuple,
+    NotRequired,
     final,
     overload,
 )
@@ -22,7 +23,6 @@ from langchain_core.runnables import Runnable, RunnableConfig
 from langgraph.checkpoint.base import BaseCheckpointSaver, CheckpointMetadata
 from pydantic import TypeAdapter, ValidationError
 from typing_extensions import (
-    NotRequired,
     TypeAliasType,
     TypedDict,
     TypeVar,

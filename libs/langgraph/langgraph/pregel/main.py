@@ -24,6 +24,7 @@ from typing import (
     Any,
     Generic,
     Literal,
+    Self,
     cast,
     get_type_hints,
     overload,
@@ -52,7 +53,7 @@ from langgraph.checkpoint.base import (
 )
 from langgraph.store.base import BaseStore
 from pydantic import BaseModel, TypeAdapter
-from typing_extensions import Self, Unpack, deprecated, is_typeddict
+from typing_extensions import Unpack, deprecated, is_typeddict
 
 from langgraph._internal import _serde
 from langgraph._internal._config import (

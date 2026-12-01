@@ -33,7 +33,7 @@ def _convert_future_exc(exc: BaseException) -> BaseException:
     if exc_class is concurrent.futures.CancelledError:
         return asyncio.CancelledError(*exc.args)
     elif exc_class is concurrent.futures.TimeoutError:
-        return asyncio.TimeoutError(*exc.args)
+        return TimeoutError(*exc.args)
     elif exc_class is concurrent.futures.InvalidStateError:
         return asyncio.InvalidStateError(*exc.args)
     else:

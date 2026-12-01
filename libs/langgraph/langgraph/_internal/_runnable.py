@@ -186,7 +186,7 @@ def create_task_in_config_context(
 
 
 # Before Python 3.11 native StrEnum is not available
-class StrEnum(str, enum.Enum):
+class StrEnum(str, enum.Enum):  # noqa: UP042
     """A string enum."""
 
 

@@ -3,11 +3,10 @@ from __future__ import annotations
 import collections.abc
 import copy as _copy
 from collections.abc import Callable, Sequence
-from typing import Any, Generic
+from typing import Any, Generic, Self
 
 from langgraph.checkpoint.base import PendingWrite
 from langgraph.checkpoint.serde.types import _DeltaSnapshot
-from typing_extensions import Self
 
 from langgraph._internal._typing import MISSING
 from langgraph.channels.base import BaseChannel, Value

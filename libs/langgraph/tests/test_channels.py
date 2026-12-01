@@ -1,13 +1,13 @@
 import operator
 from collections.abc import Sequence
-from typing import Annotated
+from typing import Annotated, NotRequired
 
 import orjson
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.serde.types import _DeltaSnapshot
-from typing_extensions import NotRequired, TypedDict
+from typing_extensions import TypedDict
 
 from langgraph._internal._constants import OVERWRITE
 from langgraph._internal._typing import MISSING

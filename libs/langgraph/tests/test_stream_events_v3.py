@@ -10,7 +10,7 @@ import copy
 import operator
 import sys
 from dataclasses import dataclass
-from typing import Annotated, Any, TypeVar
+from typing import Annotated, Any, TypeVar, assert_type
 
 import pytest
 from langchain_core.language_models.chat_model_stream import (
@@ -20,7 +20,7 @@ from langchain_core.language_models.chat_model_stream import (
 from langchain_core.messages import AIMessage, BaseMessage
 from langgraph.checkpoint.memory import InMemorySaver
 from pydantic import BaseModel, ValidationError
-from typing_extensions import TypedDict, assert_type
+from typing_extensions import TypedDict
 
 from langgraph._internal._constants import INTERRUPT
 from langgraph.constants import END, START
