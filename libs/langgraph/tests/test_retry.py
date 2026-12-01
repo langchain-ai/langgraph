@@ -899,7 +899,7 @@ async def test_arun_with_retry_does_not_swallow_proc_asyncio_timeout():
         async def ainvoke(self, input, config):
             nonlocal calls
             calls += 1
-            raise asyncio.TimeoutError("inner")
+            raise TimeoutError("inner")
 
     # `retry_on=NodeTimeoutError` + `calls == 1` is the load-bearing assertion:
     # if the proc's TimeoutError were misclassified as NodeTimeoutError it

@@ -7,7 +7,7 @@ name = "langgraph"
 version = "1.2.25"
 description = "Building stateful, multi-actor applications with LLMs"
 authors = []
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 readme = "README.md"
 license = "MIT"
 license-files = ['LICENSE']
@@ -18,7 +18,6 @@ classifiers = [
     'Programming Language :: Python :: Implementation :: PyPy',
     'Programming Language :: Python :: 3',
     'Programming Language :: Python :: 3 :: Only',
-    'Programming Language :: Python :: 3.10',
     'Programming Language :: Python :: 3.11',
     'Programming Language :: Python :: 3.12',
     'Programming Language :: Python :: 3.13',
@@ -64,8 +63,8 @@ test = [
     "pyperf",
     "py-spy",
     "pycryptodome",
-    "langgraph-cli; python_version >= '3.11' and python_version < '3.14'",
-    "langgraph-cli[inmem]; python_version >= '3.11' and python_version < '3.14'",
+    "langgraph-cli; python_version < '3.14'",
+    "langgraph-cli[inmem]; python_version < '3.14'",
     "redis",
 ]
 lint = [
@@ -98,7 +97,7 @@ lint.per-file-ignores = { "langgraph/**" = ["PLC0415"] }
 line-length = 88
 indent-width = 4
 extend-include = ["*.ipynb"]
-target-version = "py310"
+target-version = "py311"
 
 [tool.ruff.lint.flake8-tidy-imports.banned-api]
 "typing.TypedDict".msg = "Use typing_extensions.TypedDict instead."

@@ -11,11 +11,12 @@ from contextlib import (
     AsyncExitStack,
     ExitStack,
 )
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from types import TracebackType
 from typing import (
     Any,
     Literal,
+    Self,
     TypeVar,
     cast,
 )
@@ -34,7 +35,7 @@ from langgraph.checkpoint.base import (
     PendingWrite,
 )
 from langgraph.store.base import BaseStore
-from typing_extensions import ParamSpec, Self
+from typing_extensions import ParamSpec
 
 from langgraph._internal._config import patch_configurable
 from langgraph._internal._constants import (
@@ -1478,7 +1479,7 @@ class PregelLoop:
         else:
             stub_cp = empty_checkpoint()
             stub_cp["id"] = self.checkpoint_id_saved
-            stub_cp["ts"] = datetime.now(timezone.utc).isoformat()
+            stub_cp["ts"] = datetime.now(UTC).isoformat()
             # Stub has no parent (checkpoint_id=None in config).
             stub_put_config = patch_configurable(
                 self._initial_checkpoint_config,
@@ -1633,7 +1634,7 @@ class PregelLoop:
                             "step": self.step - 1
                             if mode == "checkpoints"
                             else self.step,
-                            "timestamp": datetime.now(timezone.utc).isoformat(),
+                            "timestamp": datetime.now(UTC).isoformat(),
                             "type": "checkpoint"
                             if mode == "checkpoints"
                             else "task_result"

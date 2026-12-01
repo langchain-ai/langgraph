@@ -1,5 +1,3 @@
-import asyncio
-import sys
 from typing import Any
 
 from langchain_core.runnables import RunnableConfig
@@ -15,14 +13,6 @@ def _no_op_stream_writer(c: Any) -> None:
 
 
 def get_config() -> RunnableConfig:
-    if sys.version_info < (3, 11):
-        try:
-            if asyncio.current_task():
-                raise RuntimeError(
-                    "Python 3.11 or later required to use this in an async context"
-                )
-        except RuntimeError:
-            pass
     if var_config := var_child_runnable_config.get():
         return var_config
     else:

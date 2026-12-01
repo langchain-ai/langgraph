@@ -13,7 +13,7 @@ from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from random import randrange
-from typing import Annotated, Any, Literal, get_type_hints
+from typing import Annotated, Any, Literal, NotRequired, get_type_hints
 from unittest.mock import patch
 
 import pytest
@@ -52,7 +52,7 @@ from langsmith import traceable
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from pytest_mock import MockerFixture
 from syrupy import SnapshotAssertion
-from typing_extensions import NotRequired, TypedDict
+from typing_extensions import TypedDict
 
 from langgraph._internal._constants import CONFIG_KEY_NODE_FINISHED, ERROR, PULL
 from langgraph.channels.binop import BinaryOperatorAggregate
@@ -4323,7 +4323,7 @@ def test_store_injected(
 
 
 def test_enum_node_names():
-    class NodeName(str, enum.Enum):
+    class NodeName(str, enum.Enum):  # noqa: UP042
         BAZ = "baz"
 
     class State(TypedDict):

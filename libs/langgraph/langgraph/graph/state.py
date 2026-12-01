@@ -16,6 +16,9 @@ from typing import (
     Any,
     Generic,
     Literal,
+    NotRequired,
+    Required,
+    Self,
     TypeVar,
     Union,
     cast,
@@ -30,7 +33,7 @@ from langgraph.cache.base import BaseCache
 from langgraph.checkpoint.base import Checkpoint
 from langgraph.store.base import BaseStore
 from pydantic import BaseModel, TypeAdapter
-from typing_extensions import NotRequired, Required, Self, Unpack, is_typeddict
+from typing_extensions import Unpack, is_typeddict
 
 from langgraph._internal import _serde
 from langgraph._internal._constants import (

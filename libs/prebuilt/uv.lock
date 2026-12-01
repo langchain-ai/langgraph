@@ -410,8 +410,8 @@ dev = [
     { name = "langgraph-checkpoint", editable = "../checkpoint" },
     { name = "langgraph-checkpoint-postgres", editable = "../checkpoint-postgres" },
     { name = "langgraph-checkpoint-sqlite", editable = "../checkpoint-sqlite" },
-    { name = "langgraph-cli", marker = "python_full_version >= '3.11' and python_full_version < '3.14'", editable = "../cli" },
-    { name = "langgraph-cli", extras = ["inmem"], marker = "python_full_version >= '3.11' and python_full_version < '3.14'", editable = "../cli" },
+    { name = "langgraph-cli", marker = "python_full_version < '3.14'", editable = "../cli" },
+    { name = "langgraph-cli", extras = ["inmem"], marker = "python_full_version < '3.14'", editable = "../cli" },
     { name = "langgraph-prebuilt", editable = "." },
     { name = "langgraph-sdk", editable = "../sdk-py" },
     { name = "psycopg", extras = ["binary"] },
@@ -443,8 +443,8 @@ test = [
     { name = "langgraph-checkpoint", editable = "../checkpoint" },
     { name = "langgraph-checkpoint-postgres", editable = "../checkpoint-postgres" },
     { name = "langgraph-checkpoint-sqlite", editable = "../checkpoint-sqlite" },
-    { name = "langgraph-cli", marker = "python_full_version >= '3.11' and python_full_version < '3.14'", editable = "../cli" },
-    { name = "langgraph-cli", extras = ["inmem"], marker = "python_full_version >= '3.11' and python_full_version < '3.14'", editable = "../cli" },
+    { name = "langgraph-cli", marker = "python_full_version < '3.14'", editable = "../cli" },
+    { name = "langgraph-cli", extras = ["inmem"], marker = "python_full_version < '3.14'", editable = "../cli" },
     { name = "langgraph-prebuilt", editable = "." },
     { name = "langgraph-sdk", editable = "../sdk-py" },
     { name = "psycopg", extras = ["binary"] },
@@ -618,7 +618,7 @@ dependencies = [
 dev = [
     { name = "codespell" },
     { name = "langchain-core" },
-    { name = "langgraph" },
+    { name = "langgraph", marker = "python_full_version >= '3.11'" },
     { name = "langgraph-checkpoint" },
     { name = "langgraph-checkpoint-postgres" },
     { name = "langgraph-checkpoint-sqlite" },
@@ -638,7 +638,7 @@ lint = [
 ]
 test = [
     { name = "langchain-core" },
-    { name = "langgraph" },
+    { name = "langgraph", marker = "python_full_version >= '3.11'" },
     { name = "langgraph-checkpoint" },
     { name = "langgraph-checkpoint-postgres" },
     { name = "langgraph-checkpoint-sqlite" },
@@ -660,7 +660,7 @@ requires-dist = [
 dev = [
     { name = "codespell" },
     { name = "langchain-core" },
-    { name = "langgraph", editable = "../langgraph" },
+    { name = "langgraph", marker = "python_full_version >= '3.11'", editable = "../langgraph" },
     { name = "langgraph-checkpoint", editable = "../checkpoint" },
     { name = "langgraph-checkpoint-postgres", editable = "../checkpoint-postgres" },
     { name = "langgraph-checkpoint-sqlite", editable = "../checkpoint-sqlite" },
@@ -680,7 +680,7 @@ lint = [
 ]
 test = [
     { name = "langchain-core" },
-    { name = "langgraph", editable = "../langgraph" },
+    { name = "langgraph", marker = "python_full_version >= '3.11'", editable = "../langgraph" },
     { name = "langgraph-checkpoint", editable = "../checkpoint" },
     { name = "langgraph-checkpoint-postgres", editable = "../checkpoint-postgres" },
     { name = "langgraph-checkpoint-sqlite", editable = "../checkpoint-sqlite" },
@@ -715,7 +715,7 @@ requires-dist = [
 [package.metadata.requires-dev]
 dev = [
     { name = "codespell" },
-    { name = "langgraph", editable = "../langgraph" },
+    { name = "langgraph", marker = "python_full_version >= '3.11'", editable = "../langgraph" },
     { name = "pydantic", specifier = ">=2.12.4" },
     { name = "pytest" },
     { name = "pytest-asyncio" },

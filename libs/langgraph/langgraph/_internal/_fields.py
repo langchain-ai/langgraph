@@ -4,10 +4,19 @@ import dataclasses
 import types
 import weakref
 from collections.abc import Generator, Sequence
-from typing import Annotated, Any, Optional, Union, get_origin, get_type_hints
+from typing import (
+    Annotated,
+    Any,
+    NotRequired,
+    Optional,
+    Required,
+    Union,
+    get_origin,
+    get_type_hints,
+)
 
 from pydantic import BaseModel
-from typing_extensions import NotRequired, ReadOnly, Required
+from typing_extensions import ReadOnly
 
 from langgraph._internal._typing import MISSING
 

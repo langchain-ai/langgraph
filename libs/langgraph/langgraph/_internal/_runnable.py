@@ -185,8 +185,9 @@ def create_task_in_config_context(
         return context.run(lambda: asyncio.create_task(coro_factory()))
 
 
-# Before Python 3.11 native StrEnum is not available
-class StrEnum(str, enum.Enum):
+# Kept as a (str, Enum) subclass rather than enum.StrEnum for backward
+# compatibility with Python < 3.11: str() of a member stays "Class.MEMBER".
+class StrEnum(str, enum.Enum):  # noqa: UP042
     """A string enum."""
 
 

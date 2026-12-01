@@ -6,6 +6,7 @@ from dataclasses import asdict
 from typing import (
     Any,
     Literal,
+    Self,
     cast,
     overload,
 )
@@ -41,7 +42,6 @@ from langgraph_sdk.schema import (
 from langgraph_sdk.schema import (
     StreamMode as StreamModeSDK,
 )
-from typing_extensions import Self
 
 from langgraph._internal._config import merge_configs
 from langgraph._internal._constants import (
