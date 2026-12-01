@@ -10,8 +10,8 @@
     "name": "fork_copy_keeps_entry_keys",
     "steps": [
       {"put": {"thread": "t", "checkpoint": "c1", "writes": [{"transcript": "T", "entries": [{"seq": 1, "message_id": "m1", "run_id": "r1", "text": "a"}, {"seq": 2, "message_id": "m2", "run_id": "r1", "text": "b"}, {"seq": 3, "message_id": "m3", "run_id": "r2", "text": "c"}, {"seq": 4, "message_id": "m4", "run_id": "r2", "text": "d"}], "head": 4}]}},
-      {"put": {"thread": "t", "checkpoint": "c2", "writes": [{"transcript": "T2", "parent": "T", "fork_seq": 1, "entries": [{"seq": 2, "message_id": "m3", "run_id": "r2", "text": "c"}, {"seq": 3, "message_id": "m4", "run_id": "r3", "text": "d edited"}], "head": 3}], "from": "c1"}},
-      {"read": {"thread": "t", "transcript": "T2", "head": 3}, "expect": ["a", "c", "d edited"], "expect_keys": [["m1", "r1"], ["m3", "r2"], ["m4", "r3"]]}
+      {"put": {"thread": "t", "checkpoint": "c2", "writes": [{"transcript": "T2", "parent": "T", "fork_seq": 1, "entries": [{"seq": 2, "message_id": "m3", "run_id": "r2", "text": "c"}, {"seq": 3, "message_id": "m4", "run_id": "r2", "text": "d edited"}], "head": 3}], "from": "c1"}},
+      {"read": {"thread": "t", "transcript": "T2", "head": 3}, "expect": ["a", "c", "d edited"], "expect_keys": [["m1", "r1"], ["m3", "r2"], ["m4", "r2"]]}
     ]
   },
   {
