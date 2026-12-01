@@ -241,6 +241,12 @@ class PregelLoop:
     # drain this list so the write is durable before the handler starts.
     _error_handler_write_futs: list[Any] | None = None
 
+    # Futures from `checkpointer.put_writes` calls in `durability="sync"` mode,
+    # keyed by `task_id`. Used both before step 0 starts (to flush `_first`
+    # writes) and by `PregelRunner` (to delay resolving Functional API `@task`
+    # futures until the task's writes have been durably persisted).
+    _sync_write_futs: dict[str, Any]
+
     # Exit-mode accumulator: every delta-channel write produced during this
     # run (input writes from `_first` + per-superstep writes captured in
     # `after_tick`). At exit, `_put_exit_delta_writes` filters out channels
@@ -370,6 +376,7 @@ class PregelLoop:
         self.retry_policy = retry_policy
         self.cache_policy = cache_policy
         self.durability = durability
+        self._sync_write_futs = {}
         # Channel types are fixed for the run, so per-step code reads these
         # instead of scanning every channel.
         self._has_untracked_channels = any(
@@ -572,9 +579,14 @@ class PregelLoop:
                 c == ERROR_SOURCE_NODE for c, _ in writes
             ):
                 self._error_handler_write_futs.append(fut)
+            if self.durability == "sync":
+                self._sync_write_futs[task_id] = fut
         # output writes
         if hasattr(self, "tasks"):
             self.output_writes(task_id, writes, cached=cached)
+
+    def get_sync_write_fut(self, task_id: str) -> Any | None:
+        return self._sync_write_futs.get(task_id)
 
     def _put_pending_writes(self) -> None:
         if self.checkpointer_put_writes is None:
@@ -780,6 +792,7 @@ class PregelLoop:
                 self._exit_delta_writes.append((self.step, tid, path, ch, v))
         # clear pending writes
         self.checkpoint_pending_writes.clear()
+        self._sync_write_futs.clear()
         # only replay (re-execute) done tasks on the first tick
         self.is_replaying = False
         # save checkpoint
@@ -1920,6 +1933,7 @@ class SyncPregelLoop(PregelLoop, AbstractContextManager):
         )
         self._delta_write_futs = []
         self._error_handler_write_futs = []
+        self._sync_write_futs = {}
         self._exit_delta_writes = (
             [] if self.durability == "exit" and self.checkpointer is not None else None
         )
@@ -2177,6 +2191,7 @@ class AsyncPregelLoop(PregelLoop, AbstractAsyncContextManager):
         )
         self._delta_write_futs = []
         self._error_handler_write_futs = []
+        self._sync_write_futs = {}
         self._exit_delta_writes = (
             [] if self.durability == "exit" and self.checkpointer is not None else None
         )

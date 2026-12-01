@@ -37,7 +37,13 @@ from langgraph._internal._constants import (
     RESUME,
     RETURN,
 )
-from langgraph._internal._future import chain_future, run_coroutine_threadsafe
+from langgraph._internal._future import (
+    AnyFuture,
+    _get_loop,
+    chain_future,
+    copy_future_state,
+    run_coroutine_threadsafe,
+)
 from langgraph._internal._scratchpad import PregelScratchpad
 from langgraph._internal._typing import MISSING
 from langgraph.constants import TAG_HIDDEN
@@ -79,6 +85,7 @@ class FuturesDict(Generic[F, E], dict[F, PregelExecutableTask | None]):
     counter: int
     done: set[F]
     failed: set[F]
+    after_commit_callbacks: dict[F, list[Callable[[F], None]]]
     lock: threading.Lock
 
     def __init__(
@@ -99,6 +106,7 @@ class FuturesDict(Generic[F, E], dict[F, PregelExecutableTask | None]):
         self.counter = 0
         self.done: set[F] = set()
         self.failed: set[F] = set()
+        self.after_commit_callbacks: dict[F, list[Callable[[F], None]]] = {}
 
     def __setitem__(
         self,
@@ -112,12 +120,25 @@ class FuturesDict(Generic[F, E], dict[F, PregelExecutableTask | None]):
                 self.counter += 1
             key.add_done_callback(partial(self.on_done, value))
 
+    def add_after_commit_callback(
+        self,
+        fut: F,
+        callback: Callable[[F], None],
+    ) -> None:
+        with self.lock:
+            already_done = fut in self.done
+            if not already_done:
+                self.after_commit_callbacks.setdefault(fut, []).append(callback)
+        if already_done:
+            callback(fut)
+
     def on_done(
         self,
         task: PregelExecutableTask,
         fut: F,
     ) -> None:
         # Called automatically by future.add_done_callback registered in __setitem__.
+        after_callbacks: Sequence[Callable[[F], None]] = ()
         try:
             if cb := self.callback():
                 cb(task, _exception(fut))
@@ -129,10 +150,13 @@ class FuturesDict(Generic[F, E], dict[F, PregelExecutableTask | None]):
                 # those instead of every done future (quadratic in wide steps).
                 if not fut.cancelled() and fut.exception() is not None:
                     self.failed.add(fut)
+                after_callbacks = self.after_commit_callbacks.pop(fut, ())
                 # Wake waiter when all tracked futures are done, or when runner-level
                 # stop condition is met (for example, a non-handled fatal exception).
                 if self.counter == 0 or self.should_stop(self.failed):
                     self.event.set()
+        for after_cb in after_callbacks:
+            after_cb(fut)
 
 
 class PregelRunner:
@@ -145,6 +169,7 @@ class PregelRunner:
         *,
         submit: weakref.ref[Submit],
         put_writes: weakref.ref[Callable[[str, Sequence[tuple[str, Any]]], None]],
+        get_write_fut: weakref.ref[Callable[[str], AnyFuture | None]] | None = None,
         use_astream: bool = False,
         node_finished: Callable[[str], None] | None = None,
         node_error_handler_map: Mapping[str, str] | None = None,
@@ -160,6 +185,7 @@ class PregelRunner:
     ) -> None:
         self.submit = submit
         self.put_writes = put_writes
+        self.get_write_fut = get_write_fut
         self.use_astream = use_astream
         self.node_finished = node_finished
         self.node_error_handler_map = dict(node_error_handler_map or {})
@@ -218,6 +244,7 @@ class PregelRunner:
                             futures=weakref.ref(futures),
                             schedule_task=schedule_task,
                             submit=self.submit,
+                            get_write_fut=self.get_write_fut,
                         ),
                     },
                 )
@@ -275,6 +302,7 @@ class PregelRunner:
                         futures=weakref.ref(futures),
                         schedule_task=schedule_task,
                         submit=self.submit,
+                        get_write_fut=self.get_write_fut,
                     ),
                 },
                 __reraise_on_exit__=reraise,
@@ -322,6 +350,7 @@ class PregelRunner:
                                         futures=weakref.ref(futures),
                                         schedule_task=schedule_task,
                                         submit=self.submit,
+                                        get_write_fut=self.get_write_fut,
                                     ),
                                 },
                                 __reraise_on_exit__=reraise,
@@ -412,6 +441,7 @@ class PregelRunner:
                             futures=weakref.ref(futures),
                             schedule_task=schedule_task,
                             submit=self.submit,
+                            get_write_fut=self.get_write_fut,
                             loop=loop,
                         ),
                     },
@@ -473,6 +503,7 @@ class PregelRunner:
                             futures=weakref.ref(futures),
                             schedule_task=schedule_task,
                             submit=self.submit,
+                            get_write_fut=self.get_write_fut,
                             loop=loop,
                         ),
                     },
@@ -530,6 +561,7 @@ class PregelRunner:
                                             futures=weakref.ref(futures),
                                             schedule_task=schedule_task,
                                             submit=self.submit,
+                                            get_write_fut=self.get_write_fut,
                                             loop=loop,
                                         ),
                                     },
@@ -712,6 +744,58 @@ def _panic_or_proceed(
         raise timeout_exc_cls("Timed out")
 
 
+def _chain_task_future(
+    source: AnyFuture,
+    destination: AnyFuture,
+    *,
+    futures: FuturesDict | None,
+    tracked: bool,
+    get_write_fut: weakref.ref[Callable[[str], AnyFuture | None]] | None,
+    task_id: str,
+) -> AnyFuture:
+    """Chain a task future to `destination`, waiting for durable write completion
+    in `durability="sync"` mode before resolving `destination`."""
+    source_loop = _get_loop(source) if asyncio.isfuture(source) else None
+    dest_loop = _get_loop(destination) if asyncio.isfuture(destination) else None
+
+    def _call_check_cancel(dest: AnyFuture) -> None:
+        if dest.cancelled():
+            if source_loop is None or source_loop is dest_loop:
+                source.cancel()
+            else:
+                source_loop.call_soon_threadsafe(source.cancel)
+
+    def _deliver(src: AnyFuture, write_fut: AnyFuture | None) -> None:
+        if (
+            write_fut is not None
+            and not src.cancelled()
+            and src.exception() is None
+            and (write_fut.cancelled() or write_fut.exception() is not None)
+        ):
+            copy_future_state(write_fut, destination)
+            return
+        copy_future_state(src, destination)
+
+    def _on_write_done(src: AnyFuture, write_fut: AnyFuture) -> None:
+        _deliver(src, write_fut)
+
+    def _on_source_committed(src: AnyFuture) -> None:
+        write_fut: AnyFuture | None = None
+        if get_write_fut is not None and (getter := get_write_fut()) is not None:
+            write_fut = getter(task_id)
+        if write_fut is None or write_fut.done():
+            _deliver(src, write_fut)
+        else:
+            write_fut.add_done_callback(partial(_on_write_done, src))
+
+    destination.add_done_callback(_call_check_cancel)
+    if tracked and futures is not None:
+        futures.add_after_commit_callback(source, _on_source_committed)
+    else:
+        source.add_done_callback(_on_source_committed)
+    return destination
+
+
 def _call(
     task: weakref.ref[PregelExecutableTask],
     func: Callable[[Any], Awaitable[Any] | Any],
@@ -726,11 +810,14 @@ def _call(
         [PregelExecutableTask, int, Call | None], PregelExecutableTask | None
     ],
     submit: weakref.ref[Submit],
+    get_write_fut: weakref.ref[Callable[[str], AnyFuture | None]] | None = None,
 ) -> concurrent.futures.Future[Any]:
     if inspect.iscoroutinefunction(func):
         raise RuntimeError("In an sync context async tasks cannot be called")
 
     fut: concurrent.futures.Future | None = None
+    tracked = False
+    task_id = ""
     # schedule PUSH tasks, collect futures
     scratchpad: PregelScratchpad = task().config[CONF][CONFIG_KEY_SCRATCHPAD]  # type: ignore[union-attr]
     # schedule the next task, if the callback returns one
@@ -746,6 +833,7 @@ def _call(
             timeout=timeout,
         ),
     ):
+        task_id = next_task.id
         if fut := next(
             (
                 f
@@ -756,7 +844,7 @@ def _call(
         ):
             # if the parent task was retried,
             # the next task might already be running
-            pass
+            tracked = True
         elif next_task.writes:
             # if it already ran, return the result
             fut = concurrent.futures.Future()
@@ -784,6 +872,7 @@ def _call(
                         callbacks=callbacks,
                         schedule_task=schedule_task,
                         submit=submit,
+                        get_write_fut=get_write_fut,
                     ),
                 },
                 __reraise_on_exit__=False,
@@ -795,10 +884,19 @@ def _call(
             # so we should not re-raise at the end of the tick
             SKIP_RERAISE_SET.add(fut)
             futures()[fut] = next_task  # type: ignore[index]
-    fut = cast(asyncio.Future | concurrent.futures.Future, fut)
-    # return a chained future to ensure commit() callback is called
-    # before the returned future is resolved, to ensure stream order etc
-    return chain_future(fut, concurrent.futures.Future())
+            tracked = True
+    if fut is None:
+        return chain_future(cast(AnyFuture, fut), concurrent.futures.Future())
+    # return a chained future to ensure commit() callback (and durable write in
+    # `durability="sync"` mode) finishes before the returned future is resolved
+    return _chain_task_future(
+        fut,
+        concurrent.futures.Future(),
+        futures=futures(),
+        tracked=tracked,
+        get_write_fut=get_write_fut,
+        task_id=task_id,
+    )
 
 
 def _acall(
@@ -819,6 +917,7 @@ def _acall(
     submit: weakref.ref[Submit],
     loop: asyncio.AbstractEventLoop,
     stream: bool = False,
+    get_write_fut: weakref.ref[Callable[[str], AnyFuture | None]] | None = None,
 ) -> asyncio.Future[Any] | concurrent.futures.Future[Any]:
     # return a chained future to ensure commit() callback is called
     # before the returned future is resolved, to ensure stream order etc
@@ -849,6 +948,7 @@ def _acall(
             submit=submit,
             loop=loop,
             stream=stream,
+            get_write_fut=get_write_fut,
         ),
         loop,
         lazy=False,
@@ -875,9 +975,12 @@ async def _acall_impl(
     submit: weakref.ref[Submit],
     loop: asyncio.AbstractEventLoop,
     stream: bool = False,
+    get_write_fut: weakref.ref[Callable[[str], AnyFuture | None]] | None = None,
 ) -> None:
     try:
         fut: asyncio.Future | None = None
+        tracked = False
+        task_id = ""
         # schedule PUSH tasks, collect futures
         scratchpad: PregelScratchpad = task().config[CONF][CONFIG_KEY_SCRATCHPAD]  # type: ignore[union-attr]
         # schedule the next task, if the callback returns one
@@ -893,6 +996,7 @@ async def _acall_impl(
                 timeout=timeout,
             ),
         ):
+            task_id = next_task.id
             if fut := next(
                 (
                     f
@@ -903,7 +1007,7 @@ async def _acall_impl(
             ):
                 # if the parent task was retried,
                 # the next task might already be running
-                pass
+                tracked = True
             elif next_task.writes:
                 # if it already ran, return the result
                 fut = asyncio.Future(loop=loop)
@@ -934,6 +1038,7 @@ async def _acall_impl(
                                 schedule_task=schedule_task,
                                 submit=submit,
                                 loop=loop,
+                                get_write_fut=get_write_fut,
                             ),
                         },
                         __name__=next_task.name,
@@ -948,8 +1053,16 @@ async def _acall_impl(
                 # so we should not re-raise at the end of the tick
                 SKIP_RERAISE_SET.add(fut)
                 futures()[fut] = next_task  # type: ignore[index]
+                tracked = True
         if fut is not None:
-            chain_future(fut, destination)
+            _chain_task_future(
+                fut,
+                destination,
+                futures=futures(),
+                tracked=tracked,
+                get_write_fut=get_write_fut,
+                task_id=task_id,
+            )
         else:
             destination.set_exception(RuntimeError("Task not scheduled"))
     except Exception as exc:

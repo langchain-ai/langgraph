@@ -3043,6 +3043,7 @@ class Pregel(
                         CONFIG_KEY_RUNNER_SUBMIT, weakref.WeakMethod(loop.submit)
                     ),
                     put_writes=weakref.WeakMethod(loop.put_writes),
+                    get_write_fut=weakref.WeakMethod(loop.get_sync_write_fut),
                     node_finished=config[CONF].get(CONFIG_KEY_NODE_FINISHED),
                     node_error_handler_map=self.node_error_handler_map,
                     schedule_error_handler=loop.schedule_error_handler,
@@ -3074,6 +3075,17 @@ class Pregel(
                             return waiter
                         else:
                             return waiter
+
+                # Wait for the initial input/fork checkpoint and any `_first`
+                # writes before step 0 executes so `durability="sync"` holds
+                # from the very first step.
+                if durability_ == "sync":
+                    if loop._sync_write_futs:
+                        for write_fut in list(loop._sync_write_futs.values()):
+                            write_fut.result()
+                        loop._sync_write_futs.clear()
+                    if hasattr(loop, "_put_checkpoint_fut"):
+                        loop._put_checkpoint_fut.result()
 
                 # Similarly to Bulk Synchronous Parallel / Pregel model
                 # computation proceeds in steps, while there are channel updates.
@@ -3495,6 +3507,7 @@ class Pregel(
                         CONFIG_KEY_RUNNER_SUBMIT, weakref.WeakMethod(loop.submit)
                     ),
                     put_writes=weakref.WeakMethod(loop.put_writes),
+                    get_write_fut=weakref.WeakMethod(loop.get_sync_write_fut),
                     use_astream=do_stream,
                     node_finished=config[CONF].get(CONFIG_KEY_NODE_FINISHED),
                     node_error_handler_map=self.node_error_handler_map,
@@ -3551,6 +3564,15 @@ class Pregel(
                 # channels are guaranteed to be immutable for the duration of the step,
                 # with channel updates applied only at the transition between steps
                 try:
+                    # Wait for the initial input/fork checkpoint and any `_first`
+                    # writes before step 0 executes so `durability="sync"` holds
+                    # from the very first step.
+                    if durability_ == "sync":
+                        if loop._sync_write_futs:
+                            await asyncio.gather(*list(loop._sync_write_futs.values()))
+                            loop._sync_write_futs.clear()
+                        if hasattr(loop, "_put_checkpoint_fut"):
+                            await cast(asyncio.Future, loop._put_checkpoint_fut)
                     while loop.tick():
                         for task in await loop.amatch_cached_writes():
                             loop.put_writes(task.id, task.writes, cached=True)

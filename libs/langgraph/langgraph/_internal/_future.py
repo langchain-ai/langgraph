@@ -79,6 +79,28 @@ def _copy_future_state(source: AnyFuture, dest: asyncio.Future) -> None:
             dest.set_result(result)
 
 
+def copy_future_state(source: AnyFuture, destination: AnyFuture) -> None:
+    """Copy the completed state of `source` onto `destination`, across loops or threads."""
+    source_loop = _get_loop(source) if asyncio.isfuture(source) else None
+    dest_loop = _get_loop(destination) if asyncio.isfuture(destination) else None
+
+    if destination.cancelled() and dest_loop is not None and dest_loop.is_closed():
+        return
+
+    def _set_state(future: AnyFuture, other: AnyFuture) -> None:
+        if asyncio.isfuture(future):
+            _copy_future_state(other, future)
+        else:
+            _set_concurrent_future_state(future, other)
+
+    if dest_loop is None or dest_loop is source_loop:
+        _set_state(destination, source)
+    else:
+        if dest_loop.is_closed():
+            return
+        dest_loop.call_soon_threadsafe(_set_state, destination, source)
+
+
 def _chain_future(source: AnyFuture, destination: AnyFuture) -> None:
     """Chain two futures so that when one completes, so does the other.
 
@@ -97,12 +119,6 @@ def _chain_future(source: AnyFuture, destination: AnyFuture) -> None:
     source_loop = _get_loop(source) if asyncio.isfuture(source) else None
     dest_loop = _get_loop(destination) if asyncio.isfuture(destination) else None
 
-    def _set_state(future: AnyFuture, other: AnyFuture) -> None:
-        if asyncio.isfuture(future):
-            _copy_future_state(other, future)
-        else:
-            _set_concurrent_future_state(future, other)
-
     def _call_check_cancel(destination: AnyFuture) -> None:
         if destination.cancelled():
             if source_loop is None or source_loop is dest_loop:
@@ -111,14 +127,7 @@ def _chain_future(source: AnyFuture, destination: AnyFuture) -> None:
                 source_loop.call_soon_threadsafe(source.cancel)
 
     def _call_set_state(source: AnyFuture) -> None:
-        if destination.cancelled() and dest_loop is not None and dest_loop.is_closed():
-            return
-        if dest_loop is None or dest_loop is source_loop:
-            _set_state(destination, source)
-        else:
-            if dest_loop.is_closed():
-                return
-            dest_loop.call_soon_threadsafe(_set_state, destination, source)
+        copy_future_state(source, destination)
 
     destination.add_done_callback(_call_check_cancel)
     source.add_done_callback(_call_set_state)
