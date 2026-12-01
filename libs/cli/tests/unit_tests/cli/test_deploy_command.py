@@ -1554,6 +1554,44 @@ def test_a_listener_for_an_agent_server_created_without_one_is_refused(
     assert _patch("dep-ext") not in deploy_project.timeline
 
 
+def test_a_namespace_for_an_agent_server_without_a_reported_one_is_refused(
+    deploy_project: DeployProject,
+) -> None:
+    deploy_project.control_plane.existing_deployments = [
+        _external_deployment({"listener_id": LISTENER_ID, "listener_config": {}})
+    ]
+
+    result = deploy_project.run(
+        "--push-to",
+        PUSH_REPOSITORY,
+        "--listener-id",
+        LISTENER_ID,
+        "--k8s-namespace",
+        "agents",
+    )
+
+    assert result.exit_code != 0
+    assert "namespace was not reported" in result.output
+    assert "namespace None" not in result.output
+    assert _patch("dep-ext") not in deploy_project.timeline
+
+
+def test_a_known_listener_alone_updates_an_agent_server_without_a_reported_namespace(
+    deploy_project: DeployProject,
+) -> None:
+    deploy_project.control_plane.listeners = [LISTENER]
+    deploy_project.control_plane.existing_deployments = [
+        _external_deployment({"listener_id": LISTENER_ID, "listener_config": {}})
+    ]
+
+    result = deploy_project.run(
+        "--push-to", PUSH_REPOSITORY, "--listener-id", LISTENER_ID
+    )
+
+    assert result.exit_code == 0, result.output
+    assert _patch("dep-ext") in deploy_project.timeline
+
+
 def test_a_deployment_without_a_listener_announces_nothing(
     deploy_project: DeployProject,
 ) -> None:

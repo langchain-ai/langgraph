@@ -1841,6 +1841,12 @@ def _placement_refusal(stored: StoredPlacement | None) -> str:
         return (
             "was created without a listener, so drop --listener-id and --k8s-namespace"
         )
+    if stored.k8s_namespace is None:
+        return (
+            f"runs on listener {stored.listener_id}, but its namespace was not "
+            f"reported, so pass --listener-id {stored.listener_id} without "
+            "--k8s-namespace, or drop both flags"
+        )
     return (
         f"runs on listener {stored.listener_id} in namespace "
         f"{stored.k8s_namespace}, so pass those values or drop --listener-id "

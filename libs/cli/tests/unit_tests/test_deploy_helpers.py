@@ -1480,6 +1480,12 @@ class TestExistingDeploymentFromResource:
                 id="listener_and_namespace",
             ),
             pytest.param(
+                {"listener_id": "listener-1", "listener_config": {}},
+                StoredPlacement("listener-1", None),
+                None,
+                id="listener_without_a_reported_namespace",
+            ),
+            pytest.param(
                 {"listener_id": None, "listener_config": None},
                 StoredPlacement(None, None),
                 None,
@@ -1561,6 +1567,18 @@ class TestStoredPlacement:
                 False,
                 id="created_without_a_listener",
             ),
+            pytest.param(
+                StoredPlacement("listener-1", None),
+                RequestedPlacement("listener-1"),
+                True,
+                id="known_listener_with_an_unreported_namespace",
+            ),
+            pytest.param(
+                StoredPlacement("listener-1", None),
+                RequestedPlacement("listener-1", "a"),
+                False,
+                id="namespace_that_was_not_reported",
+            ),
         ],
     )
     def test_only_the_passed_values_must_match(self, stored, requested, allowed):
@@ -1613,6 +1631,25 @@ class TestCreateOnlySettings:
             ),
         ):
             settings.ensure_unchanged(ExistingDeployment("dep-1", "external_docker"))
+
+    def test_an_unreported_namespace_names_the_listener_and_asks_to_drop_the_namespace(
+        self,
+    ):
+        settings = CreateOnlySettings(RequestedPlacement("listener-1", "a"))
+        with pytest.raises(
+            click.UsageError,
+            match=(
+                "Agent Server dep-1 runs on listener listener-1, but its namespace "
+                "was not reported, so pass --listener-id listener-1 without "
+                "--k8s-namespace, or drop both flags, or create a new Agent Server "
+                "with a different --name."
+            ),
+        ):
+            settings.ensure_unchanged(
+                ExistingDeployment(
+                    "dep-1", "external_docker", StoredPlacement("listener-1", None)
+                )
+            )
 
     def test_equal_values_pass_without_a_refusal(self):
         settings = CreateOnlySettings(
