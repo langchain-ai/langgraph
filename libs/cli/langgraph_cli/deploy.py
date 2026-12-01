@@ -8,7 +8,7 @@ import platform
 import re
 import tempfile
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -764,8 +764,13 @@ def _env_without_deployment_name(env_vars: dict[str, str]) -> dict[str, str]:
 
 def _secrets_from_env(
     env_vars: dict[str, str],
+    secret_names: Collection[str] = (),
 ) -> list[dict[str, str]]:
-    """Convert env dict to secrets list, filtering reserved vars with warnings."""
+    """Convert env dict to secrets list, filtering reserved vars with warnings.
+
+    Names in ``secret_names`` are sent as secret. The rest are sent without a
+    type, so a stored variable keeps its type and a new one is shown.
+    """
     secrets: list[dict[str, str]] = []
     for name, value in env_vars.items():
         if name in RESERVED_ENV_VARS:
@@ -773,7 +778,10 @@ def _secrets_from_env(
             continue
         if not value:
             continue
-        secrets.append({"name": name, "value": value})
+        secret = {"name": name, "value": value}
+        if name in secret_names:
+            secret["type"] = "secret"
+        secrets.append(secret)
     return secrets
 
 
@@ -2427,6 +2435,17 @@ def _deploy_base_options(
                 ),
             ),
             click.option(
+                "--secret",
+                "secret_names",
+                multiple=True,
+                metavar="NAME",
+                help=(
+                    "Environment variable whose value LangSmith hides after "
+                    "deploying. Repeat to name more than one. Other variables "
+                    "keep how they are already stored; new ones are shown."
+                ),
+            ),
+            click.option(
                 "--config",
                 "-c",
                 default=DEFAULT_CONFIG,
@@ -2557,6 +2576,7 @@ def _deploy_cmd(
     docker_build_args: Sequence[str],
     json_output: bool,
     no_input: bool,
+    secret_names: tuple[str, ...] = (),
 ):
     global _emitter, _no_input
     _emitter = _Emitter(json_mode=json_output)
@@ -2595,6 +2615,17 @@ def _deploy_cmd(
     warn_non_wolfi_distro(config_json, emit=em.note)
 
     env_vars = _parse_env_from_config(config_json, config)
+    deploy_env = _env_without_deployment_name(env_vars)
+    deployed_names = {
+        key
+        for key, value in deploy_env.items()
+        if value and key not in RESERVED_ENV_VARS
+    }
+    if missing := sorted(set(secret_names) - deployed_names):
+        raise click.UsageError(
+            "--secret names a variable that the env in langgraph.json does not "
+            "deploy (unset, empty, or reserved): " + ", ".join(missing)
+        )
 
     if not agent and not deployment_id and not name:
         name = env_vars.get(_DEPLOYMENT_NAME_ENV)
@@ -2612,7 +2643,7 @@ def _deploy_cmd(
                 set_key(str(env_path), _DEPLOYMENT_NAME_ENV, name)
                 em.info(f"Saved Agent Server name to {env_path}")
 
-    secrets = _secrets_from_env(_env_without_deployment_name(env_vars))
+    secrets = _secrets_from_env(deploy_env, secret_names)
 
     selector = ByAgent(**agent) if agent else deployment_selector(deployment_id, name)
     source = _select_source(
