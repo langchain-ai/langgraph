@@ -21,7 +21,7 @@ jobs:
       - name: Set up uv
         uses: ./.github/actions/uv_setup
         with:
-          python-version: "3.10"
+          python-version: "3.11"
           cache-suffix: "uv-lock-upgrade"
           
       - name: Run uv lock --upgrade in all Python packages
