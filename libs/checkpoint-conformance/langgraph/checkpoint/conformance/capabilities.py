@@ -12,7 +12,7 @@ if TYPE_CHECKING:
     pass
 
 
-class Capability(str, Enum):
+class Capability(str, Enum):  # noqa: UP042
     """Capabilities that a checkpointer may support."""
 
     PUT = "put"
