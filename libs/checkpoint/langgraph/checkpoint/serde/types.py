@@ -49,7 +49,10 @@ class _TranscriptEntry(NamedTuple):
       Breaking this raises `ValueError`. A turn starts at the lowest seq of the
       run that started it.
 
-    A copy made by a rewrite or fork keeps both.
+    A writer that rewrites or forks copies each entry it keeps with the
+    `message_id` and `run_id` it has in the parent, edited or not, so a message
+    stays in the run it came from. Savers store what they're given and need not
+    check this.
     """
 
     seq: int
