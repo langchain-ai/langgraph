@@ -7,7 +7,7 @@ name = "langgraph-prebuilt"
 version = "1.1.3"
 description = "Library with high-level APIs for creating and executing LangGraph agents and tools."
 authors = []
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 readme = "README.md"
 license = "MIT"
 license-files = ['LICENSE']
@@ -18,7 +18,6 @@ classifiers = [
     'Programming Language :: Python :: Implementation :: PyPy',
     'Programming Language :: Python :: 3',
     'Programming Language :: Python :: 3 :: Only',
-    'Programming Language :: Python :: 3.10',
     'Programming Language :: Python :: 3.11',
     'Programming Language :: Python :: 3.12',
     'Programming Language :: Python :: 3.13',
@@ -41,7 +40,7 @@ test = [
     "pytest-mock",
     "pytest-watcher",
     "langchain-core",
-    "langgraph ; python_version >= '3.11'",
+    "langgraph",
     "langgraph-checkpoint",
     "langgraph-checkpoint-sqlite",
     "langgraph-checkpoint-postgres",
@@ -81,7 +80,7 @@ lint.ignore = [ "E501" ]
 # still has deferred imports that have not been reviewed, so it stays exempt
 # for now.
 lint.per-file-ignores = { "langgraph/**" = ["PLC0415"] }
-target-version = "py310"
+target-version = "py311"
 
 [tool.ty.rules]
 call-non-callable = "ignore"
