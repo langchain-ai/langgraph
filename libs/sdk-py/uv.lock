@@ -543,7 +543,7 @@ requires-dist = [
 dev = [
     { name = "codespell" },
     { name = "langchain-core" },
-    { name = "langgraph", marker = "python_full_version >= '3.11'", editable = "../langgraph" },
+    { name = "langgraph", editable = "../langgraph" },
     { name = "langgraph-checkpoint", editable = "../checkpoint" },
     { name = "langgraph-checkpoint-postgres", editable = "../checkpoint-postgres" },
     { name = "langgraph-checkpoint-sqlite", editable = "../checkpoint-sqlite" },
@@ -563,7 +563,7 @@ lint = [
 ]
 test = [
     { name = "langchain-core" },
-    { name = "langgraph", marker = "python_full_version >= '3.11'", editable = "../langgraph" },
+    { name = "langgraph", editable = "../langgraph" },
     { name = "langgraph-checkpoint", editable = "../checkpoint" },
     { name = "langgraph-checkpoint-postgres", editable = "../checkpoint-postgres" },
     { name = "langgraph-checkpoint-sqlite", editable = "../checkpoint-sqlite" },
