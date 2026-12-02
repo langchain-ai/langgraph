@@ -22,7 +22,11 @@ from typing_extensions import TypedDict
 from langgraph.channels.delta import DeltaChannel
 from langgraph.channels.last_value import LastValue
 from langgraph.graph import END, START, StateGraph
-from langgraph.graph.message import _messages_delta_reducer, add_messages
+from langgraph.graph.message import (
+    _messages_delta_reducer,
+    add_messages,
+    input_message_id,
+)
 from langgraph.pregel import NodeBuilder, Pregel
 from langgraph.types import Command, Durability, Overwrite, interrupt
 
@@ -829,6 +833,48 @@ def test_an_input_message_gets_an_id_from_the_run_id(channel: Any, input: Any) -
     assert out["messages"][0].id == _input_id("messages", 0)
 
 
+def test_input_message_id_keeps_its_published_form() -> None:
+    expected = "0c7842db-233a-5f61-ba71-2129f8461750"
+
+    assert input_message_id(RUN_ID, "messages", 0) == expected
+    assert input_message_id(str(RUN_ID), "messages", 0) == expected
+    with pytest.raises(ValueError):
+        input_message_id("not-a-uuid", "messages", 0)
+
+
+@pytest.mark.parametrize("channel", MESSAGES_CHANNELS)
+async def test_an_async_run_gets_input_ids_from_the_run_id(
+    channel: Any, async_checkpointer: BaseCheckpointSaver
+) -> None:
+    graph = _build_graph(async_checkpointer, channel=channel())
+
+    out = await graph.ainvoke(
+        {"messages": [{"role": "user", "content": "hello"}]},
+        _run_config(run_id=str(RUN_ID)),
+    )
+
+    assert out["messages"][0].id == _input_id("messages", 0)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param({"type": "user", "action": "click"}, id="type user"),
+        pytest.param({"type": "user", "content": "x"}, id="type user with content"),
+        pytest.param({"role": "developer", "content": "x"}, id="developer role"),
+    ],
+)
+def test_other_delta_channels_keep_dicts_only_messages_channels_convert(
+    value: dict,
+) -> None:
+    graph = _build_graph(InMemorySaver(), write=lambda: [dict(value)])
+    config = {"configurable": {"thread_id": "t"}}
+
+    graph.invoke({"messages": []}, config)
+
+    assert graph.get_state(config).values["messages"] == [value]
+
+
 def test_input_messages_get_ids_by_their_index() -> None:
     graph = _messages_graph(add_messages)
 
@@ -885,10 +931,26 @@ def test_a_root_channel_input_gets_ids_from_the_run_id() -> None:
     ]
 
 
-def test_an_input_without_a_run_id_gets_random_ids() -> None:
+@pytest.mark.parametrize(
+    "input,config",
+    [
+        pytest.param({"messages": ["hello", "world"]}, {}, id="no run id"),
+        pytest.param(
+            {"messages": ["hello", "world"]},
+            {"run_id": "not-a-uuid"},
+            id="a run id that is not a UUID",
+        ),
+        pytest.param(
+            Command(update={"messages": ["hello", "world"]}),
+            {"run_id": str(RUN_ID)},
+            id="a Command",
+        ),
+    ],
+)
+def test_an_input_without_a_run_id_gets_random_ids(input: Any, config: dict) -> None:
     graph = _messages_graph(add_messages)
 
-    out = graph.invoke({"messages": ["hello", "world"]}, _run_config())
+    out = graph.invoke(input, _run_config(**config))
 
     first, second = (uuid.UUID(m.id) for m in out["messages"][:2])
     assert first.version == second.version == 4

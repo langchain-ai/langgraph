@@ -516,26 +516,43 @@ def _messages_delta_reducer(
     return [m for m in result if m is not None]
 
 
-# The role and type values `convert_to_messages` turns into messages. Checked
-# before coercing to BaseMessage so we don't accidentally touch unrelated dicts
-# that happen to have a "role" key.
+# Known role values (OpenAI-style) and type values (LangChain serialisation)
+# that identify a dict as a message. Checked before coercing to BaseMessage so
+# we don't accidentally touch unrelated dicts that happen to have a "role" key.
 _MESSAGE_ROLES: frozenset[str] = frozenset(
-    {"user", "human", "assistant", "ai", "tool", "system", "developer", "function"}
+    {"user", "human", "assistant", "ai", "tool", "system", "function"}
 )
-_MESSAGE_TYPES: frozenset[str] = _MESSAGE_ROLES | {"remove"}
+_MESSAGE_TYPES: frozenset[str] = frozenset(
+    {"human", "ai", "tool", "system", "function", "remove"}
+)
+# Messages channels hold only messages, so they also take the other values
+# `convert_to_messages` accepts. Other DeltaChannels may hold dicts like
+# `{"type": "user", ...}` that are not messages.
+_MESSAGES_CHANNEL_ROLES: frozenset[str] = _MESSAGE_ROLES | {"developer"}
+_MESSAGES_CHANNEL_TYPES: frozenset[str] = _MESSAGES_CHANNEL_ROLES | {"remove"}
 
 
-def _is_message_dict(item: dict) -> bool:
-    return item.get("role") in _MESSAGE_ROLES or item.get("type") in _MESSAGE_TYPES
+def _is_message_dict(item: dict, *, messages_channel: bool = False) -> bool:
+    if messages_channel:
+        roles, types = _MESSAGES_CHANNEL_ROLES, _MESSAGES_CHANNEL_TYPES
+    else:
+        roles, types = _MESSAGE_ROLES, _MESSAGE_TYPES
+    return item.get("role") in roles or item.get("type") in types
 
 
 def input_message_id(run_id: str | UUID, key: str, index: int) -> str:
     """The id a run's input message gets when it has none.
 
-    `key` is the channel the message is written to and `index` its position in
-    the list written there, 0 when it is written alone. The id can be found
-    from the run alone, without reading its checkpoints, and a run that applies
-    its input again gives it the same ids.
+    `run_id` is the run's `configurable["run_id"]`, a UUID; any other string
+    raises `ValueError`. `key` is the channel the message is written to and
+    `index` its position in the list written there, 0 when it is written
+    alone. The id can be found from the run alone, without reading its
+    checkpoints, so servers store and look it up: the
+    `uuid5(run_id, "input:{key}:{index}")` form will not change.
+
+    Each run on a thread needs its own run id. A run that reuses an earlier
+    run's id gives its input the same ids, so `add_messages` replaces that
+    run's input messages.
     """
     namespace = run_id if isinstance(run_id, UUID) else UUID(run_id)
     return str(uuid.uuid5(namespace, f"input:{key}:{index}"))
@@ -545,7 +562,7 @@ def ensure_message_ids(
     channels: Mapping[str, object],
     writes: Sequence[tuple[str, object]],
     *,
-    input_run_id: object = None,
+    input_run_id: str | UUID | None = None,
 ) -> None:
     """Give the messages written to messages channels stable ids.
 
@@ -561,7 +578,7 @@ def ensure_message_ids(
 
     `input_run_id` marks `writes` as the input of that run. A message in them
     without an id, or with an empty one, gets `input_message_id`; others get a
-    random id.
+    random id. A run id that is not a UUID gives random ids too.
 
     A write that changes is replaced in `writes`: lists and dicts the caller
     passed in are never changed, only the ids of message objects.
@@ -582,7 +599,7 @@ InputIds = Callable[[int], str]
 """The id of the input message at an index, for one channel."""
 
 
-def _as_uuid(run_id: object) -> UUID | None:
+def _as_uuid(run_id: str | UUID | None) -> UUID | None:
     if isinstance(run_id, UUID):
         return run_id
     if isinstance(run_id, str):
@@ -760,11 +777,17 @@ def _stamped(item: T, new_id: NewId = _new_id, *, keep_empty: bool = False) -> T
 
 
 def _dict_with_id(
-    item: object, new_id: NewId = _new_id, *, keep_empty: bool = False
+    item: object,
+    new_id: NewId = _new_id,
+    *,
+    keep_empty: bool = False,
+    messages_channel: bool = False,
 ) -> object:
     if not isinstance(item, dict):
         return _stamped(item, new_id, keep_empty=keep_empty)
-    if _is_message_dict(item) and _needs_id(item.get("id"), keep_empty=keep_empty):
+    if _is_message_dict(item, messages_channel=messages_channel) and _needs_id(
+        item.get("id"), keep_empty=keep_empty
+    ):
         return {**item, "id": new_id()}
     return item
 
@@ -786,13 +809,18 @@ def _message(
     return _stamped(item, new_id, keep_empty=keep_empty)
 
 
-def _is_list_message_dict(item: object) -> TypeGuard[dict[str, object]]:
+def _is_list_message_dict(
+    item: object, *, messages_channel: bool = False
+) -> TypeGuard[dict[str, object]]:
     # Raises here, before it is saved, if it can't become a message.
-    return isinstance(item, dict) and _is_message_dict(item)
+    return isinstance(item, dict) and _is_message_dict(
+        item, messages_channel=messages_channel
+    )
 
 
 def _delta_messages_list_item(item: object, new_id: NewId) -> object:
-    return _message(item, new_id, strict=_is_list_message_dict(item))
+    strict = _is_list_message_dict(item, messages_channel=True)
+    return _message(item, new_id, strict=strict)
 
 
 def _delta_list_item(item: object, new_id: NewId) -> object:
@@ -803,5 +831,5 @@ def _delta_list_item(item: object, new_id: NewId) -> object:
 
 def _add_messages_item(item: object, new_id: NewId, *, keep_empty: bool) -> object:
     if isinstance(item, dict):
-        return _dict_with_id(item, new_id, keep_empty=keep_empty)
+        return _dict_with_id(item, new_id, keep_empty=keep_empty, messages_channel=True)
     return _message(item, new_id, keep_empty=keep_empty)
