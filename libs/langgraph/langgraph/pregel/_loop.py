@@ -1171,7 +1171,9 @@ class PregelLoop:
             run_id = None
             if not self.is_nested:
                 run_id = configurable.get("run_id")
-            ensure_message_ids(self.specs, input_writes, input_run_id=run_id)
+            ensure_message_ids(
+                self.specs, input_writes, input_run_id=run_id, saved=self.channels
+            )
             # discard any unfinished tasks from previous checkpoint
             discard_tasks = prepare_next_tasks(
                 self.checkpoint,

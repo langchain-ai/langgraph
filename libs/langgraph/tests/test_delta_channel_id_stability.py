@@ -914,6 +914,34 @@ def test_turns_that_reuse_a_trace_run_id_keep_their_messages() -> None:
     ]
 
 
+@pytest.mark.parametrize(
+    "channel",
+    [
+        pytest.param(add_messages, id="add_messages"),
+        pytest.param(DeltaChannel(_messages_delta_reducer), id="delta"),
+    ],
+)
+def test_a_run_that_reuses_an_earlier_run_id_keeps_that_runs_messages(
+    channel: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    graph = _messages_graph(channel)
+
+    graph.invoke({"messages": "first"}, _run_config(run_id=str(RUN_ID)))
+    graph.invoke({"messages": "second"}, _run_config(run_id=str(uuid.uuid4())))
+    out = graph.invoke({"messages": "third"}, _run_config(run_id=str(RUN_ID)))
+
+    assert [m.content for m in out["messages"]] == [
+        "first",
+        "reply",
+        "second",
+        "reply",
+        "third",
+        "reply",
+    ]
+    assert out["messages"][0].id == _input_id("messages", 0)
+    assert "reuses an earlier run's id" in caplog.text
+
+
 def test_a_root_channel_input_gets_ids_from_the_run_id() -> None:
     graph = (
         StateGraph(Annotated[list, add_messages])

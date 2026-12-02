@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import logging
 import uuid
 from collections.abc import (
     AsyncIterator,
@@ -28,11 +29,14 @@ from pydantic import BaseModel
 
 from langgraph._internal._config import filter_to_user_tags
 from langgraph._internal._constants import NS_SEP, OVERWRITE, PUSH, ROOT
+from langgraph.channels.base import BaseChannel
 from langgraph.channels.binop import BinaryOperatorAggregate, _get_overwrite
 from langgraph.channels.delta import DeltaChannel
 from langgraph.constants import START, TAG_HIDDEN, TAG_NOSTREAM
 from langgraph.pregel.protocol import StreamChunk
 from langgraph.types import Command, Overwrite
+
+logger = logging.getLogger(__name__)
 
 try:
     from langchain_core.tracers._streaming import _StreamingCallbackHandler
@@ -546,8 +550,8 @@ def input_message_id(run_id: str | UUID, key: str, index: int) -> str:
     `uuid5(run_id, "input:{key}:{index}")` form will not change.
 
     Each run on a thread needs its own run id. A run that reuses an earlier
-    run's id gives its input the same ids, so `add_messages` replaces that
-    run's input messages.
+    run's id would give its input that run's ids; a message whose id is
+    already on the thread gets a random id instead, with a warning.
     """
     namespace = run_id if isinstance(run_id, UUID) else UUID(run_id)
     return str(uuid.uuid5(namespace, f"input:{key}:{index}"))
@@ -558,6 +562,7 @@ def ensure_message_ids(
     writes: Sequence[tuple[str, object]],
     *,
     input_run_id: str | UUID | None = None,
+    saved: Mapping[str, BaseChannel] | None = None,
 ) -> None:
     """Give the messages written to messages channels stable ids.
 
@@ -573,18 +578,20 @@ def ensure_message_ids(
 
     `input_run_id` marks `writes` as the input of that run. A message in them
     without an id, or with an empty one, gets `input_message_id`; others get a
-    random id. A run id that is not a UUID gives random ids too.
+    random id. A run id that is not a UUID gives random ids too, and so does
+    an id already used by a message in `saved`, the thread's channels.
 
     A write that changes is replaced in `writes`: lists and dicts the caller
     passed in are never changed, only the ids of message objects.
     """
     run_id = _as_uuid(input_run_id)
+    saved = saved or {}
     for i, (ch, value) in enumerate(writes):
         if ch == START:
-            new_value = _input_with_message_ids(channels, value, run_id)
+            new_value = _input_with_message_ids(channels, value, run_id, saved)
         else:
             new_value = _channel_value_with_message_ids(
-                channels.get(ch), value, _input_ids(run_id, ch)
+                channels.get(ch), value, _input_ids(run_id, ch, saved)
             )
         if new_value is not value:
             cast(MutableSequence[tuple[str, object]], writes)[i] = (ch, new_value)
@@ -605,8 +612,49 @@ def _as_uuid(run_id: str | UUID | None) -> UUID | None:
     return None
 
 
-def _input_ids(run_id: UUID | None, key: str) -> InputIds | None:
-    return None if run_id is None else partial(input_message_id, run_id, key)
+def _input_ids(
+    run_id: UUID | None, key: str, saved: Mapping[str, BaseChannel]
+) -> InputIds | None:
+    if run_id is None:
+        return None
+    taken: frozenset[str] | None = None
+
+    def input_id(index: int) -> str:
+        nonlocal taken
+        id = input_message_id(run_id, key, index)
+        if taken is None:
+            taken = _saved_message_ids(saved.get(key))
+        if id not in taken:
+            return id
+        logger.warning(
+            "Run %s reuses an earlier run's id: the input message at %s[%d] "
+            "gets a random id so it does not replace that run's message.",
+            run_id,
+            key,
+            index,
+        )
+        return _new_id()
+
+    return input_id
+
+
+def _saved_message_ids(channel: BaseChannel | None) -> frozenset[str]:
+    if channel is None or not channel.is_available():
+        return frozenset()
+    value = channel.get()
+    if not isinstance(value, list):
+        return frozenset()
+    return frozenset(
+        id
+        for item in value
+        if isinstance(
+            id := item.id if isinstance(item, BaseMessage) else _dict_id(item), str
+        )
+    )
+
+
+def _dict_id(item: object) -> object:
+    return item.get("id") if isinstance(item, dict) else None
 
 
 def _channel_value_with_message_ids(
@@ -622,18 +670,21 @@ def _channel_value_with_message_ids(
 
 
 def _input_with_message_ids(
-    channels: Mapping[str, object], value: object, run_id: UUID | None
+    channels: Mapping[str, object],
+    value: object,
+    run_id: UUID | None,
+    saved: Mapping[str, BaseChannel],
 ) -> object:
     if ROOT in channels:
         return _channel_value_with_message_ids(
-            channels[ROOT], value, _input_ids(run_id, ROOT)
+            channels[ROOT], value, _input_ids(run_id, ROOT, saved)
         )
     changed = {
         name: new
         for name, old in _state_items(value)
         if (
             new := _channel_value_with_message_ids(
-                channels.get(name), old, _input_ids(run_id, name)
+                channels.get(name), old, _input_ids(run_id, name, saved)
             )
         )
         is not old
