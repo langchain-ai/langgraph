@@ -8,6 +8,7 @@ ID in each LangSmith trace / on every resumed invocation.
 
 from __future__ import annotations
 
+import uuid
 from dataclasses import dataclass, field
 from typing import Annotated, Any
 
@@ -782,3 +783,157 @@ async def test_an_async_run_keeps_the_message_ids_it_saves(
         if (m.get("content") if isinstance(m, dict) else m.content) == "hello again"
     ]
     assert again and again[0], "aupdate_state gives the message an id"
+
+
+RUN_ID = uuid.UUID("0190c5d2-7f3a-7c11-8a5e-2b9d4e6f1a03")
+
+
+def _input_id(key: str, index: int) -> str:
+    return str(uuid.uuid5(RUN_ID, f"input:{key}:{index}"))
+
+
+def _messages_graph(channel: Any) -> Any:
+    return _build_graph(
+        InMemorySaver(), channel=channel, write=lambda: [AIMessage("reply")]
+    )
+
+
+def _run_config(**config: Any) -> dict:
+    return {
+        **config,
+        "configurable": {"thread_id": "t", **config.get("configurable", {})},
+    }
+
+
+@pytest.mark.parametrize(
+    "channel",
+    [
+        pytest.param(add_messages, id="add_messages"),
+        pytest.param(DeltaChannel(_messages_delta_reducer), id="delta"),
+    ],
+)
+@pytest.mark.parametrize(
+    "input",
+    [
+        pytest.param(lambda: {"role": "user", "content": "hello"}, id="dict"),
+        pytest.param(lambda: {"role": "developer", "content": "hello"}, id="developer"),
+        pytest.param(lambda: {"type": "user", "content": "hello"}, id="type user"),
+        pytest.param(lambda: "hello", id="string"),
+        pytest.param(lambda: ("user", "hello"), id="pair"),
+        pytest.param(lambda: [["user", "hello"]], id="JSON pair"),
+        pytest.param(lambda: HumanMessage("hello"), id="message"),
+    ],
+)
+def test_an_input_message_gets_an_id_from_the_run_id(channel: Any, input: Any) -> None:
+    graph = _messages_graph(channel)
+
+    out = graph.invoke({"messages": input()}, _run_config(run_id=RUN_ID))
+
+    assert out["messages"][0].id == _input_id("messages", 0)
+
+
+def test_input_messages_get_ids_by_their_index() -> None:
+    graph = _messages_graph(add_messages)
+
+    out = graph.invoke(
+        {
+            "messages": [
+                {"role": "user", "content": "a"},
+                {"role": "user", "content": "b", "id": "kept"},
+                {"role": "user", "content": "c", "id": ""},
+                "d",
+                ("user", "e"),
+            ]
+        },
+        _run_config(run_id=RUN_ID),
+    )
+
+    assert [m.id for m in out["messages"][:5]] == [
+        _input_id("messages", 0),
+        "kept",
+        _input_id("messages", 2),
+        _input_id("messages", 3),
+        _input_id("messages", 4),
+    ]
+
+
+def test_the_run_id_can_come_from_the_configurable() -> None:
+    graph = _messages_graph(add_messages)
+
+    out = graph.invoke(
+        {"messages": "hello"}, _run_config(configurable={"run_id": str(RUN_ID)})
+    )
+
+    assert out["messages"][0].id == _input_id("messages", 0)
+
+
+def test_a_root_channel_input_gets_ids_from_the_run_id() -> None:
+    graph = (
+        StateGraph(Annotated[list, add_messages])
+        .add_node("agent", lambda state: [AIMessage("reply")])
+        .add_edge(START, "agent")
+        .compile(checkpointer=InMemorySaver())
+    )
+
+    out = graph.invoke(["hello", "world"], _run_config(run_id=RUN_ID))
+
+    assert [m.id for m in out[:2]] == [
+        _input_id("__root__", 0),
+        _input_id("__root__", 1),
+    ]
+
+
+def test_an_input_without_a_run_id_gets_random_ids() -> None:
+    graph = _messages_graph(add_messages)
+
+    out = graph.invoke({"messages": ["hello", "world"]}, _run_config())
+
+    first, second = (uuid.UUID(m.id) for m in out["messages"][:2])
+    assert first.version == second.version == 4
+    assert first != second
+
+
+def test_a_run_that_applies_its_input_again_replaces_its_messages() -> None:
+    graph = _messages_graph(add_messages)
+    config = _run_config(run_id=RUN_ID)
+
+    graph.invoke({"messages": "hello"}, config)
+    out = graph.invoke({"messages": "hello"}, config)
+
+    assert [m.content for m in out["messages"]] == ["hello", "reply", "reply"]
+
+
+@pytest.mark.parametrize(
+    "child_config",
+    [
+        pytest.param(None, id="as a subgraph"),
+        pytest.param({"configurable": {"thread_id": "c"}}, id="on its own thread"),
+    ],
+)
+def test_a_graph_a_node_invokes_does_not_get_the_callers_input_ids(
+    child_config: dict | None,
+) -> None:
+    child = _messages_graph(add_messages)
+    child_ids: list[str | None] = []
+
+    def call_child(state: dict) -> dict:
+        out = child.invoke({"messages": "task"}, child_config)
+        child_ids.append(out["messages"][0].id)
+        return {}
+
+    class State(TypedDict):
+        messages: Annotated[list, add_messages]
+
+    parent = (
+        StateGraph(State)
+        .add_node("call_child", call_child)
+        .add_edge(START, "call_child")
+        .compile(checkpointer=InMemorySaver())
+    )
+
+    out = parent.invoke(
+        {"messages": "hello"}, _run_config(configurable={"run_id": str(RUN_ID)})
+    )
+
+    assert out["messages"][0].id == _input_id("messages", 0)
+    assert child_ids[0] not in (None, _input_id("messages", 0))

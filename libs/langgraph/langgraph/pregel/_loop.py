@@ -1164,8 +1164,12 @@ class PregelLoop:
         # map inputs to channel updates
         elif input_writes := deque(map_input(input_keys, self.input)):
             # Before the input is applied, so this run reads the message ids
-            # that are saved with it.
-            ensure_message_ids(self.specs, input_writes)
+            # that are saved with it. Not `metadata["run_id"]`: a graph a node
+            # invokes inherits it, and its input would get the caller's ids.
+            run_id = None
+            if not self.is_nested:
+                run_id = configurable.get("run_id") or self.config.get("run_id")
+            ensure_message_ids(self.specs, input_writes, input_run_id=run_id)
             # discard any unfinished tasks from previous checkpoint
             discard_tasks = prepare_next_tasks(
                 self.checkpoint,
