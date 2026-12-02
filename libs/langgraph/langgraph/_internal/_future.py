@@ -12,7 +12,6 @@ from typing import TypeVar, cast
 T = TypeVar("T")
 AnyFuture = asyncio.Future | concurrent.futures.Future
 
-CONTEXT_NOT_SUPPORTED = sys.version_info < (3, 11)
 EAGER_NOT_SUPPORTED = sys.version_info < (3, 12)
 
 
@@ -162,9 +161,7 @@ def _ensure_future(
             )
 
     try:
-        if CONTEXT_NOT_SUPPORTED:
-            return loop.create_task(coro_or_future, name=name)
-        elif EAGER_NOT_SUPPORTED or lazy:
+        if EAGER_NOT_SUPPORTED or lazy:
             return loop.create_task(coro_or_future, name=name, context=context)
         else:
             return asyncio.eager_task_factory(

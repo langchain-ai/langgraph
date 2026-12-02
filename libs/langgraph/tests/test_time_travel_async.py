@@ -17,7 +17,6 @@ Key concepts:
 """
 
 import operator
-import sys
 from typing import Annotated
 
 import pytest
@@ -29,11 +28,6 @@ from langgraph.graph import START, StateGraph
 from langgraph.types import Command, interrupt
 
 pytestmark = pytest.mark.anyio
-
-NEEDS_CONTEXTVARS = pytest.mark.skipif(
-    sys.version_info < (3, 11),
-    reason="Python 3.11+ is required for async contextvars support",
-)
 
 
 class State(TypedDict):
@@ -75,7 +69,6 @@ def _checkpoint_summary(history: list) -> list[dict]:
 # ---------------------------------------------------------------------------
 
 
-@NEEDS_CONTEXTVARS
 async def test_replay_reruns_nodes_after_checkpoint(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:
@@ -119,7 +112,6 @@ async def test_replay_reruns_nodes_after_checkpoint(
     assert "node_a" not in called
 
 
-@NEEDS_CONTEXTVARS
 async def test_replay_from_final_checkpoint_is_noop(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:
@@ -151,7 +143,6 @@ async def test_replay_from_final_checkpoint_is_noop(
     assert called == []
 
 
-@NEEDS_CONTEXTVARS
 async def test_fork_reruns_with_modified_state(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:
@@ -191,7 +182,6 @@ async def test_fork_reruns_with_modified_state(
     assert fork_result == {"value": ["a", "x", "b"]}
 
 
-@NEEDS_CONTEXTVARS
 async def test_multiple_forks_from_same_checkpoint(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:
@@ -236,7 +226,6 @@ async def test_multiple_forks_from_same_checkpoint(
 # ---------------------------------------------------------------------------
 
 
-@NEEDS_CONTEXTVARS
 async def test_replay_from_before_interrupt_refires(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:
@@ -296,7 +285,6 @@ async def test_replay_from_before_interrupt_refires(
     assert call_count["node_b"] == 1  # NOT re-executed (after interrupt)
 
 
-@NEEDS_CONTEXTVARS
 async def test_replay_interrupt_stable_across_replays(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:
@@ -347,7 +335,6 @@ async def test_replay_interrupt_stable_across_replays(
     assert all(r["value"] == results[0]["value"] for r in results)
 
 
-@NEEDS_CONTEXTVARS
 async def test_fork_from_before_interrupt_refires(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:
@@ -400,7 +387,6 @@ async def test_fork_from_before_interrupt_refires(
     assert final == {"value": ["a", "forked", "human:world", "b"]}
 
 
-@NEEDS_CONTEXTVARS
 async def test_fork_from_interrupt_checkpoint_refires(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:
@@ -461,7 +447,6 @@ async def test_fork_from_interrupt_checkpoint_refires(
 # ---------------------------------------------------------------------------
 
 
-@NEEDS_CONTEXTVARS
 async def test_sequential_interrupts_fork_from_middle(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:
@@ -541,7 +526,6 @@ async def test_sequential_interrupts_fork_from_middle(
     assert "interrupt_2" not in called
 
 
-@NEEDS_CONTEXTVARS
 async def test_multiple_interrupts_in_one_node(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:
@@ -593,7 +577,6 @@ async def test_multiple_interrupts_in_one_node(
 # ---------------------------------------------------------------------------
 
 
-@NEEDS_CONTEXTVARS
 async def test_subgraph_replay_from_before(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:
@@ -656,7 +639,6 @@ async def test_subgraph_replay_from_before(
     assert "parent_node" not in called
 
 
-@NEEDS_CONTEXTVARS
 async def test_subgraph_fork_from_before(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:
@@ -724,7 +706,6 @@ async def test_subgraph_fork_from_before(
 # ---------------------------------------------------------------------------
 
 
-@NEEDS_CONTEXTVARS
 async def test_subgraph_interrupt_replay_from_parent(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:
@@ -797,7 +778,6 @@ async def test_subgraph_interrupt_replay_from_parent(
     assert "__interrupt__" in replay_result
 
 
-@NEEDS_CONTEXTVARS
 async def test_subgraph_interrupt_replay_from_interrupt_checkpoint(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:
@@ -877,7 +857,6 @@ async def test_subgraph_interrupt_replay_from_interrupt_checkpoint(
     assert "__interrupt__" in replay_result
 
 
-@NEEDS_CONTEXTVARS
 async def test_subgraph_interrupt_full_flow(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:
@@ -971,7 +950,6 @@ async def test_subgraph_interrupt_full_flow(
     assert "post" in final_result["value"]
 
 
-@NEEDS_CONTEXTVARS
 async def test_subgraph_interrupt_full_flow_no_sub_checkpointer(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:
@@ -1059,7 +1037,6 @@ async def test_subgraph_interrupt_full_flow_no_sub_checkpointer(
     assert "post" in final_result["value"]
 
 
-@NEEDS_CONTEXTVARS
 async def test_subgraph_time_travel_to_first_interrupt_async(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:
@@ -1132,7 +1109,6 @@ async def test_subgraph_time_travel_to_first_interrupt_async(
     assert "ask_1" in called
 
 
-@NEEDS_CONTEXTVARS
 async def test_subgraph_time_travel_to_second_interrupt_async(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:
@@ -1207,7 +1183,6 @@ async def test_subgraph_time_travel_to_second_interrupt_async(
     assert "ask_1" not in called
 
 
-@NEEDS_CONTEXTVARS
 async def test_subgraph_time_travel_after_completion_async(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:
@@ -1269,7 +1244,6 @@ async def test_subgraph_time_travel_after_completion_async(
     assert "ask_2:answer_2" in replay_result["value"]
 
 
-@NEEDS_CONTEXTVARS
 async def test_replay_from_before_interrupt_then_resume_async(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:
@@ -1365,7 +1339,6 @@ async def test_replay_from_before_interrupt_then_resume_async(
     ]
 
 
-@NEEDS_CONTEXTVARS
 async def test_subgraph_time_travel_resume_from_first_interrupt_async(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:
@@ -1474,7 +1447,6 @@ async def test_subgraph_time_travel_resume_from_first_interrupt_async(
     ]
 
 
-@NEEDS_CONTEXTVARS
 async def test_subgraph_time_travel_resume_from_second_interrupt_async(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:
@@ -1579,7 +1551,6 @@ async def test_subgraph_time_travel_resume_from_second_interrupt_async(
     ]
 
 
-@NEEDS_CONTEXTVARS
 async def test_subgraph_time_travel_checkpoint_pattern_async(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:
@@ -1654,7 +1625,6 @@ async def test_subgraph_time_travel_checkpoint_pattern_async(
     ]
 
 
-@NEEDS_CONTEXTVARS
 async def test_3_levels_deep_time_travel_to_first_interrupt_async(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:
@@ -1732,7 +1702,6 @@ async def test_3_levels_deep_time_travel_to_first_interrupt_async(
     assert "ask_1" in called
 
 
-@NEEDS_CONTEXTVARS
 async def test_3_levels_deep_time_travel_to_second_interrupt_async(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:
@@ -1811,7 +1780,6 @@ async def test_3_levels_deep_time_travel_to_second_interrupt_async(
     assert "ask_1" not in called
 
 
-@NEEDS_CONTEXTVARS
 async def test_3_levels_deep_time_travel_to_middle_subgraph_async(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:
@@ -1883,7 +1851,6 @@ async def test_3_levels_deep_time_travel_to_middle_subgraph_async(
     assert "__interrupt__" in fork_result
 
 
-@NEEDS_CONTEXTVARS
 async def test_3_levels_deep_middle_has_interrupts_async(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:
@@ -1995,7 +1962,6 @@ async def test_3_levels_deep_middle_has_interrupts_async(
 # ---------------------------------------------------------------------------
 
 
-@NEEDS_CONTEXTVARS
 async def test_copy_fork_retriggers_interrupt(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:
@@ -2048,7 +2014,6 @@ async def test_copy_fork_retriggers_interrupt(
     assert final == {"value": ["a", "human:new_answer", "b"]}
 
 
-@NEEDS_CONTEXTVARS
 async def test_copy_fork_creates_sibling_checkpoint(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:
@@ -2087,7 +2052,6 @@ async def test_copy_fork_creates_sibling_checkpoint(
     assert regular_state.metadata["source"] == "update"
 
 
-@NEEDS_CONTEXTVARS
 async def test_update_state_with_none_values(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:
@@ -2137,7 +2101,6 @@ async def test_update_state_with_none_values(
 # ---------------------------------------------------------------------------
 
 
-@NEEDS_CONTEXTVARS
 async def test_get_state_with_subgraphs_returns_subgraph_state(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:
@@ -2182,7 +2145,6 @@ async def test_get_state_with_subgraphs_returns_subgraph_state(
     assert "thread_id" in sub_config["configurable"]
 
 
-@NEEDS_CONTEXTVARS
 async def test_checkpoint_ns_accessible_in_subgraph(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:
@@ -2229,10 +2191,6 @@ async def test_checkpoint_ns_accessible_in_subgraph(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.skipif(
-    sys.version_info < (3, 11),
-    reason="Python 3.11+ required for async test",
-)
 async def test_stateful_subgraph_retains_state_on_parent_replay(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:
@@ -2315,10 +2273,6 @@ async def test_stateful_subgraph_retains_state_on_parent_replay(
     assert started[0] == ("step_a", {"value": ["a:a1", "b:b1"]})
 
 
-@pytest.mark.skipif(
-    sys.version_info < (3, 11),
-    reason="Python 3.11+ required for async test",
-)
 async def test_stateful_subgraph_retains_state_on_parent_fork(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:
@@ -2391,16 +2345,11 @@ async def test_stateful_subgraph_retains_state_on_parent_fork(
     assert observed[0] == ("step_a", {"value": ["a:a1", "b:b1"]})
 
 
-@pytest.mark.skipif(
-    sys.version_info < (3, 11),
-    reason="Python 3.11+ required for async test",
-)
 # ---------------------------------------------------------------------------
 # Section 8: Append-only checkpoint history (branching / forking)
 # ---------------------------------------------------------------------------
 
 
-@NEEDS_CONTEXTVARS
 async def test_replay_creates_branch_preserving_old_checkpoints(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:
@@ -2525,7 +2474,6 @@ async def test_replay_creates_branch_preserving_old_checkpoints(
     assert latest.config["configurable"]["checkpoint_id"] not in original_ids
 
 
-@NEEDS_CONTEXTVARS
 async def test_replay_creates_branch_in_subgraph(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:
@@ -2619,7 +2567,6 @@ async def test_replay_creates_branch_in_subgraph(
     assert latest.values == {"value": ["p_start", "p_end"], "sub_value": ["sub2"]}
 
 
-@NEEDS_CONTEXTVARS
 async def test_fork_creates_branch_preserving_old_checkpoints(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:
@@ -2746,7 +2693,6 @@ async def test_fork_creates_branch_preserving_old_checkpoints(
     assert latest.config["configurable"]["checkpoint_id"] not in original_ids
 
 
-@NEEDS_CONTEXTVARS
 async def test_fork_creates_branch_in_subgraph(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:
@@ -2844,7 +2790,6 @@ async def test_fork_creates_branch_in_subgraph(
     }
 
 
-@NEEDS_CONTEXTVARS
 async def test_stateless_subgraph_starts_fresh_on_parent_replay(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:
@@ -2925,7 +2870,6 @@ async def test_stateless_subgraph_starts_fresh_on_parent_replay(
     assert started[0] == ("step_a", {"value": []})
 
 
-@NEEDS_CONTEXTVARS
 async def test_stateful_subgraph_loads_latest_after_replay(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:
@@ -2989,7 +2933,6 @@ async def test_stateful_subgraph_loads_latest_after_replay(
     assert observed[0] == ("sub_step", {"value": ["s", "s"]})
 
 
-@NEEDS_CONTEXTVARS
 async def test_three_level_nested_subgraph_loads_state_on_replay(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:
@@ -3081,7 +3024,6 @@ async def test_three_level_nested_subgraph_loads_state_on_replay(
     ]
 
 
-@NEEDS_CONTEXTVARS
 async def test_three_level_nested_subgraph_loads_state_on_fork(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:
@@ -3158,7 +3100,6 @@ async def test_three_level_nested_subgraph_loads_state_on_fork(
     ]
 
 
-@NEEDS_CONTEXTVARS
 async def test_replay_from_first_invocation_checkpoint(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:

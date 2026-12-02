@@ -1,7 +1,6 @@
 import copy
 import functools
 import pickle
-import sys
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -146,10 +145,6 @@ def test_runnable_callable_tracing_nested(rt_graph: CompiledStateGraph) -> None:
     assert isinstance(res["node_run_id"], uuid.UUID)
 
 
-@pytest.mark.skipif(
-    sys.version_info < (3, 11),
-    reason="Python 3.11+ is required for async contextvars support",
-)
 async def test_runnable_callable_tracing_nested_async(
     rt_graph: CompiledStateGraph,
 ) -> None:

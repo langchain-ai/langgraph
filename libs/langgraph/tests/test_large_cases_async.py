@@ -1,7 +1,6 @@
 import asyncio
 import operator
 import re
-import sys
 from typing import (
     Annotated,
     Literal,
@@ -3524,10 +3523,6 @@ async def test_send_to_nested_graphs(async_checkpointer: BaseCheckpointSaver) ->
     }
 
 
-@pytest.mark.skipif(
-    sys.version_info < (3, 11),
-    reason="Python 3.11+ is required for async contextvars support",
-)
 async def test_weather_subgraph(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:

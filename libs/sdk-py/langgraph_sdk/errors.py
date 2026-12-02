@@ -1,13 +1,9 @@
 from __future__ import annotations
 
-import logging
-import sys
 from typing import Any, cast
 
 import httpx
 import orjson
-
-logger = logging.getLogger(__name__)
 
 
 class LangGraphError(Exception):
@@ -215,9 +211,6 @@ async def _araise_for_status_typed(r: httpx.Response) -> None:
         return
     body = await _adecode_error_body(r)
     err = _map_status_error(r, body)
-    # Log for older Python versions without Exception notes
-    if not (sys.version_info >= (3, 11)):
-        logger.error(f"Error from langgraph-api: {getattr(err, 'message', '')}")
     raise err
 
 
@@ -226,6 +219,4 @@ def _raise_for_status_typed(r: httpx.Response) -> None:
         return
     body = _decode_error_body(r)
     err = _map_status_error(r, body)
-    if not (sys.version_info >= (3, 11)):
-        logger.error(f"Error from langgraph-api: {getattr(err, 'message', '')}")
     raise err

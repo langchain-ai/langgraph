@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
-import sys
 import threading
 import time
 import weakref
@@ -51,12 +50,6 @@ from langgraph.runtime import ExecutionInfo, Runtime
 from langgraph.types import Command, PregelExecutableTask, RetryPolicy, TimeoutPolicy
 
 logger = logging.getLogger(__name__)
-SUPPORTS_EXC_NOTES = sys.version_info >= (3, 11)
-# `asyncio.Task.cancelling()` was added in Python 3.11. It reports the number of
-# pending cancel requests on the task: ``0`` means no external code asked us to
-# cancel — so a ``CancelledError`` observed here was raised by the task body
-# itself (the user's node) rather than by pregel cancelling sibling tasks.
-SUPPORTS_TASK_CANCELLING = sys.version_info >= (3, 11)
 
 
 def _timeout_secs(value: float | timedelta) -> float:
@@ -325,12 +318,8 @@ def _is_user_raised_cancelled() -> bool:
     signal we use to convert the exception into a regular
     :class:`NodeCancelledError`.
 
-    Returns ``False`` when we can't tell (``cancelling()`` unavailable, or no
-    current task — neither should happen in practice from ``arun_with_retry``)
-    so framework-initiated cancellation continues to propagate unchanged.
+    Returns `False` if there is no current task.
     """
-    if not SUPPORTS_TASK_CANCELLING:
-        return False
     current = asyncio.current_task()
     if current is None:
         return False
@@ -659,8 +648,7 @@ def run_with_retry(
             # treating the task as a silent tear-down (LSD-1507).
             raise NodeCancelledError(task.name) from exc
         except Exception as exc:
-            if SUPPORTS_EXC_NOTES:
-                exc.add_note(f"During task with name '{task.name}' and id '{task.id}'")
+            exc.add_note(f"During task with name '{task.name}' and id '{task.id}'")
             if not retry_policy:
                 raise
 
@@ -807,8 +795,7 @@ async def arun_with_retry(
             raise
         except Exception as exc:
             _finish_timed_attempt(config, attempt_ctx, exc)
-            if SUPPORTS_EXC_NOTES:
-                exc.add_note(f"During task with name '{task.name}' and id '{task.id}'")
+            exc.add_note(f"During task with name '{task.name}' and id '{task.id}'")
             if not retry_policy:
                 raise
 
