@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import sys
 from collections import deque
 from collections.abc import Callable, Hashable, Sequence
 from dataclasses import asdict, dataclass
@@ -754,12 +753,6 @@ class PregelTask(NamedTuple):
     result: Any | None = None
 
 
-if sys.version_info > (3, 11):
-    _T_DC_KWARGS = {"weakref_slot": True, "slots": True, "frozen": True}
-else:
-    _T_DC_KWARGS = {"frozen": True}
-
-
 class CacheKey(NamedTuple):
     """Cache key for a task."""
 
@@ -771,7 +764,7 @@ class CacheKey(NamedTuple):
     """Time to live for the cache entry in seconds."""
 
 
-@dataclass(**_T_DC_KWARGS)
+@dataclass(weakref_slot=True, slots=True, frozen=True)
 class PregelExecutableTask:
     name: str
     input: Any
