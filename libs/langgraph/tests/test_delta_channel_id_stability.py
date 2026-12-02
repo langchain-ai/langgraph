@@ -798,11 +798,8 @@ def _messages_graph(channel: Any) -> Any:
     )
 
 
-def _run_config(**config: Any) -> dict:
-    return {
-        **config,
-        "configurable": {"thread_id": "t", **config.get("configurable", {})},
-    }
+def _run_config(**configurable: Any) -> dict:
+    return {"configurable": {"thread_id": "t", **configurable}}
 
 
 @pytest.mark.parametrize(
@@ -827,7 +824,7 @@ def _run_config(**config: Any) -> dict:
 def test_an_input_message_gets_an_id_from_the_run_id(channel: Any, input: Any) -> None:
     graph = _messages_graph(channel)
 
-    out = graph.invoke({"messages": input()}, _run_config(run_id=RUN_ID))
+    out = graph.invoke({"messages": input()}, _run_config(run_id=str(RUN_ID)))
 
     assert out["messages"][0].id == _input_id("messages", 0)
 
@@ -845,7 +842,7 @@ def test_input_messages_get_ids_by_their_index() -> None:
                 ("user", "e"),
             ]
         },
-        _run_config(run_id=RUN_ID),
+        _run_config(run_id=str(RUN_ID)),
     )
 
     assert [m.id for m in out["messages"][:5]] == [
@@ -857,14 +854,19 @@ def test_input_messages_get_ids_by_their_index() -> None:
     ]
 
 
-def test_the_run_id_can_come_from_the_configurable() -> None:
+def test_turns_that_reuse_a_trace_run_id_keep_their_messages() -> None:
     graph = _messages_graph(add_messages)
+    config = {**_run_config(), "run_id": RUN_ID}
 
-    out = graph.invoke(
-        {"messages": "hello"}, _run_config(configurable={"run_id": str(RUN_ID)})
-    )
+    graph.invoke({"messages": "first"}, config)
+    out = graph.invoke({"messages": "second"}, config)
 
-    assert out["messages"][0].id == _input_id("messages", 0)
+    assert [m.content for m in out["messages"]] == [
+        "first",
+        "reply",
+        "second",
+        "reply",
+    ]
 
 
 def test_a_root_channel_input_gets_ids_from_the_run_id() -> None:
@@ -875,7 +877,7 @@ def test_a_root_channel_input_gets_ids_from_the_run_id() -> None:
         .compile(checkpointer=InMemorySaver())
     )
 
-    out = graph.invoke(["hello", "world"], _run_config(run_id=RUN_ID))
+    out = graph.invoke(["hello", "world"], _run_config(run_id=str(RUN_ID)))
 
     assert [m.id for m in out[:2]] == [
         _input_id("__root__", 0),
@@ -891,16 +893,6 @@ def test_an_input_without_a_run_id_gets_random_ids() -> None:
     first, second = (uuid.UUID(m.id) for m in out["messages"][:2])
     assert first.version == second.version == 4
     assert first != second
-
-
-def test_a_run_that_applies_its_input_again_replaces_its_messages() -> None:
-    graph = _messages_graph(add_messages)
-    config = _run_config(run_id=RUN_ID)
-
-    graph.invoke({"messages": "hello"}, config)
-    out = graph.invoke({"messages": "hello"}, config)
-
-    assert [m.content for m in out["messages"]] == ["hello", "reply", "reply"]
 
 
 @pytest.mark.parametrize(
@@ -931,9 +923,7 @@ def test_a_graph_a_node_invokes_does_not_get_the_callers_input_ids(
         .compile(checkpointer=InMemorySaver())
     )
 
-    out = parent.invoke(
-        {"messages": "hello"}, _run_config(configurable={"run_id": str(RUN_ID)})
-    )
+    out = parent.invoke({"messages": "hello"}, _run_config(run_id=str(RUN_ID)))
 
     assert out["messages"][0].id == _input_id("messages", 0)
     assert child_ids[0] not in (None, _input_id("messages", 0))

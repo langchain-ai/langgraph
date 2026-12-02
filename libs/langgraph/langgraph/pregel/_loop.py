@@ -1166,9 +1166,11 @@ class PregelLoop:
             # Before the input is applied, so this run reads the message ids
             # that are saved with it. Not `metadata["run_id"]`: a graph a node
             # invokes inherits it, and its input would get the caller's ids.
+            # Not the config's `run_id`: it names a trace, and a caller that
+            # reuses it on a thread would replace earlier turns' messages.
             run_id = None
             if not self.is_nested:
-                run_id = configurable.get("run_id") or self.config.get("run_id")
+                run_id = configurable.get("run_id")
             ensure_message_ids(self.specs, input_writes, input_run_id=run_id)
             # discard any unfinished tasks from previous checkpoint
             discard_tasks = prepare_next_tasks(
