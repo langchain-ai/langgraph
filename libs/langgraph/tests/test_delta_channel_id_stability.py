@@ -8,6 +8,7 @@ ID in each LangSmith trace / on every resumed invocation.
 
 from __future__ import annotations
 
+import uuid
 from dataclasses import dataclass, field
 from typing import Annotated, Any
 
@@ -21,7 +22,11 @@ from typing_extensions import TypedDict
 from langgraph.channels.delta import DeltaChannel
 from langgraph.channels.last_value import LastValue
 from langgraph.graph import END, START, StateGraph
-from langgraph.graph.message import _messages_delta_reducer, add_messages
+from langgraph.graph.message import (
+    _messages_delta_reducer,
+    add_messages,
+    input_message_id,
+)
 from langgraph.pregel import NodeBuilder, Pregel
 from langgraph.types import Command, Durability, Overwrite, interrupt
 
@@ -782,3 +787,232 @@ async def test_an_async_run_keeps_the_message_ids_it_saves(
         if (m.get("content") if isinstance(m, dict) else m.content) == "hello again"
     ]
     assert again and again[0], "aupdate_state gives the message an id"
+
+
+RUN_ID = uuid.UUID("0190c5d2-7f3a-7c11-8a5e-2b9d4e6f1a03")
+
+
+def _input_id(key: str, index: int) -> str:
+    return str(uuid.uuid5(RUN_ID, f"input:{key}:{index}"))
+
+
+def _messages_graph(channel: Any) -> Any:
+    return _build_graph(
+        InMemorySaver(), channel=channel, write=lambda: [AIMessage("reply")]
+    )
+
+
+def _run_config(**configurable: Any) -> dict:
+    return {"configurable": {"thread_id": "t", **configurable}}
+
+
+@pytest.mark.parametrize(
+    "channel",
+    [
+        pytest.param(add_messages, id="add_messages"),
+        pytest.param(DeltaChannel(_messages_delta_reducer), id="delta"),
+    ],
+)
+@pytest.mark.parametrize(
+    "input",
+    [
+        pytest.param(lambda: {"role": "user", "content": "hello"}, id="dict"),
+        pytest.param(lambda: {"role": "developer", "content": "hello"}, id="developer"),
+        pytest.param(lambda: {"type": "user", "content": "hello"}, id="type user"),
+        pytest.param(lambda: "hello", id="string"),
+        pytest.param(lambda: ("user", "hello"), id="pair"),
+        pytest.param(lambda: [["user", "hello"]], id="JSON pair"),
+        pytest.param(lambda: HumanMessage("hello"), id="message"),
+    ],
+)
+def test_an_input_message_gets_an_id_from_the_run_id(channel: Any, input: Any) -> None:
+    graph = _messages_graph(channel)
+
+    out = graph.invoke({"messages": input()}, _run_config(run_id=str(RUN_ID)))
+
+    assert out["messages"][0].id == _input_id("messages", 0)
+
+
+def test_input_message_id_keeps_its_published_form() -> None:
+    expected = "0c7842db-233a-5f61-ba71-2129f8461750"
+
+    assert input_message_id(RUN_ID, "messages", 0) == expected
+    assert input_message_id(str(RUN_ID), "messages", 0) == expected
+    with pytest.raises(ValueError):
+        input_message_id("not-a-uuid", "messages", 0)
+
+
+@pytest.mark.parametrize("channel", MESSAGES_CHANNELS)
+async def test_an_async_run_gets_input_ids_from_the_run_id(
+    channel: Any, async_checkpointer: BaseCheckpointSaver
+) -> None:
+    graph = _build_graph(async_checkpointer, channel=channel())
+
+    out = await graph.ainvoke(
+        {"messages": [{"role": "user", "content": "hello"}]},
+        _run_config(run_id=str(RUN_ID)),
+    )
+
+    assert out["messages"][0].id == _input_id("messages", 0)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param({"type": "user", "action": "click"}, id="type user"),
+        pytest.param({"type": "user", "content": "x"}, id="type user with content"),
+    ],
+)
+def test_other_delta_channels_keep_dicts_typed_like_a_role(
+    value: dict,
+) -> None:
+    graph = _build_graph(InMemorySaver(), write=lambda: [dict(value)])
+    config = {"configurable": {"thread_id": "t"}}
+
+    graph.invoke({"messages": []}, config)
+
+    assert graph.get_state(config).values["messages"] == [value]
+
+
+def test_input_messages_get_ids_by_their_index() -> None:
+    graph = _messages_graph(add_messages)
+
+    out = graph.invoke(
+        {
+            "messages": [
+                {"role": "user", "content": "a"},
+                {"role": "user", "content": "b", "id": "kept"},
+                {"role": "user", "content": "c", "id": ""},
+                "d",
+                ("user", "e"),
+            ]
+        },
+        _run_config(run_id=str(RUN_ID)),
+    )
+
+    assert [m.id for m in out["messages"][:5]] == [
+        _input_id("messages", 0),
+        "kept",
+        _input_id("messages", 2),
+        _input_id("messages", 3),
+        _input_id("messages", 4),
+    ]
+
+
+def test_turns_that_reuse_a_trace_run_id_keep_their_messages() -> None:
+    graph = _messages_graph(add_messages)
+    config = {**_run_config(), "run_id": RUN_ID}
+
+    graph.invoke({"messages": "first"}, config)
+    out = graph.invoke({"messages": "second"}, config)
+
+    assert [m.content for m in out["messages"]] == [
+        "first",
+        "reply",
+        "second",
+        "reply",
+    ]
+
+
+@pytest.mark.parametrize(
+    "channel",
+    [
+        pytest.param(add_messages, id="add_messages"),
+        pytest.param(DeltaChannel(_messages_delta_reducer), id="delta"),
+    ],
+)
+def test_a_run_that_reuses_an_earlier_run_id_keeps_that_runs_messages(
+    channel: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    graph = _messages_graph(channel)
+
+    graph.invoke({"messages": "first"}, _run_config(run_id=str(RUN_ID)))
+    graph.invoke({"messages": "second"}, _run_config(run_id=str(uuid.uuid4())))
+    out = graph.invoke({"messages": "third"}, _run_config(run_id=str(RUN_ID)))
+
+    assert [m.content for m in out["messages"]] == [
+        "first",
+        "reply",
+        "second",
+        "reply",
+        "third",
+        "reply",
+    ]
+    assert out["messages"][0].id == _input_id("messages", 0)
+    assert "reuses an earlier run's id" in caplog.text
+
+
+def test_a_root_channel_input_gets_ids_from_the_run_id() -> None:
+    graph = (
+        StateGraph(Annotated[list, add_messages])
+        .add_node("agent", lambda state: [AIMessage("reply")])
+        .add_edge(START, "agent")
+        .compile(checkpointer=InMemorySaver())
+    )
+
+    out = graph.invoke(["hello", "world"], _run_config(run_id=str(RUN_ID)))
+
+    assert [m.id for m in out[:2]] == [
+        _input_id("__root__", 0),
+        _input_id("__root__", 1),
+    ]
+
+
+@pytest.mark.parametrize(
+    "input,config",
+    [
+        pytest.param({"messages": ["hello", "world"]}, {}, id="no run id"),
+        pytest.param(
+            {"messages": ["hello", "world"]},
+            {"run_id": "not-a-uuid"},
+            id="a run id that is not a UUID",
+        ),
+        pytest.param(
+            Command(update={"messages": ["hello", "world"]}),
+            {"run_id": str(RUN_ID)},
+            id="a Command",
+        ),
+    ],
+)
+def test_an_input_without_a_run_id_gets_random_ids(input: Any, config: dict) -> None:
+    graph = _messages_graph(add_messages)
+
+    out = graph.invoke(input, _run_config(**config))
+
+    first, second = (uuid.UUID(m.id) for m in out["messages"][:2])
+    assert first.version == second.version == 4
+    assert first != second
+
+
+@pytest.mark.parametrize(
+    "child_config",
+    [
+        pytest.param(None, id="as a subgraph"),
+        pytest.param({"configurable": {"thread_id": "c"}}, id="on its own thread"),
+    ],
+)
+def test_a_graph_a_node_invokes_does_not_get_the_callers_input_ids(
+    child_config: dict | None,
+) -> None:
+    child = _messages_graph(add_messages)
+    child_ids: list[str | None] = []
+
+    def call_child(state: dict) -> dict:
+        out = child.invoke({"messages": "task"}, child_config)
+        child_ids.append(out["messages"][0].id)
+        return {}
+
+    class State(TypedDict):
+        messages: Annotated[list, add_messages]
+
+    parent = (
+        StateGraph(State)
+        .add_node("call_child", call_child)
+        .add_edge(START, "call_child")
+        .compile(checkpointer=InMemorySaver())
+    )
+
+    out = parent.invoke({"messages": "hello"}, _run_config(run_id=str(RUN_ID)))
+
+    assert out["messages"][0].id == _input_id("messages", 0)
+    assert child_ids[0] not in (None, _input_id("messages", 0))

@@ -30,6 +30,9 @@ from langgraph.pregel._messages import (
 from langgraph.pregel._messages import (
     _messages_delta_reducer as _messages_delta_reducer,
 )
+from langgraph.pregel._messages import (
+    input_message_id as input_message_id,
+)
 from langgraph.warnings import LangGraphDeprecatedSinceV10
 
 __all__ = (
@@ -37,6 +40,7 @@ __all__ = (
     "MessagesState",
     "MessageGraph",
     "REMOVE_ALL_MESSAGES",
+    "input_message_id",
 )
 
 Messages = list[MessageLikeRepresentation] | MessageLikeRepresentation
