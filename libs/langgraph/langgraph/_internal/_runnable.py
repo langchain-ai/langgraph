@@ -184,7 +184,7 @@ def create_task_in_config_context(
         return context.run(lambda: asyncio.create_task(coro_factory()))
 
 
-# Keep "Class.MEMBER" as the str() output instead of returning the value.
+# Preserve str() output ("Class.MEMBER", not the value) for backward compatibility.
 class StrEnum(str, enum.Enum):  # noqa: UP042
     """A string enum."""
 
