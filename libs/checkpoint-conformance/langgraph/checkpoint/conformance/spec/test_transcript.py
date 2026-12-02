@@ -7,9 +7,10 @@ child of checkpoint `from` when given; `expect` is `"conflict"`
 (`TranscriptConflictError`) or `"invalid"` (`ValueError`). A `read` step
 compares values, or expects `"invalid"`, and `expect_later` compares
 `has_later_entries`, and `expect_keys` compares `[message_id, run_id]` per
-entry. `ns` is the checkpoint namespace, default `""`. An entry
-`{"seq": n, "text": s}` has `value = s`, `message_id` from `"message_id"`
-(default `s`) and `run_id` from `"run_id"` (default `None`).
+entry. `ns` is the checkpoint namespace, default `""`. A write's `base` is the
+head it appends after; with `"carried": true` its channel is left out of
+`new_versions`. An entry `{"seq": n, "text": s}` has `value = s`, `message_id`
+from `"message_id"` (default `s`) and `run_id` from `"run_id"` (default `None`).
 """
 
 from __future__ import annotations
@@ -64,6 +65,7 @@ async def _run_case(saver: BaseCheckpointSaver, case: dict[str, Any]) -> None:
             writes = [
                 _TranscriptWrite(
                     transcript_id=ident("transcript", w["transcript"]),
+                    base=w["base"],
                     head=w["head"],
                     entries=[
                         _TranscriptEntry(
@@ -93,7 +95,11 @@ async def _run_case(saver: BaseCheckpointSaver, case: dict[str, Any]) -> None:
                     config(put["thread"], put.get("ns", ""), put.get("from")),
                     checkpoint,
                     generate_metadata(step=i),
-                    {k: i + 1 for k in values},
+                    {
+                        k: i + 1
+                        for k, w in zip(values, put["writes"], strict=True)
+                        if not w.get("carried")
+                    },
                 )
             except TranscriptConflictError:
                 outcome = "conflict"
@@ -139,7 +145,7 @@ async def test_pointer_is_stored_in_place_of_the_write(
     cfg: RunnableConfig = {
         "configurable": {"thread_id": str(uuid4()), "checkpoint_ns": ""}
     }
-    write = _TranscriptWrite("t", 1, [_TranscriptEntry(1, "m1", "r1", "a")])
+    write = _TranscriptWrite("t", 0, 1, [_TranscriptEntry(1, "m1", "r1", "a")])
     checkpoint = generate_checkpoint(
         channel_values={"messages": write}, channel_versions={"messages": 1}
     )

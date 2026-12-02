@@ -736,7 +736,7 @@ def test_transcript_entries_round_trip_under_encryption() -> None:
     checkpoint = empty_checkpoint()
     checkpoint["channel_values"] = {
         "messages": _TranscriptWrite(
-            "T", 1, [_TranscriptEntry(1, "m1", "r1", {"text": "a"})]
+            "T", 0, 1, [_TranscriptEntry(1, "m1", "r1", {"text": "a"})]
         )
     }
     saver.put(config, checkpoint, {}, {"messages": 1})
@@ -749,7 +749,7 @@ def test_transcript_entries_need_a_new_version() -> None:
     config: RunnableConfig = {"configurable": {"thread_id": "t", "checkpoint_ns": ""}}
     checkpoint = empty_checkpoint()
     checkpoint["channel_values"] = {
-        "messages": _TranscriptWrite("T", 1, [_TranscriptEntry(1, "m1", "r1", "a")])
+        "messages": _TranscriptWrite("T", 0, 1, [_TranscriptEntry(1, "m1", "r1", "a")])
     }
     with pytest.raises(ValueError):
         saver.put(config, checkpoint, {}, {})
@@ -760,7 +760,7 @@ def test_transcript_failed_put_stores_no_entries() -> None:
     config: RunnableConfig = {"configurable": {"thread_id": "t", "checkpoint_ns": ""}}
     checkpoint = empty_checkpoint()
     checkpoint["channel_values"] = {
-        "messages": _TranscriptWrite("T", 1, [_TranscriptEntry(1, "m1", "r1", "a")]),
+        "messages": _TranscriptWrite("T", 0, 1, [_TranscriptEntry(1, "m1", "r1", "a")]),
         "other": object(),
     }
     with pytest.raises(TypeError):
