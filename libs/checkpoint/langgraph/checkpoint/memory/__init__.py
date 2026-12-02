@@ -217,7 +217,7 @@ class InMemorySaver(
         checked as a write with no entries.
         """
         writes = {
-            k: _TranscriptWrite(v.transcript_id, v.head)
+            k: _TranscriptWrite(v.transcript_id, v.head, v.head)
             if isinstance(v, _TranscriptRef)
             else v
             for k, v in values.items()
@@ -297,12 +297,28 @@ class InMemorySaver(
                     raise ValueError(
                         f"transcript {tid}: fork point differs from its own"
                     )
+                if k not in new_versions:
+                    if not (w.base == w.head and 0 <= w.head <= self._last_seq(key)):
+                        raise ValueError(
+                            f"transcript {tid}: a carried pointer must name stored "
+                            f"entries, got head {w.head}"
+                        )
+                    staged[key] = (fork, {})
+                    continue
                 if tid not in parent_heads:
                     raise ValueError(
                         f"transcript {tid}: the parent checkpoint does not point at it"
                     )
-                base = parent_heads[tid]
+                if w.base != parent_heads[tid]:
+                    raise ValueError(
+                        f"transcript {tid}: base {w.base} is not the parent "
+                        f"checkpoint's head {parent_heads[tid]}"
+                    )
             else:
+                if k not in new_versions:
+                    raise ValueError(
+                        f"transcript {tid}: a carried pointer must name a stored transcript"
+                    )
                 if given is not None:
                     parent = (thread_id, checkpoint_ns, given[0])
                     if parent not in self.transcripts or not (
@@ -312,7 +328,12 @@ class InMemorySaver(
                             f"transcript {tid}: no stored parent entry at fork_seq {given[1]}"
                         )
                 fork = given
-                base = given[1] if given else 0
+                if w.base != (given[1] if given else 0):
+                    raise ValueError(
+                        f"transcript {tid}: base of a new transcript must be its "
+                        f"fork_seq or 0, got {w.base}"
+                    )
+            base = w.base
             seqs = [e.seq for e in w.entries]
             if w.head < base or seqs != list(range(base + 1, w.head + 1)):
                 raise ValueError(
