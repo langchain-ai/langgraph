@@ -739,12 +739,9 @@ def _is_message_pair(items: tuple[object, ...]) -> bool:
     return True
 
 
-NewId = Callable[[], str]
-
-
 def _map_messages(
     items: list[object] | tuple[object, ...],
-    step: Callable[[object, NewId], object],
+    step: Callable[[object, Callable[[], str]], object],
     input_ids: InputIds | None,
 ) -> list[object] | tuple[object, ...]:
     mapped = [step(item, _id_at(input_ids, i)) for i, item in enumerate(items)]
@@ -757,7 +754,7 @@ def _new_id() -> str:
     return str(uuid.uuid4())
 
 
-def _id_at(input_ids: InputIds | None, index: int) -> NewId:
+def _id_at(input_ids: InputIds | None, index: int) -> Callable[[], str]:
     return _new_id if input_ids is None else partial(input_ids, index)
 
 
@@ -765,7 +762,9 @@ def _needs_id(id: object, *, keep_empty: bool) -> bool:
     return id is None or (not keep_empty and not id)
 
 
-def _stamped(item: T, new_id: NewId = _new_id, *, keep_empty: bool = False) -> T:
+def _stamped(
+    item: T, new_id: Callable[[], str] = _new_id, *, keep_empty: bool = False
+) -> T:
     if isinstance(item, BaseMessage) and _needs_id(item.id, keep_empty=keep_empty):
         item.id = new_id()
     return item
@@ -773,7 +772,7 @@ def _stamped(item: T, new_id: NewId = _new_id, *, keep_empty: bool = False) -> T
 
 def _dict_with_id(
     item: object,
-    new_id: NewId = _new_id,
+    new_id: Callable[[], str] = _new_id,
     *,
     keep_empty: bool = False,
     messages_channel: bool = False,
@@ -789,7 +788,7 @@ def _dict_with_id(
 
 def _message(
     item: object,
-    new_id: NewId = _new_id,
+    new_id: Callable[[], str] = _new_id,
     *,
     strict: bool = False,
     keep_empty: bool = False,
@@ -813,18 +812,20 @@ def _is_list_message_dict(
     )
 
 
-def _delta_messages_list_item(item: object, new_id: NewId) -> object:
+def _delta_messages_list_item(item: object, new_id: Callable[[], str]) -> object:
     strict = _is_list_message_dict(item, messages_channel=True)
     return _message(item, new_id, strict=strict)
 
 
-def _delta_list_item(item: object, new_id: NewId) -> object:
+def _delta_list_item(item: object, new_id: Callable[[], str]) -> object:
     if _is_list_message_dict(item):
         return _message(item, new_id, strict=True)
     return _dict_with_id(item, new_id)
 
 
-def _add_messages_item(item: object, new_id: NewId, *, keep_empty: bool) -> object:
+def _add_messages_item(
+    item: object, new_id: Callable[[], str], *, keep_empty: bool
+) -> object:
     if isinstance(item, dict):
         return _dict_with_id(item, new_id, keep_empty=keep_empty, messages_channel=True)
     return _message(item, new_id, keep_empty=keep_empty)
