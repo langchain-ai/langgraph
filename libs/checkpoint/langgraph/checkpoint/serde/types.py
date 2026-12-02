@@ -45,7 +45,7 @@ class _TranscriptEntry(NamedTuple):
       non-empty string, or `None` for an entry outside any run. It must be the
       run that appended the entry (`config["run_id"]`), except that an entry
       inserted ahead of existing entries must take the `run_id` of the entry
-      before it.
+      before it, and a copy made by a rewrite or fork keeps its parent's (below).
     - Ignoring entries without a `run_id`, each run's entries must sit together
       in seq order: a `run_id` must not reappear after another run's entries.
       The saver must raise `ValueError` if it does. A turn starts at the lowest
