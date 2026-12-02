@@ -5,7 +5,6 @@ import copy
 import enum
 import inspect
 import logging
-import sys
 import warnings
 from collections.abc import (
     AsyncIterator,
@@ -185,16 +184,13 @@ def create_task_in_config_context(
         return context.run(lambda: asyncio.create_task(coro_factory()))
 
 
-# Kept as a (str, Enum) subclass rather than enum.StrEnum for backward
-# compatibility with Python < 3.11: str() of a member stays "Class.MEMBER".
+# Keep "Class.MEMBER" as the str() output instead of returning the value.
 class StrEnum(str, enum.Enum):  # noqa: UP042
     """A string enum."""
 
 
 # Special type to denote any type is accepted
 ANY_TYPE = object()
-
-ASYNCIO_ACCEPTS_CONTEXT = sys.version_info >= (3, 11)
 
 # List of keyword arguments that can be injected into nodes / tasks / tools at runtime.
 # A named argument may appear multiple times if it appears with distinct types.
@@ -535,17 +531,14 @@ class RunnableCallable(Runnable):
             try:
                 child_config = patch_config(config, callbacks=run_manager.get_child())
                 coro = cast(Coroutine[None, None, Any], self.afunc(*args, **kwargs))
-                if ASYNCIO_ACCEPTS_CONTEXT:
-                    for h in run_manager.handlers:
-                        if isinstance(h, LangChainTracer):
-                            run = h.run_map.get(str(run_manager.run_id))
-                            break
-                    else:
-                        run = None
-                    with set_config_context(child_config, run) as context:
-                        ret = await asyncio.create_task(coro, context=context)
+                for h in run_manager.handlers:
+                    if isinstance(h, LangChainTracer):
+                        run = h.run_map.get(str(run_manager.run_id))
+                        break
                 else:
-                    ret = await coro
+                    run = None
+                with set_config_context(child_config, run) as context:
+                    ret = await asyncio.create_task(coro, context=context)
             except BaseException as e:
                 await run_manager.on_chain_error(e)
                 raise
@@ -824,21 +817,18 @@ class RunnableSeq(Runnable):
                 # 1st step is the actual node,
                 # others are writers which don't need to be run in context
                 if i == 0:
-                    if ASYNCIO_ACCEPTS_CONTEXT:
-                        # get the run object
-                        for h in run_manager.handlers:
-                            if isinstance(h, LangChainTracer):
-                                run = h.run_map.get(str(run_manager.run_id))
-                                break
-                        else:
-                            run = None
-                        # run in context
-                        with set_config_context(config, run) as context:
-                            input = await asyncio.create_task(
-                                step.ainvoke(input, config, **kwargs), context=context
-                            )
+                    # get the run object
+                    for h in run_manager.handlers:
+                        if isinstance(h, LangChainTracer):
+                            run = h.run_map.get(str(run_manager.run_id))
+                            break
                     else:
-                        input = await step.ainvoke(input, config, **kwargs)
+                        run = None
+                    # run in context
+                    with set_config_context(config, run) as context:
+                        input = await asyncio.create_task(
+                            step.ainvoke(input, config, **kwargs), context=context
+                        )
                 else:
                     input = await step.ainvoke(input, config)
         # finish the root run
@@ -915,64 +905,30 @@ class RunnableSeq(Runnable):
         # transform the input stream of each step with the next
         # steps that don't natively support transforming an input stream will
         # buffer input in memory until all available, and then start emitting output
-        if ASYNCIO_ACCEPTS_CONTEXT:
-            # get the run object
-            for h in run_manager.handlers:
-                if isinstance(h, LangChainTracer):
-                    run = h.run_map.get(str(run_manager.run_id))
-                    break
-            else:
-                run = None
-            # create first step config
-            config = patch_config(
-                config,
-                callbacks=run_manager.get_child(f"seq:step:{1}"),
-            )
-            # run all in context
-            with set_config_context(config, run) as context:
-                try:
-                    async with AsyncExitStack() as stack:
-                        for idx, step in enumerate(self.steps):
-                            if idx == 0:
-                                aiterator = step.astream(input, config, **kwargs)
-                            else:
-                                config = patch_config(
-                                    config,
-                                    callbacks=run_manager.get_child(
-                                        f"seq:step:{idx + 1}"
-                                    ),
-                                )
-                                aiterator = step.atransform(aiterator, config)
-                            if hasattr(aiterator, "aclose"):
-                                stack.push_async_callback(aiterator.aclose)
-                        # populates streamed_output in astream_log() output if needed
-                        for h in run_manager.handlers:
-                            if _is_stream_handler(h):
-                                aiterator = h.tap_output_aiter(
-                                    run_manager.run_id, aiterator
-                                )
-                        # consume into final output
-                        output = await asyncio.create_task(
-                            _consume_aiter(aiterator), context=context
-                        )
-                        # sequence doesn't emit output, yield to mark as generator
-                        yield
-                except BaseException as e:
-                    await run_manager.on_chain_error(e)
-                    raise
-                else:
-                    await self._aend(run_manager, output)
+        # get the run object
+        for h in run_manager.handlers:
+            if isinstance(h, LangChainTracer):
+                run = h.run_map.get(str(run_manager.run_id))
+                break
         else:
+            run = None
+        # create first step config
+        config = patch_config(
+            config,
+            callbacks=run_manager.get_child(f"seq:step:{1}"),
+        )
+        # run all in context
+        with set_config_context(config, run) as context:
             try:
                 async with AsyncExitStack() as stack:
                     for idx, step in enumerate(self.steps):
-                        config = patch_config(
-                            config,
-                            callbacks=run_manager.get_child(f"seq:step:{idx + 1}"),
-                        )
                         if idx == 0:
                             aiterator = step.astream(input, config, **kwargs)
                         else:
+                            config = patch_config(
+                                config,
+                                callbacks=run_manager.get_child(f"seq:step:{idx + 1}"),
+                            )
                             aiterator = step.atransform(aiterator, config)
                         if hasattr(aiterator, "aclose"):
                             stack.push_async_callback(aiterator.aclose)
@@ -983,7 +939,9 @@ class RunnableSeq(Runnable):
                                 run_manager.run_id, aiterator
                             )
                     # consume into final output
-                    output = await _consume_aiter(aiterator)
+                    output = await asyncio.create_task(
+                        _consume_aiter(aiterator), context=context
+                    )
                     # sequence doesn't emit output, yield to mark as generator
                     yield
             except BaseException as e:

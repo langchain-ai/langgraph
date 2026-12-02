@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import operator
-import sys
 import time
 from typing import Annotated, Any
 
@@ -24,11 +23,6 @@ from langgraph.stream._types import ProtocolEvent
 from langgraph.stream.run_stream import AsyncGraphRunStream, GraphRunStream
 from langgraph.stream.transformers import MessagesTransformer, ValuesTransformer
 from langgraph.types import StreamWriter, interrupt
-
-NEEDS_CONTEXTVARS = pytest.mark.skipif(
-    sys.version_info < (3, 11),
-    reason="Python 3.11+ is required for async contextvars support",
-)
 
 TS = int(time.time() * 1000)
 
@@ -560,7 +554,6 @@ class TestStreamV2SyncInterrupt:
 
 
 @pytest.mark.anyio
-@NEEDS_CONTEXTVARS
 class TestStreamV2Async:
     async def test_values_projection(self) -> None:
         run = await _build_simple_graph().astream_events(
@@ -788,7 +781,6 @@ class TestStreamV2Async:
 
 
 @pytest.mark.anyio
-@NEEDS_CONTEXTVARS
 class TestStreamV2AsyncErrors:
     async def test_error_propagation_output(self) -> None:
         run = await _build_error_graph().astream_events(
@@ -829,7 +821,6 @@ class TestStreamV2AsyncErrors:
 
 
 @pytest.mark.anyio
-@NEEDS_CONTEXTVARS
 class TestStreamV2AsyncInterrupt:
     async def test_interrupted(self) -> None:
         run = await _build_interrupt_graph().astream_events(
@@ -1669,7 +1660,6 @@ class TestAsyncTransformerLane:
 # ---------------------------------------------------------------------------
 
 
-@NEEDS_CONTEXTVARS
 class TestMemoryBounds:
     def test_sync_subscribed_buffer_stays_at_most_one_between_yields(self) -> None:
         run = _build_simple_graph().stream_events(

@@ -1,5 +1,4 @@
 import operator
-import sys
 import time
 from collections import defaultdict
 from typing import Annotated, Literal
@@ -16,11 +15,6 @@ from tests.any_int import AnyInt
 from tests.any_str import AnyDict, AnyObject, AnyStr
 
 pytestmark = pytest.mark.anyio
-
-NEEDS_CONTEXTVARS = pytest.mark.skipif(
-    sys.version_info < (3, 11),
-    reason="Python 3.11+ is required for async contextvars support",
-)
 
 
 def get_expected_history(*, exc_task_results: int = 0) -> list[StateSnapshot]:
@@ -1470,7 +1464,6 @@ def make_state_graph() -> StateGraph:
     return workflow
 
 
-@NEEDS_CONTEXTVARS
 @pytest.mark.parametrize("source,target", [("2-start:*", "3"), ("2-quadratic", "3")])
 def test_migrate_checkpoints(source: str, target: str) -> None:
     # Check that the migration function works as expected
@@ -1508,7 +1501,6 @@ def test_migrate_checkpoints(source: str, target: str) -> None:
         )
 
 
-@NEEDS_CONTEXTVARS
 def test_latest_checkpoint_state_graph(
     sync_checkpointer: BaseCheckpointSaver,
 ) -> None:
@@ -1549,7 +1541,6 @@ def test_latest_checkpoint_state_graph(
     assert history[5] == expected_history[5]
 
 
-@NEEDS_CONTEXTVARS
 async def test_latest_checkpoint_state_graph_async(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:
@@ -1595,7 +1586,6 @@ async def test_latest_checkpoint_state_graph_async(
     assert history[5] == expected_history[5]
 
 
-@NEEDS_CONTEXTVARS
 @pytest.mark.parametrize("checkpoint_version", ["3", "2-start:*", "2-quadratic"])
 def test_saved_checkpoint_state_graph(
     sync_checkpointer: BaseCheckpointSaver,
@@ -1661,7 +1651,6 @@ def test_saved_checkpoint_state_graph(
     )
 
 
-@NEEDS_CONTEXTVARS
 @pytest.mark.parametrize("checkpoint_version", ["3", "2-start:*", "2-quadratic"])
 async def test_saved_checkpoint_state_graph_async(
     async_checkpointer: BaseCheckpointSaver,

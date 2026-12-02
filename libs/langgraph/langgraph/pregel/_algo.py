@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import binascii
 import itertools
-import sys
 import threading
 from collections import defaultdict, deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -90,7 +89,6 @@ from langgraph.types import (
 )
 
 GetNextVersion = Callable[[V | None, None], V]
-SUPPORTS_EXC_NOTES = sys.version_info >= (3, 11)
 
 
 class WritesProtocol(Protocol):
@@ -646,10 +644,9 @@ def prepare_single_task(
                 if val is MISSING:
                     return
             except Exception as exc:
-                if SUPPORTS_EXC_NOTES:
-                    exc.add_note(
-                        f"Before task with name '{name}' and path '{task_path[:3]}'"
-                    )
+                exc.add_note(
+                    f"Before task with name '{name}' and path '{task_path[:3]}'"
+                )
                 raise
 
             metadata = {

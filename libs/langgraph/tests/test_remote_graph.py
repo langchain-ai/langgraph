@@ -35,10 +35,6 @@ if NO_DOCKER:
 
 pytestmark = pytest.mark.anyio
 
-NEEDS_CONTEXTVARS = pytest.mark.skipif(
-    sys.version_info < (3, 11),
-    reason="Python 3.11+ is required for async contextvars support",
-)
 
 SKIP_PYTHON_314 = pytest.mark.skipif(
     sys.version_info >= (3, 14),
@@ -1460,7 +1456,6 @@ def get_message_dict(msg: BaseMessage | dict):
     }
 
 
-@NEEDS_CONTEXTVARS
 @SKIP_PYTHON_314
 async def test_remote_graph_basic_invoke(remote_graph: RemoteGraph) -> None:
     # Basic smoke test of the remote graph
@@ -1497,7 +1492,6 @@ uid_pattern = re.compile(
 )
 
 
-@NEEDS_CONTEXTVARS
 @SKIP_PYTHON_314
 async def test_remote_graph_stream_messages_tuple(
     nested_graph: Pregel, nested_remote_graph: Pregel

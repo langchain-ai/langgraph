@@ -12,7 +12,6 @@ one where no subgraph is declared, such as a subagent a tool invokes, and
 finding the subgraph a namespace names.
 """
 
-import sys
 from typing import Annotated, Any
 from uuid import uuid4
 
@@ -30,11 +29,6 @@ from tests.any_str import AnyStr
 
 pytestmark = pytest.mark.anyio
 
-NEEDS_CONTEXTVARS = pytest.mark.skipif(
-    sys.version_info < (3, 11),
-    reason="Python 3.11+ is required for async contextvars support",
-)
-
 
 class ParentState(TypedDict):
     result: str
@@ -43,7 +37,6 @@ class ParentState(TypedDict):
 # -- checkpointer=None (stateless) --
 
 
-@NEEDS_CONTEXTVARS
 async def test_stateless_interrupt_resume_async(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:
@@ -99,7 +92,6 @@ async def test_stateless_interrupt_resume_async(
     assert result == {"result": "Done"}
 
 
-@NEEDS_CONTEXTVARS
 async def test_stateless_state_resets_async(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:
@@ -161,7 +153,6 @@ async def test_stateless_state_resets_async(
     ]
 
 
-@NEEDS_CONTEXTVARS
 async def test_stateless_state_resets_with_interrupt_async(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:
@@ -246,7 +237,6 @@ async def test_stateless_state_resets_with_interrupt_async(
 # -- checkpointer=False --
 
 
-@NEEDS_CONTEXTVARS
 async def test_checkpointer_false_no_persistence_async(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:
@@ -311,7 +301,6 @@ async def test_checkpointer_false_no_persistence_async(
 # -- checkpointer=True (stateful) --
 
 
-@NEEDS_CONTEXTVARS
 async def test_stateful_state_accumulates_async(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:
@@ -385,7 +374,6 @@ async def test_stateful_state_accumulates_async(
     ]
 
 
-@NEEDS_CONTEXTVARS
 async def test_stateful_state_accumulates_with_interrupt_async(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:
@@ -477,7 +465,6 @@ async def test_stateful_state_accumulates_with_interrupt_async(
     ]
 
 
-@NEEDS_CONTEXTVARS
 async def test_stateful_interrupt_resume_async(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:
@@ -570,7 +557,6 @@ async def test_stateful_interrupt_resume_async(
     ]
 
 
-@NEEDS_CONTEXTVARS
 async def test_stateful_namespace_isolation_async(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:
@@ -669,7 +655,6 @@ async def test_stateful_namespace_isolation_async(
     ]
 
 
-@NEEDS_CONTEXTVARS
 async def test_child_with_own_thread_id_keeps_namespace_async(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:
@@ -791,7 +776,6 @@ async def _run_tool_subgraph(
     return parent, (await _namespace_configs(parent))["tools"]
 
 
-@NEEDS_CONTEXTVARS
 async def test_undeclared_subgraph_get_state_async(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:
@@ -807,7 +791,6 @@ async def test_undeclared_subgraph_get_state_async(
     assert state.config["configurable"]["checkpoint_ns"] == AnyStr("tools:")
 
 
-@NEEDS_CONTEXTVARS
 async def test_undeclared_subgraph_get_state_history_async(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:
@@ -827,7 +810,6 @@ async def test_undeclared_subgraph_get_state_history_async(
     }
 
 
-@NEEDS_CONTEXTVARS
 async def test_undeclared_subgraph_update_state_raises_async(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:
@@ -841,7 +823,6 @@ async def test_undeclared_subgraph_update_state_raises_async(
     assert len([s async for s in parent.aget_state_history(ns_config)]) == 3
 
 
-@NEEDS_CONTEXTVARS
 @pytest.mark.parametrize(
     ("parent_schema", "subagent_schema"),
     [(DeltaMessagesState, NotesState), (MessagesState, DeltaNotesState)],
@@ -875,7 +856,6 @@ async def test_undeclared_subgraph_read_across_messages_channel_types_async(
     ]
 
 
-@NEEDS_CONTEXTVARS
 @pytest.mark.parametrize("review_declared", [False, True])
 async def test_prefix_named_namespaces_resolve_to_their_own_graph_async(
     async_checkpointer: BaseCheckpointSaver, review_declared: bool
