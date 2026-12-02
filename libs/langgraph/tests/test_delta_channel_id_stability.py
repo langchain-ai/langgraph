@@ -861,10 +861,9 @@ async def test_an_async_run_gets_input_ids_from_the_run_id(
     [
         pytest.param({"type": "user", "action": "click"}, id="type user"),
         pytest.param({"type": "user", "content": "x"}, id="type user with content"),
-        pytest.param({"role": "developer", "content": "x"}, id="developer role"),
     ],
 )
-def test_other_delta_channels_keep_dicts_only_messages_channels_convert(
+def test_other_delta_channels_keep_dicts_typed_like_a_role(
     value: dict,
 ) -> None:
     graph = _build_graph(InMemorySaver(), write=lambda: [dict(value)])

@@ -520,24 +520,19 @@ def _messages_delta_reducer(
 # that identify a dict as a message. Checked before coercing to BaseMessage so
 # we don't accidentally touch unrelated dicts that happen to have a "role" key.
 _MESSAGE_ROLES: frozenset[str] = frozenset(
-    {"user", "human", "assistant", "ai", "tool", "system", "function"}
+    {"user", "human", "assistant", "ai", "tool", "system", "developer", "function"}
 )
 _MESSAGE_TYPES: frozenset[str] = frozenset(
     {"human", "ai", "tool", "system", "function", "remove"}
 )
-# Messages channels hold only messages, so they also take the other values
-# `convert_to_messages` accepts. Other DeltaChannels may hold dicts like
-# `{"type": "user", ...}` that are not messages.
-_MESSAGES_CHANNEL_ROLES: frozenset[str] = _MESSAGE_ROLES | {"developer"}
-_MESSAGES_CHANNEL_TYPES: frozenset[str] = _MESSAGES_CHANNEL_ROLES | {"remove"}
+# Messages channels hold only messages, so a role value is a message type there
+# too. Other DeltaChannels may hold dicts like `{"type": "user", ...}`.
+_MESSAGES_CHANNEL_TYPES: frozenset[str] = _MESSAGE_ROLES | {"remove"}
 
 
 def _is_message_dict(item: dict, *, messages_channel: bool = False) -> bool:
-    if messages_channel:
-        roles, types = _MESSAGES_CHANNEL_ROLES, _MESSAGES_CHANNEL_TYPES
-    else:
-        roles, types = _MESSAGE_ROLES, _MESSAGE_TYPES
-    return item.get("role") in roles or item.get("type") in types
+    types = _MESSAGES_CHANNEL_TYPES if messages_channel else _MESSAGE_TYPES
+    return item.get("role") in _MESSAGE_ROLES or item.get("type") in types
 
 
 def input_message_id(run_id: str | UUID, key: str, index: int) -> str:
