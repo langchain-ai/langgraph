@@ -1243,3 +1243,49 @@ def test_non_ascii(fake_embeddings: CharacterEmbeddings) -> None:
     assert result3[0].key == "3"
     assert result4[0].key == "4"
     assert result5[0].key == "5"
+
+
+def test_created_at_preserved_on_update() -> None:
+    """Updating an existing item should preserve its original created_at."""
+    store = InMemoryStore()
+    store.put(("test",), "k1", {"v": 1})
+    original = store.get(("test",), "k1")
+    assert original is not None
+
+    store.put(("test",), "k1", {"v": 2})
+    updated = store.get(("test",), "k1")
+    assert updated is not None
+
+    assert updated.created_at == original.created_at
+    assert updated.updated_at >= original.updated_at
+    assert updated.value == {"v": 2}
+
+
+def test_new_item_gets_fresh_created_at() -> None:
+    """A brand-new item should get a fresh created_at timestamp."""
+    store = InMemoryStore()
+    store.put(("test",), "k1", {"v": 1})
+    first = store.get(("test",), "k1")
+    assert first is not None
+
+    store.put(("test",), "k2", {"v": 2})
+    second = store.get(("test",), "k2")
+    assert second is not None
+
+    assert second.created_at >= first.created_at
+
+
+def test_batch_update_preserves_created_at() -> None:
+    """Batch operations that update an existing item should preserve created_at."""
+    store = InMemoryStore()
+    store.put(("test",), "k1", {"v": 1})
+    original = store.get(("test",), "k1")
+    assert original is not None
+
+    # Simulate an update via batch (put with same key)
+    store.put(("test",), "k1", {"v": 3})
+    updated = store.get(("test",), "k1")
+    assert updated is not None
+
+    assert updated.created_at == original.created_at
+    assert updated.value == {"v": 3}
