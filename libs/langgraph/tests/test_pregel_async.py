@@ -703,7 +703,7 @@ async def test_failed_step_keeps_streaming_other_nodes_with_checkpointer(
         try:
             await asyncio.wait_for(received.wait(), 0.5)
             seen_in_time.append(True)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             seen_in_time.append(False)
         return {"log": ["slow"]}
 

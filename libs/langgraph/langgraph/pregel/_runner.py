@@ -579,7 +579,7 @@ class PregelRunner:
                 futures.event.wait(),
                 timeout=(max(0, end_time - loop.time()) if end_time else None),
             )
-        except asyncio.TimeoutError:
+        except TimeoutError:
             # a task that failed before the step timed out is the error to raise
             if not _any_failed(
                 futures.failed, handled_exception_ids=self._handled_exception_ids
