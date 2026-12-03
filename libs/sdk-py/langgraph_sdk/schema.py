@@ -454,7 +454,12 @@ class CronUpdate(TypedDict, total=False):
     stream_subgraphs: bool
     """Whether to stream output from subgraphs."""
     stream_resumable: bool
-    """Whether to persist the stream chunks in order to resume the stream later."""
+    """Whether to keep the run's stream events so a client can rejoin the stream later.
+
+    Since Agent Server 0.19, the server keeps every run's events for a limited time
+    (2 minutes by default) regardless of this flag; it only takes effect on the
+    in-memory server used by `langgraph dev`.
+    """
     durability: Durability
     """Durability level for the run. Must be one of 'sync', 'async', or 'exit'."""
 

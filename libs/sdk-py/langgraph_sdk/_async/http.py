@@ -247,9 +247,9 @@ class HttpClient:
             ):
                 warnings.warn(
                     "Reconnecting without a Last-Event-ID, so events sent while "
-                    "disconnected are not replayed. Only runs created with "
-                    "stream_resumable=True send the event IDs a reconnect resumes "
-                    "from.",
+                    "disconnected are not replayed. The in-memory server used by "
+                    "`langgraph dev` only sends the event IDs a reconnect resumes "
+                    "from for runs created with stream_resumable=True.",
                     stacklevel=2,
                 )
 
