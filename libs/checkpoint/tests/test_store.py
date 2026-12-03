@@ -1243,3 +1243,53 @@ def test_non_ascii(fake_embeddings: CharacterEmbeddings) -> None:
     assert result3[0].key == "3"
     assert result4[0].key == "4"
     assert result5[0].key == "5"
+
+
+def test_range_filter_with_none_value() -> None:
+    """Range filters should not crash when an item has None for the filtered key."""
+    store = InMemoryStore()
+    store.put(("test",), "k1", {"v": None})
+    store.put(("test",), "k2", {"v": 5})
+
+    results = store.search(("test",), filter={"v": {"$gt": 3}})
+    assert len(results) == 1
+    assert results[0].key == "k2"
+
+
+def test_range_filter_with_missing_key() -> None:
+    """Range filters should not crash when an item is missing the filtered key."""
+    store = InMemoryStore()
+    store.put(("test",), "k1", {"v": 5})
+    store.put(("test",), "k2", {"other": 10})
+
+    results = store.search(("test",), filter={"v": {"$gt": 3}})
+    assert len(results) == 1
+    assert results[0].key == "k1"
+
+
+def test_range_filter_with_non_numeric_string() -> None:
+    """Range filters should not crash when an item has a non-numeric string value."""
+    store = InMemoryStore()
+    store.put(("test",), "k1", {"v": "apple"})
+    store.put(("test",), "k2", {"v": 5})
+
+    results = store.search(("test",), filter={"v": {"$gt": 3}})
+    assert len(results) == 1
+    assert results[0].key == "k2"
+
+
+def test_range_filter_all_operators_with_none() -> None:
+    """All range operators should handle None gracefully."""
+    store = InMemoryStore()
+    store.put(("test",), "k1", {"v": None})
+    store.put(("test",), "k2", {"v": 5})
+
+    # Each operator uses a threshold that k2 matches
+    cases = [("$gt", 3), ("$gte", 5), ("$lt", 10), ("$lte", 5)]
+    for op, threshold in cases:
+        results = store.search(("test",), filter={"v": {op: threshold}})
+        assert len(results) == 1, (
+            f"Operator {op} with threshold {threshold} should exclude "
+            f"None value and include k2"
+        )
+        assert results[0].key == "k2"

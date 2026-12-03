@@ -584,17 +584,27 @@ def _compare_values(item_value: Any, filter_value: Any) -> bool:
 
 
 def _apply_operator(value: Any, operator: str, op_value: Any) -> bool:
-    """Apply a comparison operator, matching PostgreSQL's JSONB behavior."""
+    """Apply a comparison operator, matching PostgreSQL JSONB behavior."""
     if operator == "$eq":
         return value == op_value
-    elif operator == "$gt":
-        return float(value) > float(op_value)
-    elif operator == "$gte":
-        return float(value) >= float(op_value)
-    elif operator == "$lt":
-        return float(value) < float(op_value)
-    elif operator == "$lte":
-        return float(value) <= float(op_value)
+    elif operator in ("$gt", "$gte", "$lt", "$lte"):
+        try:
+            v = float(value)
+            ov = float(op_value)
+        except (TypeError, ValueError):
+            # Non-numeric values (None, non-numeric strings, missing keys)
+            # are not comparable with range operators. Exclude them from
+            # results rather than crashing, matching PostgreSQL JSONB
+            # behavior where incompatible types do not match.
+            return False
+        if operator == "$gt":
+            return v > ov
+        elif operator == "$gte":
+            return v >= ov
+        elif operator == "$lt":
+            return v < ov
+        else:
+            return v <= ov
     elif operator == "$ne":
         return value != op_value
     else:
