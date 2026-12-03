@@ -248,16 +248,8 @@ class InMemoryStore(BaseStore):
                 for key, filter_value in op.filter.items()
             )
 
-        # Without a filter or a query embedding, the caller keeps only
-        # filtered[offset:offset + limit], so stop collecting there. Negative
-        # bounds keep the full scan, since a slice counts them from the end.
-        stop = (
-            op.offset + op.limit
-            if not op.filter
-            and not (op.query and self.embeddings)
-            and min(op.offset, op.limit) >= 0
-            else None
-        )
+        # Collect all matching items; the caller sorts by updated_at DESC
+        # before applying offset/limit, so we cannot short-circuit here.
         n = len(namespace_prefix)
         filtered = []
         for namespace in self._data:
@@ -270,8 +262,6 @@ class InMemoryStore(BaseStore):
                         filtered.append((item, list(embeddings.values())))
                     else:
                         filtered.append((item, []))
-                    if len(filtered) == stop:
-                        return filtered
         return filtered
 
     def _embed_search_queries(
@@ -370,6 +360,9 @@ class InMemoryStore(BaseStore):
                     for score, item in kept
                 ]
             else:
+                sorted_candidates = sorted(
+                    candidates, key=lambda c: c[0].updated_at, reverse=True
+                )
                 results[i] = [
                     SearchItem(
                         namespace=item.namespace,
@@ -378,7 +371,7 @@ class InMemoryStore(BaseStore):
                         created_at=item.created_at,
                         updated_at=item.updated_at,
                     )
-                    for (item, _) in candidates[op.offset : op.offset + op.limit]
+                    for (item, _) in sorted_candidates[op.offset : op.offset + op.limit]
                 ]
 
     def _prepare_ops(

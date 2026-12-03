@@ -1,5 +1,6 @@
 import asyncio
 import json
+import time
 from collections import UserDict
 from collections.abc import Iterable, Mapping
 from datetime import datetime
@@ -1243,3 +1244,25 @@ def test_non_ascii(fake_embeddings: CharacterEmbeddings) -> None:
     assert result3[0].key == "3"
     assert result4[0].key == "4"
     assert result5[0].key == "5"
+
+
+def test_search_results_ordered_by_updated_at_desc() -> None:
+    """Non-vector search results should be sorted by updated_at DESC,
+    matching PostgresStore behavior."""
+    store = InMemoryStore()
+
+    store.put(("test",), "k1", {"v": 1})
+    time.sleep(0.002)
+    store.put(("test",), "k2", {"v": 2})
+    time.sleep(0.002)
+    store.put(("test",), "k3", {"v": 3})
+    time.sleep(0.002)
+    store.put(("test",), "k1", {"v": 10})  # update k1
+
+    results = store.search(("test",), limit=10)
+    keys = [r.key for r in results]
+
+    # k1 should be first (most recently updated), then k3, then k2
+    assert keys == ["k1", "k3", "k2"], (
+        f"Expected ['k1', 'k3', 'k2'] (updated_at DESC), got {keys}"
+    )
