@@ -1,5 +1,6 @@
 import asyncio
 import json
+import time
 from collections import UserDict
 from collections.abc import Iterable, Mapping
 from datetime import datetime
@@ -1243,3 +1244,85 @@ def test_non_ascii(fake_embeddings: CharacterEmbeddings) -> None:
     assert result3[0].key == "3"
     assert result4[0].key == "4"
     assert result5[0].key == "5"
+
+
+def test_vector_search_scoreless_offset(fake_embeddings: CharacterEmbeddings) -> None:
+    """Test that offset is correctly applied to scoreless items in vector search.
+
+    When some items lack embeddings, they are returned as filler after scored
+    items. The offset must skip across the combined scored+scoreless set, not
+    just the scored items.
+    """
+    store = InMemoryStore(
+        index={
+            "dims": fake_embeddings.dims,
+            "embed": fake_embeddings,
+            "fields": ["text"],
+        }
+    )
+
+    # 3 items WITH embeddings (scored)
+    for i in range(3):
+        store.put(("docs",), f"scored_{i}", {"text": f"item {i}"})
+        time.sleep(0.002)
+
+    # 5 items WITHOUT embeddings (scoreless)
+    for i in range(5):
+        store.put(("docs",), f"unscored_{i}", {"meta": f"meta {i}"})
+        time.sleep(0.002)
+
+    # offset=5 skips 3 scored + 2 scoreless, returns 3 scoreless
+    results = store.search(("docs",), query="item", limit=3, offset=5)
+    keys = [r.key for r in results]
+    assert len(keys) == 3, f"Expected 3 results, got {len(keys)}: {keys}"
+    # Scoreless items sorted by updated_at DESC: unscored_4, unscored_3, unscored_2, ...
+    # Skip 2 (remaining_offset=5-3=2): unscored_2, unscored_1, unscored_0
+    assert keys == ["unscored_2", "unscored_1", "unscored_0"], (
+        f"Unexpected order: {keys}"
+    )
+
+    # offset=3 skips all scored, returns scoreless sorted by updated_at DESC
+    results2 = store.search(("docs",), query="item", limit=5, offset=3)
+    keys2 = [r.key for r in results2]
+    assert len(keys2) == 5, f"Expected 5 results, got {len(keys2)}: {keys2}"
+    assert keys2 == [
+        "unscored_4",
+        "unscored_3",
+        "unscored_2",
+        "unscored_1",
+        "unscored_0",
+    ], f"Unexpected order: {keys2}"
+
+    # offset beyond all items returns empty
+    results3 = store.search(("docs",), query="item", limit=5, offset=100)
+    assert len(results3) == 0, f"Expected 0 results, got {len(results3)}"
+
+
+def test_vector_search_scoreless_sorted_by_updated_at(
+    fake_embeddings: CharacterEmbeddings,
+) -> None:
+    """Test that scoreless items are sorted by updated_at DESC, not insertion order."""
+    store = InMemoryStore(
+        index={
+            "dims": fake_embeddings.dims,
+            "embed": fake_embeddings,
+            "fields": ["text"],
+        }
+    )
+
+    # Put items without text field (scoreless) with distinct timestamps
+    store.put(("test",), "old", {"meta": "old"})
+    time.sleep(0.01)
+    store.put(("test",), "new", {"meta": "new"})
+
+    # Vector search with query - all items are scoreless
+    results = store.search(("test",), query="test", limit=10)
+    keys = [r.key for r in results]
+    # Should be sorted by updated_at DESC: "new" first, "old" second
+    assert keys == ["new", "old"], (
+        f"Expected ['new', 'old'] (updated_at DESC), got {keys}"
+    )
+    # All scoreless items have score=None
+    assert all(r.score is None for r in results), (
+        "Scoreless items should have score=None"
+    )

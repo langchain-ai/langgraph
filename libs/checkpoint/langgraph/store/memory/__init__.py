@@ -353,9 +353,17 @@ class InMemoryStore(BaseStore):
                     kept.append((score, item))
                 if scoreless and len(kept) < op.limit:
                     # Corner case: if we request more items than what we have embedded,
-                    # fill the rest with non-scored items
+                    # fill the rest with non-scored items, sorted by updated_at DESC
+                    # with the remaining offset applied across the combined result set.
+                    remaining_offset = max(0, op.offset - len(seen))
+                    sorted_scoreless = sorted(
+                        scoreless, key=lambda c: c.updated_at, reverse=True
+                    )
                     kept.extend(
-                        (None, item) for item in scoreless[: op.limit - len(kept)]
+                        (None, item)
+                        for item in sorted_scoreless[
+                            remaining_offset : remaining_offset + op.limit - len(kept)
+                        ]
                     )
 
                 results[i] = [
