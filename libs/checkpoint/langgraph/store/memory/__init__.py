@@ -515,7 +515,7 @@ def _cosine_similarity(X: list[float], Y: list[list[float]]) -> list[float]:
         Y_norm = np.linalg.norm(Y_arr, axis=1)
 
         # Avoid division by zero
-        mask = Y_norm != 0
+        mask = (Y_norm != 0) & (X_norm != 0)
         similarities = np.zeros_like(Y_norm)
         similarities[mask] = np.dot(Y_arr[mask], X_arr) / (Y_norm[mask] * X_norm)
         return similarities.tolist()

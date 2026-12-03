@@ -23,7 +23,7 @@ from langgraph.store.base import (
     validate_op_namespace,
 )
 from langgraph.store.base.batch import AsyncBatchedBaseStore, _dedupe_ops
-from langgraph.store.memory import InMemoryStore
+from langgraph.store.memory import InMemoryStore, _cosine_similarity
 from tests.embed_test_utils import CharacterEmbeddings
 
 
@@ -1243,3 +1243,62 @@ def test_non_ascii(fake_embeddings: CharacterEmbeddings) -> None:
     assert result3[0].key == "3"
     assert result4[0].key == "4"
     assert result5[0].key == "5"
+
+
+def test_cosine_similarity_zero_query_vector(
+    fake_embeddings: CharacterEmbeddings,
+) -> None:
+    """Test that _cosine_similarity returns 0.0 (not NaN) for zero query vectors.
+
+    When numpy is available, a zero query vector caused division by zero,
+    producing NaN scores instead of 0.0. The fix ensures both the numpy and
+    pure Python paths return 0.0 consistently.
+    """
+    query = [0.0, 0.0, 0.0]
+    docs = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.0]]
+
+    scores = _cosine_similarity(query, docs)
+    assert len(scores) == 3
+    # No NaN values should be present
+    assert all(s == s for s in scores), f"NaN scores found: {scores}"
+    # All scores should be 0.0
+    assert all(s == 0.0 for s in scores), f"Expected all 0.0, got {scores}"
+
+
+def test_cosine_similarity_zero_doc_vector() -> None:
+    """Test that _cosine_similarity returns 0.0 for zero document vectors."""
+    query = [1.0, 1.0, 1.0]
+    docs = [[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]]
+
+    scores = _cosine_similarity(query, docs)
+    assert scores[0] == 0.0, f"Expected 0.0 for zero doc, got {scores[0]}"
+    assert abs(scores[1] - 1.0) < 1e-6, (
+        f"Expected ~1.0 for matching doc, got {scores[1]}"
+    )
+
+
+def test_vector_search_zero_query_embedding(
+    fake_embeddings: CharacterEmbeddings,
+) -> None:
+    """Test that search with a zero query embedding returns score=0.0, not NaN."""
+
+    class ZeroQueryEmbeddings(CharacterEmbeddings):
+        def embed_query(self, text: str) -> list[float]:
+            return [0.0] * self.dims
+
+    store = InMemoryStore(
+        index={
+            "dims": ZeroQueryEmbeddings().dims,
+            "embed": ZeroQueryEmbeddings(),
+            "fields": ["text"],
+        }
+    )
+    store.put(("docs",), "doc1", {"text": "hello"})
+    store.put(("docs",), "doc2", {"text": "world"})
+
+    results = store.search(("docs",), query="test", limit=10)
+    assert len(results) == 2
+    for r in results:
+        assert r.score is not None
+        assert r.score == r.score, f"NaN score found for {r.key}"  # NaN check
+        assert r.score == 0.0, f"Expected 0.0, got {r.score} for {r.key}"
