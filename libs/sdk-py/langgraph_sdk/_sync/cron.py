@@ -105,7 +105,7 @@ class SyncCronClient:
             stream_resumable: Whether to keep the run's stream events so a client
                 can rejoin the stream later from a last event ID. Since Agent Server
                 0.19, the server keeps every run's events for a limited time (2 minutes
-                by default) regardless of this flag; it only takes effect on the
+                by default) regardless of this flag. It only takes effect on the
                 in-memory server used by `langgraph dev`.
             durability: Durability level for the run. Must be one of 'sync', 'async', or 'exit'.
                 "async" means checkpoints are persisted async while next graph step executes, replaces checkpoint_during=True
@@ -225,7 +225,7 @@ class SyncCronClient:
             stream_resumable: Whether to keep the run's stream events so a client
                 can rejoin the stream later from a last event ID. Since Agent Server
                 0.19, the server keeps every run's events for a limited time (2 minutes
-                by default) regardless of this flag; it only takes effect on the
+                by default) regardless of this flag. It only takes effect on the
                 in-memory server used by `langgraph dev`.
             durability: Durability level for the run. Must be one of 'sync', 'async', or 'exit'.
                 "async" means checkpoints are persisted async while next graph step executes, replaces checkpoint_during=True
@@ -369,7 +369,7 @@ class SyncCronClient:
             stream_resumable: Whether to keep the run's stream events so a client
                 can rejoin the stream later from a last event ID. Since Agent Server
                 0.19, the server keeps every run's events for a limited time (2 minutes
-                by default) regardless of this flag; it only takes effect on the
+                by default) regardless of this flag. It only takes effect on the
                 in-memory server used by `langgraph dev`.
             durability: Durability level for the run. Must be one of 'sync', 'async', or 'exit'.
             headers: Optional custom headers to include with the request.
