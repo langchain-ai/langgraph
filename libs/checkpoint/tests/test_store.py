@@ -1243,3 +1243,22 @@ def test_non_ascii(fake_embeddings: CharacterEmbeddings) -> None:
     assert result3[0].key == "3"
     assert result4[0].key == "4"
     assert result5[0].key == "5"
+
+
+def test_inmemory_store_put_preserves_created_at() -> None:
+    """Regression test for #10001: updating an item must preserve created_at."""
+    import time
+
+    from langgraph.store.memory import InMemoryStore
+
+    store = InMemoryStore()
+    store.put(("test",), "k1", {"v": 1})
+    item1 = store.get(("test",), "k1")
+    assert item1 is not None
+
+    time.sleep(0.02)
+    store.put(("test",), "k1", {"v": 2})
+    item2 = store.get(("test",), "k1")
+    assert item2 is not None
+    assert item2.created_at == item1.created_at
+    assert item2.updated_at > item1.updated_at
