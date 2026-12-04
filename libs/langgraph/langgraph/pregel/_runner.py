@@ -171,8 +171,14 @@ class PregelRunner:
         # exceptions via the normal fatal path in the same run.
         self._handled_exception_ids: set[int] = set()
 
-    def _should_route_to_error_handler(self, task: PregelExecutableTask) -> bool:
+    def _should_route_to_error_handler(
+        self, task: PregelExecutableTask, exc: BaseException | None = None
+    ) -> bool:
         if task.name in self.error_handler_nodes:
+            return False
+        if exc is not None and (
+            isinstance(exc, GraphBubbleUp) or is_invalid_resume(exc)
+        ):
             return False
         return task.name in self.node_error_handler_map
 
@@ -225,8 +231,7 @@ class PregelRunner:
             except Exception as exc:
                 self.commit(t, exc)
                 if (
-                    not isinstance(exc, GraphBubbleUp)
-                    and self._should_route_to_error_handler(t)
+                    self._should_route_to_error_handler(t, exc)
                     and self.schedule_error_handler is not None
                 ):
                     self._handled_exception_ids.add(id(exc))
@@ -300,10 +305,8 @@ class PregelRunner:
                     # waiter task finished, schedule another
                     if inflight and get_waiter is not None:
                         futures[get_waiter()] = None
-                elif (
-                    (task_exc := _exception(fut))
-                    and self._should_route_to_error_handler(task)
-                    and not isinstance(task_exc, GraphBubbleUp)
+                elif (task_exc := _exception(fut)) and self._should_route_to_error_handler(
+                    task, task_exc
                 ):
                     self._handled_exception_ids.add(id(task_exc))
                     SKIP_RERAISE_SET.add(fut)
@@ -420,8 +423,7 @@ class PregelRunner:
             except Exception as exc:
                 self.commit(t, exc)
                 if (
-                    not isinstance(exc, GraphBubbleUp)
-                    and self._should_route_to_error_handler(t)
+                    self._should_route_to_error_handler(t, exc)
                     and self.aschedule_error_handler is not None
                 ):
                     self._handled_exception_ids.add(id(exc))
@@ -502,10 +504,8 @@ class PregelRunner:
                     # waiter task finished, schedule another
                     if inflight and get_waiter is not None:
                         futures[get_waiter()] = None
-                elif (
-                    (task_exc := _exception(fut))
-                    and self._should_route_to_error_handler(task)
-                    and not isinstance(task_exc, GraphBubbleUp)
+                elif (task_exc := _exception(fut)) and self._should_route_to_error_handler(
+                    task, task_exc
                 ):
                     self._handled_exception_ids.add(id(task_exc))
                     SKIP_RERAISE_SET.add(fut)
@@ -604,9 +604,7 @@ class PregelRunner:
             else:
                 # save error to checkpointer
                 task.writes.append((ERROR, exception))
-                if self._should_route_to_error_handler(task) and not isinstance(
-                    exception, GraphBubbleUp
-                ):
+                if self._should_route_to_error_handler(task, exception):
                     task.writes.append((ERROR_SOURCE_NODE, task.name))
                     self._handled_exception_ids.add(id(exception))
                 self.put_writes()(task.id, task.writes)  # type: ignore[misc]

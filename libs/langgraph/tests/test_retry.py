@@ -2958,3 +2958,52 @@ async def test_pregel_user_raised_cancellederror_fails_run():
     with pytest.raises(NodeCancelledError) as excinfo:
         await graph.ainvoke({"vals": []})
     assert excinfo.value.node == "boom"
+
+
+def test_invalid_typed_interrupt_resume_bypasses_error_handler() -> None:
+    """Regression test for #9993: invalid typed interrupt resume must re-interrupt, not invoke error_handler."""
+    import asyncio
+    from typing import TypedDict
+
+    from pydantic import BaseModel, ValidationError
+
+    from langgraph.checkpoint.memory import InMemorySaver
+    from langgraph.graph import END, START, StateGraph
+    from langgraph.types import Command, interrupt
+
+    class State(TypedDict):
+        outcome: str
+
+    class Score(BaseModel):
+        score: int
+
+    def ask(state: State):
+        answer = interrupt("score?", response_schema=Score)
+        return {"outcome": f"got {answer}"}
+
+    def on_error(state: State):
+        return {"outcome": "error_handler_ran"}
+
+    g = StateGraph(State)
+    g.add_node("ask", ask, error_handler=on_error)
+    g.add_edge(START, "ask")
+    g.add_edge("ask", END)
+
+    sync_app = g.compile(checkpointer=InMemorySaver())
+    sync_cfg = {"configurable": {"thread_id": "t-9993-sync"}}
+    sync_app.invoke({"outcome": ""}, sync_cfg)
+    with pytest.raises(ValidationError):
+        sync_app.invoke(Command(resume={"score": "not-an-int"}), sync_cfg)
+    sync_ok = sync_app.invoke(Command(resume={"score": 42}), sync_cfg)
+    assert sync_ok["outcome"] == "got score=42"
+
+    async def _check_async() -> None:
+        async_app = g.compile(checkpointer=InMemorySaver())
+        async_cfg = {"configurable": {"thread_id": "t-9993-async"}}
+        await async_app.ainvoke({"outcome": ""}, async_cfg)
+        with pytest.raises(ValidationError):
+            await async_app.ainvoke(Command(resume={"score": "not-an-int"}), async_cfg)
+        async_ok = await async_app.ainvoke(Command(resume={"score": 42}), async_cfg)
+        assert async_ok["outcome"] == "got score=42"
+
+    asyncio.run(_check_async())
