@@ -757,6 +757,21 @@ class RunMetadataPayload(TypedDict):
     """The unique identifier of the run."""
 
 
+class GapPayload(TypedDict):
+    """Payload for the `gap` control event."""
+
+    reason: Literal["expired", "unknown_id", "too_large"]
+    """Why events are missing.
+
+    - `"expired"`: the events after the stream's cursor are no longer kept.
+    - `"unknown_id"`: the server doesn't recognize the stream's cursor.
+    - `"too_large"`: the server dropped one event that was too large to send.
+    """
+    mode: NotRequired[str]
+    """Name of the event a `"too_large"` gap replaced, e.g. `"values"` or
+    `"messages|<namespace>"`."""
+
+
 # --- v2 stream part TypedDicts ---
 
 
@@ -872,6 +887,26 @@ class DebugStreamPart(TypedDict):
     """The debug event payload."""
 
 
+class GapStreamPart(TypedDict):
+    """Control event saying the stream may be missing events.
+
+    The server sends it first when a stream rejoins a run whose earlier events
+    may no longer be kept, and can send it mid-stream. A `"too_large"` gap
+    stands in for the one event it replaced.
+
+    On a gap, re-read the thread state once (e.g. `client.threads.get_state`)
+    and keep reading the stream; it carries on with the events that follow.
+    In `"v1"` streams it arrives as a `StreamPart` whose `event` is `"gap"`.
+    """
+
+    type: Literal["gap"]
+    """Stream part type discriminator."""
+    ns: list[str]
+    """Always empty: a gap is about the whole run."""
+    data: GapPayload
+    """Why events are missing."""
+
+
 class MetadataStreamPart(TypedDict):
     """Control event with `run_id` and other run metadata."""
 
@@ -895,6 +930,7 @@ StreamPartV2 = (
     | TasksStreamPart
     | DebugStreamPart
     | MetadataStreamPart
+    | GapStreamPart
 )
 """Discriminated union of all v2 stream part types.
 

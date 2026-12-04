@@ -287,6 +287,10 @@ class RunsClient:
 
         Returns:
             Asynchronous iterator of stream results.
+            The stream can also carry a `gap` event when it may be missing
+            events, e.g. after rejoining a run whose earlier events are no longer
+            kept (see `GapStreamPart`). Re-read the thread state once and keep
+            reading the stream.
 
         ???+ example "Example Usage"
 
@@ -1160,6 +1164,10 @@ class RunsClient:
 
         Returns:
             The stream of parts.
+            The stream can also carry a `gap` event when it may be missing
+            events, e.g. after rejoining a run whose earlier events are no longer
+            kept (see `GapStreamPart`). Re-read the thread state once and keep
+            reading the stream.
 
         ???+ example "Example Usage"
 
