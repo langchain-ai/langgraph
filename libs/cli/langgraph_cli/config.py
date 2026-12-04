@@ -1237,19 +1237,15 @@ def _update_http_app_path(
 
 
 def _build_python_install_commands(
-    config: Config, install_cmd: str
+    config: Config, install_cmd: str, *, editable_install_cmd: str | None = None
 ) -> tuple[str, str, str]:
-    base_install = f"PYTHONDONTWRITEBYTECODE=1 {install_cmd} --no-cache-dir -c /api/constraints.txt"
-    local_reqs_pip_install = base_install
-    global_reqs_pip_install = base_install
-
+    env = "PYTHONDONTWRITEBYTECODE=1"
     if config.get("pip_config_file"):
-        local_reqs_pip_install = (
-            f"PIP_CONFIG_FILE=/pipconfig.txt {local_reqs_pip_install}"
-        )
-        global_reqs_pip_install = (
-            f"PIP_CONFIG_FILE=/pipconfig.txt {global_reqs_pip_install}"
-        )
+        env = f"PIP_CONFIG_FILE=/pipconfig.txt {env}"
+
+    options = "--no-cache-dir -c /api/constraints.txt"
+    local_reqs_pip_install = f"{env} {install_cmd} {options}"
+    global_reqs_pip_install = f"{env} {editable_install_cmd or install_cmd} {options}"
 
     pip_config_file_str = (
         f"ADD {config['pip_config_file']} /pipconfig.txt"
@@ -1426,11 +1422,19 @@ def python_config_to_docker(
     else:
         raise ValueError(f"Invalid pip_installer: {pip_installer}")
 
+    dep_vname = "$$dep" if escape_variables else "$dep"
+    use_uv = pip_installer == "uv"
     (
         local_reqs_pip_install,
         global_reqs_pip_install,
         pip_config_file_str,
-    ) = _build_python_install_commands(config, install_cmd)
+    ) = _build_python_install_commands(
+        config,
+        install_cmd,
+        editable_install_cmd=f'uv --directory "{dep_vname}" pip install --system'
+        if use_uv
+        else None,
+    )
 
     # collect dependencies
     pypi_deps = [dep for dep in config["dependencies"] if not dep.startswith(".")]
@@ -1476,7 +1480,7 @@ def python_config_to_docker(
 COPY --from=outer-{fullpath.name} . {destpath}"""
             if fullpath in local_deps.additional_contexts
             else f"""# -- Adding non-package dependency {fullpath.name} --
-ADD {relpath} {destpath}"""
+COPY {relpath} {destpath}"""
         )
         + f"""
 RUN set -ex && \\
@@ -1501,7 +1505,7 @@ COPY --from={name} . /deps/{name}
 # -- End of local package {relpath} --"""
             if fullpath in local_deps.additional_contexts
             else f"""# -- Adding local package {relpath} --
-ADD {relpath} /deps/{name}
+COPY {relpath} /deps/{name}
 # -- End of local package {relpath} --"""
         )
         for fullpath, (relpath, name) in local_deps.real_pkgs.items()
@@ -1578,12 +1582,14 @@ ADD {relpath} /deps/{name}
         )
 
     # Add main dockerfile content
-    dep_vname = "$$dep" if escape_variables else "$dep"
+    editable_install = f"{global_reqs_pip_install} -e ."
+    if not use_uv:
+        editable_install = f'(cd "{dep_vname}" && {editable_install})'
     local_deps_install_str = f"""RUN for dep in /deps/*; do \
             echo "Installing {dep_vname}"; \
             if [ -d "{dep_vname}" ]; then \
                 echo "Installing {dep_vname}"; \
-                (cd "{dep_vname}" && {global_reqs_pip_install} -e .); \
+                {editable_install}; \
             fi; \
         done"""
     docker_file_contents.extend(
