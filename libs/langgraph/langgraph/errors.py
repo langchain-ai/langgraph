@@ -105,6 +105,9 @@ class GraphInterrupt(GraphBubbleUp):
     """Raised when a subgraph is interrupted, suppressed by the root graph.
     Never raised directly, or surfaced to the user."""
 
+    # Tracers read this to report the run as interrupted, not errored.
+    ls_run_status = "interrupted"
+
     def __init__(self, interrupts: Sequence[Interrupt] = ()) -> None:
         super().__init__(interrupts)
 
@@ -129,6 +132,9 @@ class NodeInterrupt(GraphInterrupt):
 
 
 class ParentCommand(GraphBubbleUp):
+    # Tracers read this to report the run as interrupted, not errored.
+    ls_run_status = "interrupted"
+
     args: tuple[Command]
 
     def __init__(self, command: Command) -> None:
