@@ -86,6 +86,17 @@ langgraph dockerfile SAVE_PATH [OPTIONS]
   -c, --config FILE       Config file path
 ```
 
+### `langgraph validate` ✅
+
+Validate your LangGraph configuration file without starting a server.
+
+```bash
+langgraph validate [OPTIONS]
+  -c, --config FILE       Config file path (default: langgraph.json)
+```
+
+It checks that the file is valid JSON and that the configuration is valid (dependencies, graphs, environment variables, and the other supported keys). On success it prints a confirmation with the number of graphs found; unknown keys are reported as warnings rather than errors. On failure it prints the error and exits with a non-zero status.
+
 ### `langgraph deploy`
 
 Build and deploy an Agent Server image to LangSmith. Use `--agent-server-id` to
