@@ -512,6 +512,8 @@ def _cosine_similarity(X: list[float], Y: list[list[float]]) -> list[float]:
         X_arr = np.array(X) if not isinstance(X, np.ndarray) else X
         Y_arr = np.array(Y) if not isinstance(Y, np.ndarray) else Y
         X_norm = np.linalg.norm(X_arr)
+        if X_norm == 0:
+            return [0.0] * len(Y_arr)
         Y_norm = np.linalg.norm(Y_arr, axis=1)
 
         # Avoid division by zero
