@@ -370,6 +370,9 @@ class InMemoryStore(BaseStore):
                     for score, item in kept
                 ]
             else:
+                sorted_candidates = sorted(
+                    candidates, key=lambda c: c[0].updated_at, reverse=True
+                )
                 results[i] = [
                     SearchItem(
                         namespace=item.namespace,
@@ -378,7 +381,7 @@ class InMemoryStore(BaseStore):
                         created_at=item.created_at,
                         updated_at=item.updated_at,
                     )
-                    for (item, _) in candidates[op.offset : op.offset + op.limit]
+                    for (item, _) in sorted_candidates[op.offset : op.offset + op.limit]
                 ]
 
     def _prepare_ops(

@@ -1243,3 +1243,19 @@ def test_non_ascii(fake_embeddings: CharacterEmbeddings) -> None:
     assert result3[0].key == "3"
     assert result4[0].key == "4"
     assert result5[0].key == "5"
+
+
+def test_inmemory_store_search_sorted_by_updated_at_desc() -> None:
+    """Regression test for #10002: search without query must sort by updated_at DESC."""
+    import time
+
+    from langgraph.store.memory import InMemoryStore
+
+    store = InMemoryStore()
+    store.put(("test",), "k1", {"v": 1})
+    time.sleep(0.01)
+    store.put(("test",), "k2", {"v": 2})
+    time.sleep(0.01)
+    store.put(("test",), "k3", {"v": 3})
+
+    assert [r.key for r in store.search(("test",))] == ["k3", "k2", "k1"]
