@@ -506,9 +506,8 @@ class AsyncGraphRunStream:
                         return False
                     # Genuine external cancel of this task: also stop the
                     # in-flight pull, then propagate. Forward the cancel
-                    # message so nodes and tracers can tell why it was
-                    # cancelled (Python < 3.11 drops it at task boundaries).
-                    self._anext_task.cancel(*exc.args)
+                    # message so nodes and tracers can tell why it was cancelled.
+                    self._anext_task.cancel(exc.args[0] if exc.args else None)
                     raise
                 finally:
                     self._anext_task = None

@@ -202,14 +202,14 @@ class AsyncBackgroundExecutor(AbstractAsyncContextManager):
         # cancel all tasks that should be cancelled
         # (if we are exiting because of an external cancel, forward its
         # message so tasks can tell why they were cancelled)
-        cancel_args = (
-            exc_value.args
+        cancel_msg = (
+            exc_value.args[0]
             if isinstance(exc_value, asyncio.CancelledError) and exc_value.args
-            else (self.sentinel,)
+            else self.sentinel
         )
         for task, (cancel, _) in tasks.items():
             if cancel:
-                task.cancel(*cancel_args)
+                task.cancel(cancel_msg)
         # wait for all tasks to finish
         if tasks:
             await asyncio.wait(tasks)
