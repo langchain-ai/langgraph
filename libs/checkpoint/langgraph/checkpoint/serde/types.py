@@ -35,30 +35,18 @@ class _TranscriptEntry(NamedTuple):
     """One immutable entry of a transcript.
 
     The writer must assign `seq`. The saver must serialize `value` with its own
-    serde and must store `message_id` and `run_id` as given, so readers can find
-    messages and the runs that wrote them without decoding values.
+    serde and must store `message_id` as given, so readers can find messages
+    without decoding values.
 
-    - `message_id` must be the message's stable id, a non-empty string. `seq` is
-      only a slot in one transcript; `message_id` follows the message across
-      transcripts.
-    - `run_id` must be the run whose part of the conversation the entry is, a
-      non-empty string, or `None` for an entry outside any run. It must be the
-      run that appended the entry (`config["run_id"]`), except that an entry
-      inserted ahead of existing entries must take the `run_id` of the entry
-      before it, and a copy made by a rewrite or fork keeps its parent's (below).
-    - Ignoring entries without a `run_id`, each run's entries must sit together
-      in seq order: a `run_id` must not reappear after another run's entries.
-      The saver must raise `ValueError` if it does. A turn starts at the lowest
-      seq of the run that started it.
-
-    A writer that rewrites or forks must copy each entry it keeps with the
-    `message_id` and `run_id` it has in the parent, edited or not, so a message
-    stays in the run it came from. Savers need not check this.
+    `message_id` must be the message's stable id, a non-empty string. `seq` is
+    only a slot in one transcript; `message_id` follows the message across
+    transcripts. A writer that rewrites or forks must copy each entry it keeps
+    with the `message_id` it has in the parent, edited or not. Savers need not
+    check this.
     """
 
     seq: int
     message_id: str
-    run_id: str | None
     value: Any
 
 
@@ -95,7 +83,7 @@ class _TranscriptWrite(NamedTuple):
       needs nothing from the parent checkpoint.
     - A put whose checkpoint id is already stored is a replay: its pointers must
       equal the stored ones, else `ValueError`, and its entries must be stored
-      with the same `message_id` and `run_id`, else `TranscriptConflictError`.
+      with the same `message_id`, else `TranscriptConflictError`.
       Their values are not compared, and nothing is stored. A retry resends the
       same put, with the same checkpoint id.
 
