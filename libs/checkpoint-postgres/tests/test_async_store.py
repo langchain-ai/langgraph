@@ -473,6 +473,48 @@ async def vector_store(
         yield store
 
 
+async def test_vector_store_setup_flat_index(
+    fake_embeddings: CharacterEmbeddings,
+) -> None:
+    """A "flat" ann_index_config sets up without creating a vector index."""
+    database = f"test_{uuid.uuid4().hex[:16]}"
+    uri_parts = DEFAULT_URI.split("/")
+    uri_base = "/".join(uri_parts[:-1])
+    query_params = ""
+    if "?" in uri_parts[-1]:
+        _, query_params = uri_parts[-1].split("?", 1)
+        query_params = "?" + query_params
+    conn_string = f"{uri_base}/{database}{query_params}"
+
+    index_config = {
+        "dims": fake_embeddings.dims,
+        "embed": fake_embeddings,
+        "ann_index_config": {"kind": "flat"},
+        "fields": ["text"],
+    }
+
+    async with await AsyncConnection.connect(DEFAULT_URI, autocommit=True) as conn:
+        await conn.execute(f"CREATE DATABASE {database}")
+    try:
+        async with AsyncPostgresStore.from_conn_string(
+            conn_string, index=index_config
+        ) as store:
+            await store.setup()
+            await store.aput(("docs",), "doc1", {"text": "hello world"})
+            results = await store.asearch(("docs",), query="hello")
+            assert [r.key for r in results] == ["doc1"]
+
+            async with store._cursor() as cur:
+                await cur.execute(
+                    "SELECT 1 FROM pg_indexes "
+                    "WHERE indexname = 'store_vectors_embedding_idx'"
+                )
+                assert await cur.fetchone() is None
+    finally:
+        async with await AsyncConnection.connect(DEFAULT_URI, autocommit=True) as conn:
+            await conn.execute(f"DROP DATABASE {database}")
+
+
 async def test_vector_store_initialization(
     vector_store: AsyncPostgresStore, fake_embeddings: CharacterEmbeddings
 ) -> None:
