@@ -833,7 +833,7 @@ class ThreadsClient:
 
             ```python
 
-            for chunk in client.threads.join_stream(
+            async for chunk in await client.threads.join_stream(
                 thread_id="my_thread_id",
                 last_event_id="my_event_id",
             ):

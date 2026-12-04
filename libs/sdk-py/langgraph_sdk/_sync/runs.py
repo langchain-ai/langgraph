@@ -244,8 +244,11 @@ class SyncRunsClient:
             command: The command to execute.
             stream_mode: The stream mode(s) to use.
             stream_subgraphs: Whether to stream output from subgraphs.
-            stream_resumable: Whether the stream is considered resumable.
-                If true, the stream can be resumed and replayed in its entirety even after disconnection.
+            stream_resumable: Whether to keep the run's stream events so a client
+                can rejoin the stream later from a last event ID. Since Agent Server
+                0.19, the server keeps every run's events for a limited time (2 minutes
+                by default) regardless of this flag. It only takes effect on the
+                in-memory server used by `langgraph dev`.
             metadata: Metadata to assign to the run.
             config: The configuration for the assistant.
             context: Static context to add to the assistant.
@@ -469,8 +472,11 @@ class SyncRunsClient:
             command: The command to execute.
             stream_mode: The stream mode(s) to use.
             stream_subgraphs: Whether to stream output from subgraphs.
-            stream_resumable: Whether the stream is considered resumable.
-                If true, the stream can be resumed and replayed in its entirety even after disconnection.
+            stream_resumable: Whether to keep the run's stream events so a client
+                can rejoin the stream later from a last event ID. Since Agent Server
+                0.19, the server keeps every run's events for a limited time (2 minutes
+                by default) regardless of this flag. It only takes effect on the
+                in-memory server used by `langgraph dev`.
             metadata: Metadata to assign to the run.
             config: The configuration for the assistant.
             context: Static context to add to the assistant.

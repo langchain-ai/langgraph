@@ -110,7 +110,11 @@ class CronClient:
             timezone: IANA timezone for the cron schedule. Accepts a string (e.g. 'America/New_York') or a ``datetime.tzinfo`` instance (e.g. ``ZoneInfo("America/New_York")``).
             stream_mode: The stream mode(s) to use.
             stream_subgraphs: Whether to stream output from subgraphs.
-            stream_resumable: Whether to persist the stream chunks in order to resume the stream later.
+            stream_resumable: Whether to keep the run's stream events so a client
+                can rejoin the stream later from a last event ID. Since Agent Server
+                0.19, the server keeps every run's events for a limited time (2 minutes
+                by default) regardless of this flag. It only takes effect on the
+                in-memory server used by `langgraph dev`.
             durability: Durability level for the run. Must be one of 'sync', 'async', or 'exit'.
                 "async" means checkpoints are persisted async while next graph step executes, replaces checkpoint_during=True
                 "sync" means checkpoints are persisted sync after graph step executes, replaces checkpoint_during=False
@@ -228,7 +232,11 @@ class CronClient:
             timezone: IANA timezone for the cron schedule. Accepts a string (e.g. 'America/New_York') or a ``datetime.tzinfo`` instance (e.g. ``ZoneInfo("America/New_York")``).
             stream_mode: The stream mode(s) to use.
             stream_subgraphs: Whether to stream output from subgraphs.
-            stream_resumable: Whether to persist the stream chunks in order to resume the stream later.
+            stream_resumable: Whether to keep the run's stream events so a client
+                can rejoin the stream later from a last event ID. Since Agent Server
+                0.19, the server keeps every run's events for a limited time (2 minutes
+                by default) regardless of this flag. It only takes effect on the
+                in-memory server used by `langgraph dev`.
             durability: Durability level for the run. Must be one of 'sync', 'async', or 'exit'.
                 "async" means checkpoints are persisted async while next graph step executes, replaces checkpoint_during=True
                 "sync" means checkpoints are persisted sync after graph step executes, replaces checkpoint_during=False
@@ -369,7 +377,11 @@ class CronClient:
             timezone: IANA timezone for the cron schedule. Accepts a string (e.g. 'America/New_York') or a ``datetime.tzinfo`` instance (e.g. ``ZoneInfo("America/New_York")``).
             stream_mode: The stream mode(s) to use.
             stream_subgraphs: Whether to stream output from subgraphs.
-            stream_resumable: Whether to persist the stream chunks in order to resume the stream later.
+            stream_resumable: Whether to keep the run's stream events so a client
+                can rejoin the stream later from a last event ID. Since Agent Server
+                0.19, the server keeps every run's events for a limited time (2 minutes
+                by default) regardless of this flag. It only takes effect on the
+                in-memory server used by `langgraph dev`.
             durability: Durability level for the run. Must be one of 'sync', 'async', or 'exit'.
             headers: Optional custom headers to include with the request.
             params: Optional query parameters to include with the request.
