@@ -1243,3 +1243,11 @@ def test_non_ascii(fake_embeddings: CharacterEmbeddings) -> None:
     assert result3[0].key == "3"
     assert result4[0].key == "4"
     assert result5[0].key == "5"
+
+
+def test_cosine_similarity_zero_query_vector() -> None:
+    """Regression test for #10009: zero query vectors must return 0.0, not NaN."""
+    from langgraph.store.memory import _cosine_similarity
+
+    scores = _cosine_similarity([0.0, 0.0], [[1.0, 0.0], [0.0, 0.0]])
+    assert scores == [0.0, 0.0]
