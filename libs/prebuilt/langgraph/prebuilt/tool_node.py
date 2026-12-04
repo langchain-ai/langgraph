@@ -463,6 +463,28 @@ def _handle_tool_error(
     return content
 
 
+def _should_handle_tool_error(
+    e: Exception,
+    flag: bool
+    | str
+    | Callable[..., str]
+    | type[Exception]
+    | tuple[type[Exception], ...],
+) -> bool:
+    """Return whether ``e`` matches the configured ``handle_tool_errors`` policy."""
+    if not flag:
+        return False
+    if isinstance(flag, type) and issubclass(flag, Exception):
+        handled_types: tuple[type[Exception], ...] = (flag,)
+    elif isinstance(flag, tuple):
+        handled_types = flag
+    elif callable(flag):
+        handled_types = _infer_handled_types(flag)
+    else:
+        handled_types = (Exception,)
+    return isinstance(e, handled_types)
+
+
 def _infer_handled_types(handler: Callable[..., str]) -> tuple[type[Exception], ...]:
     """Infer exception types handled by a custom error handler function.
 
@@ -1013,24 +1035,7 @@ class ToolNode(RunnableCallable):
             # `response_schema`, so no `handle_tool_errors` setting handles it.
             if is_invalid_resume(e):
                 raise
-            # Determine which exception types are handled
-            handled_types: tuple[type[Exception], ...]
-            if isinstance(self._handle_tool_errors, type) and issubclass(
-                self._handle_tool_errors, Exception
-            ):
-                handled_types = (self._handle_tool_errors,)
-            elif isinstance(self._handle_tool_errors, tuple):
-                handled_types = self._handle_tool_errors
-            elif callable(self._handle_tool_errors) and not isinstance(
-                self._handle_tool_errors, type
-            ):
-                handled_types = _infer_handled_types(self._handle_tool_errors)
-            else:
-                # default behavior is catching all exceptions
-                handled_types = (Exception,)
-
-            # Check if this error should be handled
-            if not self._handle_tool_errors or not isinstance(e, handled_types):
+            if not _should_handle_tool_error(e, self._handle_tool_errors):
                 raise
 
             # Error is handled - create error ToolMessage
@@ -1090,7 +1095,7 @@ class ToolNode(RunnableCallable):
         except Exception as e:
             # Wrapper threw an exception. The model can't fix a resume value that
             # doesn't match an interrupt's `response_schema`, so it's never handled.
-            if not self._handle_tool_errors or is_invalid_resume(e):
+            if not _should_handle_tool_error(e, self._handle_tool_errors) or is_invalid_resume(e):
                 raise
             # Convert to error message
             content = _handle_tool_error(e, flag=self._handle_tool_errors)
@@ -1173,24 +1178,7 @@ class ToolNode(RunnableCallable):
             # `response_schema`, so no `handle_tool_errors` setting handles it.
             if is_invalid_resume(e):
                 raise
-            # Determine which exception types are handled
-            handled_types: tuple[type[Exception], ...]
-            if isinstance(self._handle_tool_errors, type) and issubclass(
-                self._handle_tool_errors, Exception
-            ):
-                handled_types = (self._handle_tool_errors,)
-            elif isinstance(self._handle_tool_errors, tuple):
-                handled_types = self._handle_tool_errors
-            elif callable(self._handle_tool_errors) and not isinstance(
-                self._handle_tool_errors, type
-            ):
-                handled_types = _infer_handled_types(self._handle_tool_errors)
-            else:
-                # default behavior is catching all exceptions
-                handled_types = (Exception,)
-
-            # Check if this error should be handled
-            if not self._handle_tool_errors or not isinstance(e, handled_types):
+            if not _should_handle_tool_error(e, self._handle_tool_errors):
                 raise
 
             # Error is handled - create error ToolMessage
@@ -1258,7 +1246,7 @@ class ToolNode(RunnableCallable):
         except Exception as e:
             # Wrapper threw an exception. The model can't fix a resume value that
             # doesn't match an interrupt's `response_schema`, so it's never handled.
-            if not self._handle_tool_errors or is_invalid_resume(e):
+            if not _should_handle_tool_error(e, self._handle_tool_errors) or is_invalid_resume(e):
                 raise
             # Convert to error message
             content = _handle_tool_error(e, flag=self._handle_tool_errors)

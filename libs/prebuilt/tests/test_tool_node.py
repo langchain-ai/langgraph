@@ -2627,3 +2627,48 @@ def test_tool_node_list_return_mixed_with_regular_tool() -> None:
     tool_call_ids = {m.tool_call_id for m in all_msgs}
     assert list_tool_id in tool_call_ids
     assert regular_tool_id in tool_call_ids
+
+
+async def test_tool_node_wrap_tool_call_respects_handled_error_types() -> None:
+    """Regression test for #9995: wrappers must not catch exception types excluded by handle_tool_errors."""
+    from langchain_core.messages import AIMessage
+    from langchain_core.tools import tool
+    from langgraph.graph import END, START, MessagesState, StateGraph
+    from langgraph.prebuilt import ToolNode
+
+    @tool
+    def fail_runtime() -> str:
+        """Raise RuntimeError."""
+        raise RuntimeError("boom")
+
+    @tool
+    def fail_value() -> str:
+        """Raise ValueError."""
+        raise ValueError("bad value")
+
+    def sync_passthrough(req, execute):
+        return execute(req)
+
+    async def async_passthrough(req, execute):
+        return await execute(req)
+
+    sync_graph = StateGraph(MessagesState)
+    sync_graph.add_node("tools", ToolNode([fail_runtime, fail_value], handle_tool_errors=ValueError, wrap_tool_call=sync_passthrough))
+    sync_graph.add_edge(START, "tools")
+    sync_graph.add_edge("tools", END)
+    sync_app = sync_graph.compile()
+
+    with pytest.raises(RuntimeError, match="boom"):
+        sync_app.invoke({"messages": [AIMessage(content="", tool_calls=[{"id": "1", "name": "fail_runtime", "args": {}}])]})
+
+    handled = sync_app.invoke({"messages": [AIMessage(content="", tool_calls=[{"id": "2", "name": "fail_value", "args": {}}])]})
+    assert handled["messages"][-1].status == "error"
+
+    async_graph = StateGraph(MessagesState)
+    async_graph.add_node("tools", ToolNode([fail_runtime, fail_value], handle_tool_errors=ValueError, awrap_tool_call=async_passthrough))
+    async_graph.add_edge(START, "tools")
+    async_graph.add_edge("tools", END)
+    async_app = async_graph.compile()
+
+    with pytest.raises(RuntimeError, match="boom"):
+        await async_app.ainvoke({"messages": [AIMessage(content="", tool_calls=[{"id": "3", "name": "fail_runtime", "args": {}}])]})
