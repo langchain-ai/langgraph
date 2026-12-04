@@ -7315,6 +7315,66 @@ def test_get_stream_writer() -> None:
     ]
 
 
+@pytest.mark.parametrize(
+    ("stream_kwargs", "expected"),
+    [
+        ({"stream_mode": "messages"}, ["hi"]),
+        ({"stream_mode": "custom"}, ["custom!"]),
+        (
+            {"subgraphs": True},
+            [
+                ((), {"node": {"x": 1}}),
+                ((AnyStr("sub:"),), {"child": {"x": 2}}),
+                ((), {"sub": {"x": 2}}),
+            ],
+        ),
+    ],
+    ids=["messages", "custom", "subgraphs"],
+)
+def test_stream_with_max_concurrency_one(
+    stream_kwargs: dict[str, Any], expected: list[Any]
+) -> None:
+    class State(TypedDict):
+        x: int
+
+    model = GenericFakeChatModel(messages=iter(["hi"]))
+
+    def node(state: State) -> State:
+        get_stream_writer()("custom!")
+        model.invoke("hello")
+        return {"x": state["x"] + 1}
+
+    subgraph = (
+        StateGraph(State)
+        .add_node("child", lambda state: {"x": state["x"] + 1})
+        .add_edge(START, "child")
+        .compile()
+    )
+    graph = (
+        StateGraph(State)
+        .add_node("node", node)
+        .add_node("sub", subgraph)
+        .add_edge(START, "node")
+        .add_edge("node", "sub")
+        .compile()
+    )
+    chunks: list[Any] = []
+    run = threading.Thread(
+        target=lambda: chunks.extend(
+            graph.stream({"x": 0}, {"max_concurrency": 1}, **stream_kwargs)
+        ),
+        daemon=True,
+    )
+
+    run.start()
+    run.join(timeout=10)
+
+    assert not run.is_alive(), "stream hung"
+    if stream_kwargs.get("stream_mode") == "messages":
+        chunks = [message.content for message, _ in chunks]
+    assert chunks == expected
+
+
 def test_stream_messages_dedupe_inputs() -> None:
 
     def call_model(state):

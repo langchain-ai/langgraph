@@ -3060,21 +3060,14 @@ class Pregel(
                     or "custom" in stream_modes
                     or "tools" in stream_modes
                 ):
-                    # we are careful to have a single waiter live at any one time
-                    # because on exit we increment semaphore count by exactly 1
-                    waiter: concurrent.futures.Future | None = None
-                    # because sync futures cannot be cancelled, we instead
-                    # release the stream semaphore on exit, which will cause
-                    # a pending waiter to return immediately
-                    loop.stack.callback(stream._count.release)
+                    # resolved by the stream, so it never occupies a task worker
+                    waiter: concurrent.futures.Future[None] | None = None
 
                     def get_waiter() -> concurrent.futures.Future[None]:
                         nonlocal waiter
                         if waiter is None or waiter.done():
-                            waiter = loop.submit(stream.wait)
-                            return waiter
-                        else:
-                            return waiter
+                            waiter = stream.waiter()
+                        return waiter
 
                 # Similarly to Bulk Synchronous Parallel / Pregel model
                 # computation proceeds in steps, while there are channel updates.

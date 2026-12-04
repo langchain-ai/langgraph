@@ -3603,6 +3603,64 @@ graph TD;
     assert await graph.ainvoke(None, thread1) == ["0", "1", *range(100), "3"]
 
 
+@pytest.mark.parametrize(
+    ("stream_kwargs", "expected"),
+    [
+        ({"stream_mode": "messages"}, ["hi"]),
+        ({"stream_mode": "custom"}, ["custom!"]),
+        (
+            {"subgraphs": True},
+            [
+                ((), {"node": {"x": 1}}),
+                ((AnyStr("sub:"),), {"child": {"x": 2}}),
+                ((), {"sub": {"x": 2}}),
+            ],
+        ),
+    ],
+    ids=["messages", "custom", "subgraphs"],
+)
+async def test_stream_with_max_concurrency_one(
+    stream_kwargs: dict[str, Any], expected: list[Any]
+) -> None:
+    class State(TypedDict):
+        x: int
+
+    model = GenericFakeChatModel(messages=iter(["hi"]))
+
+    async def node(state: State, writer: StreamWriter) -> State:
+        writer("custom!")
+        await model.ainvoke("hello")
+        return {"x": state["x"] + 1}
+
+    subgraph = (
+        StateGraph(State)
+        .add_node("child", lambda state: {"x": state["x"] + 1})
+        .add_edge(START, "child")
+        .compile()
+    )
+    graph = (
+        StateGraph(State)
+        .add_node("node", node)
+        .add_node("sub", subgraph)
+        .add_edge(START, "node")
+        .add_edge("node", "sub")
+        .compile()
+    )
+
+    async def collect() -> list[Any]:
+        return [
+            chunk
+            async for chunk in graph.astream(
+                {"x": 0}, {"max_concurrency": 1}, **stream_kwargs
+            )
+        ]
+
+    chunks = await asyncio.wait_for(collect(), timeout=10)
+    if stream_kwargs.get("stream_mode") == "messages":
+        chunks = [message.content for message, _ in chunks]
+    assert chunks == expected
+
+
 async def test_invoke_checkpoint_three(
     mocker: MockerFixture, async_checkpointer: BaseCheckpointSaver
 ) -> None:
