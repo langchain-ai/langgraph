@@ -1243,3 +1243,31 @@ def test_non_ascii(fake_embeddings: CharacterEmbeddings) -> None:
     assert result3[0].key == "3"
     assert result4[0].key == "4"
     assert result5[0].key == "5"
+
+
+def test_inmemory_store_vector_search_scoreless_offset_and_order() -> None:
+    """Regression test for #10007: apply offset to scoreless items and sort by updated_at DESC."""
+    import time
+
+    from langchain_core.embeddings import Embeddings
+
+    from langgraph.store.memory import InMemoryStore
+
+    class FakeEmbeddings(Embeddings):
+        def embed_documents(self, texts: list[str]) -> list[list[float]]:
+            return [[1.0, 0.0] for _ in texts]
+
+        def embed_query(self, text: str) -> list[float]:
+            return [1.0, 0.0]
+
+    store = InMemoryStore(index={"dims": 2, "embed": FakeEmbeddings(), "fields": ["text"]})
+    store.put(("ns",), "scored1", {"text": "hello"})
+    store.put(("ns",), "unscored_old", {"other": 1})
+    time.sleep(0.01)
+    store.put(("ns",), "unscored_new", {"other": 2})
+
+    all_res = store.search(("ns",), query="hello", offset=0, limit=10)
+    assert [r.key for r in all_res] == ["scored1", "unscored_new", "unscored_old"]
+
+    page2 = store.search(("ns",), query="hello", offset=2, limit=2)
+    assert [r.key for r in page2] == ["unscored_old"]
