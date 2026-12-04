@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **`GapStreamPart`** — the `gap` event in `"v2"` streams is now part of
+  `StreamPartV2`, with a `GapPayload` (`reason` is `"expired"`,
+  `"unknown_id"` or `"too_large"`; a `"too_large"` gap also has the `mode` of
+  the event it replaced). The server sends a gap when a stream may be missing
+  events, e.g. after rejoining a run whose earlier events are no longer kept.
+  On a gap, re-read the thread state once and keep reading the stream. Both
+  clients already passed gaps through, including after reconnecting; `"v1"`
+  streams get them as a `StreamPart` whose `event` is `"gap"`.
+
 ## 0.4.12
 
 ### Removed
