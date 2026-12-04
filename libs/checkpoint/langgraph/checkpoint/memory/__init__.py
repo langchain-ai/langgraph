@@ -98,9 +98,9 @@ class InMemorySaver(
     ]
     # (thread ID, checkpoint NS, transcript ID) -> (parent transcript ID, fork seq)
     transcripts: dict[tuple[str, str, str], tuple[str, int] | None]
-    # (thread ID, checkpoint NS, transcript ID) -> seq -> (message ID, run ID, blob)
+    # (thread ID, checkpoint NS, transcript ID) -> seq -> (message ID, blob)
     transcript_entries: dict[
-        tuple[str, str, str], dict[int, tuple[str, str | None, tuple[str, bytes]]]
+        tuple[str, str, str], dict[int, tuple[str, tuple[str, bytes]]]
     ]
 
     def __init__(
@@ -113,13 +113,15 @@ class InMemorySaver(
         self.storage = factory(lambda: defaultdict(dict))
         self.writes = factory(dict)
         self.blobs = factory()
-        self.transcripts = {}
-        self.transcript_entries = {}
+        self.transcripts = factory()
+        self.transcript_entries = factory()
         self.stack = ExitStack()
         if factory is not defaultdict:
             self.stack.enter_context(self.storage)  # type: ignore[arg-type]
             self.stack.enter_context(self.writes)  # type: ignore[arg-type]
             self.stack.enter_context(self.blobs)  # type: ignore[arg-type]
+            self.stack.enter_context(self.transcripts)  # type: ignore[arg-type]
+            self.stack.enter_context(self.transcript_entries)  # type: ignore[arg-type]
 
     def __enter__(self) -> InMemorySaver:
         self.stack.__enter__()
@@ -233,12 +235,10 @@ class InMemorySaver(
         checkpoint_ns = config["configurable"]["checkpoint_ns"]
         for w in writes.values():
             for e in w.entries:
-                if not (isinstance(e.message_id, str) and e.message_id) or not (
-                    e.run_id is None or (isinstance(e.run_id, str) and e.run_id)
-                ):
+                if not (isinstance(e.message_id, str) and e.message_id):
                     raise ValueError(
                         f"transcript {w.transcript_id}: entry {e.seq} needs a non-empty "
-                        "message_id and a run_id that is None or non-empty"
+                        "message_id"
                     )
         if checkpoint_id in self.storage[thread_id][checkpoint_ns]:
             stored_refs = self._checkpoint_refs(
@@ -253,10 +253,7 @@ class InMemorySaver(
                     (thread_id, checkpoint_ns, w.transcript_id), {}
                 )
                 for e in w.entries:
-                    if e.seq not in stored or stored[e.seq][:2] != (
-                        e.message_id,
-                        e.run_id,
-                    ):
+                    if e.seq not in stored or stored[e.seq][0] != e.message_id:
                         raise TranscriptConflictError(
                             f"replay of checkpoint {checkpoint_id} changes entry {e.seq} "
                             f"of transcript {w.transcript_id}"
@@ -270,7 +267,7 @@ class InMemorySaver(
             tuple[str, str, str],
             tuple[
                 tuple[str, int] | None,
-                dict[int, tuple[str, str | None, tuple[str, bytes]]],
+                dict[int, tuple[str, tuple[str, bytes]]],
             ],
         ] = {}
         for k, w in writes.items():
@@ -339,13 +336,6 @@ class InMemorySaver(
                 raise ValueError(
                     f"transcript {tid}: entries must be seqs {base + 1}..{w.head}, got {seqs}"
                 )
-            self._check_runs_contiguous(
-                thread_id,
-                checkpoint_ns,
-                tid,
-                (tid, base) if key in self.transcripts else (given or (None, 0)),
-                w.entries,
-            )
             stored = self.transcript_entries.get(key, {})
             if any(seq in stored for seq in seqs):
                 raise TranscriptConflictError(
@@ -354,7 +344,7 @@ class InMemorySaver(
             staged[key] = (
                 fork,
                 {
-                    e.seq: (e.message_id, e.run_id, self.serde.dumps_typed(e.value))
+                    e.seq: (e.message_id, self.serde.dumps_typed(e.value))
                     for e in w.entries
                 },
             )
@@ -365,46 +355,6 @@ class InMemorySaver(
                 self.transcript_entries.setdefault(key, {}).update(new)
 
         return stored_values, commit
-
-    def _runs_below(
-        self, thread_id: str, checkpoint_ns: str, tid: str | None, head: int
-    ) -> Iterator[str | None]:
-        """`run_id` of each entry at or below `head`, from `head` down."""
-        while tid is not None:
-            key = (thread_id, checkpoint_ns, tid)
-            fork = self.transcripts.get(key)
-            stored = self.transcript_entries.get(key, {})
-            for seq in range(head, fork[1] if fork else 0, -1):
-                yield stored[seq][1]
-            tid, head = (fork[0], min(head, fork[1])) if fork else (None, 0)
-
-    def _check_runs_contiguous(
-        self,
-        thread_id: str,
-        checkpoint_ns: str,
-        tid: str,
-        below: tuple[str | None, int],
-        entries: Sequence[_TranscriptEntry],
-    ) -> None:
-        """Reject a `run_id` that reappears after another run's entries."""
-        # ponytail: scans the lineage once per run a write starts; a real store
-        # looks the run up in an index instead.
-        last = next(
-            (r for r in self._runs_below(thread_id, checkpoint_ns, *below) if r), None
-        )
-        started: set[str] = set()
-        for e in entries:
-            if e.run_id is None or e.run_id == last:
-                continue
-            if e.run_id in started or e.run_id in self._runs_below(
-                thread_id, checkpoint_ns, *below
-            ):
-                raise ValueError(
-                    f"transcript {tid}: run {e.run_id} at seq {e.seq} follows "
-                    "another run's entries"
-                )
-            started.add(e.run_id)
-            last = e.run_id
 
     def _last_seq(self, key: tuple[str, str, str]) -> int:
         fork = self.transcripts[key]
@@ -426,10 +376,8 @@ class InMemorySaver(
             fork = self.transcripts.get(key)
             floor = fork[1] if fork else 0
             entries += [
-                _TranscriptEntry(seq, mid, rid, self.serde.loads_typed(blob))
-                for seq, (mid, rid, blob) in self.transcript_entries.get(
-                    key, {}
-                ).items()
+                _TranscriptEntry(seq, mid, self.serde.loads_typed(blob))
+                for seq, (mid, blob) in self.transcript_entries.get(key, {}).items()
                 if floor < seq <= head
             ]
             transcript_id, head = (fork[0], min(head, fork[1])) if fork else (None, 0)

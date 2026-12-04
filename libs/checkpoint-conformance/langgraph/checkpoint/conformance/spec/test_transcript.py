@@ -6,11 +6,11 @@ stores one checkpoint whose channels hold one `_TranscriptWrite` each, as a
 child of checkpoint `from` when given; `expect` is `"conflict"`
 (`TranscriptConflictError`) or `"invalid"` (`ValueError`). A `read` step
 compares values, or expects `"invalid"`, and `expect_later` compares
-`has_later_entries`, and `expect_keys` compares `[message_id, run_id]` per
-entry. `ns` is the checkpoint namespace, default `""`. A write's `base` is the
+`has_later_entries`, and `expect_message_ids` compares each entry's
+`message_id`. `ns` is the checkpoint namespace, default `""`. A write's `base` is the
 head it appends after; with `"carried": true` its channel is left out of
-`new_versions`. An entry `{"seq": n, "text": s}` has `value = s`, `message_id`
-from `"message_id"` (default `s`) and `run_id` from `"run_id"` (default `None`).
+`new_versions`. An entry `{"seq": n, "text": s}` has `value = s` and `message_id`
+from `"message_id"` (default `s`).
 """
 
 from __future__ import annotations
@@ -71,7 +71,6 @@ async def _run_case(saver: BaseCheckpointSaver, case: dict[str, Any]) -> None:
                         _TranscriptEntry(
                             e["seq"],
                             e.get("message_id", e["text"]),
-                            e.get("run_id"),
                             e["text"],
                         )
                         for e in w["entries"]
@@ -127,10 +126,11 @@ async def _run_case(saver: BaseCheckpointSaver, case: dict[str, Any]) -> None:
             )
             seqs = [e.seq for e in result.entries]
             assert seqs == list(range(1, len(seqs) + 1)), f"step {i}: seqs {seqs}"
-            if "expect_keys" in step:
-                keys = [[e.message_id, e.run_id] for e in result.entries]
-                assert keys == step["expect_keys"], (
-                    f"step {i}: expected keys {step['expect_keys']}, got {keys}"
+            if "expect_message_ids" in step:
+                ids = [e.message_id for e in result.entries]
+                assert ids == step["expect_message_ids"], (
+                    f"step {i}: expected message ids {step['expect_message_ids']}, "
+                    f"got {ids}"
                 )
             if "expect_later" in step:
                 assert result.has_later_entries == step["expect_later"], (
@@ -145,7 +145,7 @@ async def test_pointer_is_stored_in_place_of_the_write(
     cfg: RunnableConfig = {
         "configurable": {"thread_id": str(uuid4()), "checkpoint_ns": ""}
     }
-    write = _TranscriptWrite("t", 0, 1, [_TranscriptEntry(1, "m1", "r1", "a")])
+    write = _TranscriptWrite("t", 0, 1, [_TranscriptEntry(1, "m1", "a")])
     checkpoint = generate_checkpoint(
         channel_values={"messages": write}, channel_versions={"messages": 1}
     )

@@ -1,5 +1,7 @@
 import asyncio
+import itertools
 import logging
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -12,7 +14,7 @@ from langgraph.checkpoint.base import (
     create_checkpoint,
     empty_checkpoint,
 )
-from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.checkpoint.memory import InMemorySaver, PersistentDict
 from langgraph.checkpoint.serde.encrypted import EncryptedSerializer
 from langgraph.checkpoint.serde.jsonplus import (
     JsonPlusSerializer,
@@ -736,12 +738,12 @@ def test_transcript_entries_round_trip_under_encryption() -> None:
     checkpoint = empty_checkpoint()
     checkpoint["channel_values"] = {
         "messages": _TranscriptWrite(
-            "T", 0, 1, [_TranscriptEntry(1, "m1", "r1", {"text": "a"})]
+            "T", 0, 1, [_TranscriptEntry(1, "m1", {"text": "a"})]
         )
     }
     saver.put(config, checkpoint, {}, {"messages": 1})
     read = saver.get_transcript(config=config, ref=_TranscriptRef("T", 1))
-    assert read.entries == [_TranscriptEntry(1, "m1", "r1", {"text": "a"})]
+    assert read.entries == [_TranscriptEntry(1, "m1", {"text": "a"})]
 
 
 def test_transcript_entries_need_a_new_version() -> None:
@@ -749,7 +751,7 @@ def test_transcript_entries_need_a_new_version() -> None:
     config: RunnableConfig = {"configurable": {"thread_id": "t", "checkpoint_ns": ""}}
     checkpoint = empty_checkpoint()
     checkpoint["channel_values"] = {
-        "messages": _TranscriptWrite("T", 0, 1, [_TranscriptEntry(1, "m1", "r1", "a")])
+        "messages": _TranscriptWrite("T", 0, 1, [_TranscriptEntry(1, "m1", "a")])
     }
     with pytest.raises(ValueError):
         saver.put(config, checkpoint, {}, {})
@@ -760,7 +762,7 @@ def test_transcript_failed_put_stores_no_entries() -> None:
     config: RunnableConfig = {"configurable": {"thread_id": "t", "checkpoint_ns": ""}}
     checkpoint = empty_checkpoint()
     checkpoint["channel_values"] = {
-        "messages": _TranscriptWrite("T", 0, 1, [_TranscriptEntry(1, "m1", "r1", "a")]),
+        "messages": _TranscriptWrite("T", 0, 1, [_TranscriptEntry(1, "m1", "a")]),
         "other": object(),
     }
     with pytest.raises(TypeError):
@@ -776,3 +778,42 @@ def test_transcript_bare_ref_is_checked() -> None:
     checkpoint["channel_values"] = {"messages": _TranscriptRef("T", 5)}
     with pytest.raises(ValueError):
         saver.put(config, checkpoint, {}, {"messages": 1})
+
+
+def test_transcripts_persist_with_factory(tmp_path: Path) -> None:
+    def factory_for() -> Any:
+        n = itertools.count()
+
+        def factory(*args: Any) -> PersistentDict:
+            d = PersistentDict(*args, filename=str(tmp_path / f"{next(n)}.pckl"))
+            if Path(d.filename).exists():
+                d.load()
+            return d
+
+        return factory
+
+    config: RunnableConfig = {"configurable": {"thread_id": "t", "checkpoint_ns": ""}}
+    checkpoint = empty_checkpoint()
+    checkpoint["channel_values"] = {
+        "messages": _TranscriptWrite("T", 0, 1, [_TranscriptEntry(1, "m1", "a")])
+    }
+    with InMemorySaver(factory=factory_for()) as saver:
+        saver.put(config, checkpoint, {}, {"messages": 1})
+
+    with InMemorySaver(factory=factory_for()) as saver:
+        read = saver.get_transcript(config=config, ref=_TranscriptRef("T", 1))
+    assert read.entries == [_TranscriptEntry(1, "m1", "a")]
+
+
+def test_transcript_ref_round_trips() -> None:
+    serde = JsonPlusSerializer(allowed_msgpack_modules=None)
+    ref = _TranscriptRef("T", 2)
+    assert serde.loads_typed(serde.dumps_typed(ref)) == ref
+    assert serde.loads_typed(serde.dumps_typed({"messages": ref})) == {"messages": ref}
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_transcript_write_is_not_serializable(nested: bool) -> None:
+    write = _TranscriptWrite("T", 0, 1, [_TranscriptEntry(1, "m1", "a")])
+    with pytest.raises(TypeError):
+        JsonPlusSerializer().dumps_typed({"messages": write} if nested else write)
