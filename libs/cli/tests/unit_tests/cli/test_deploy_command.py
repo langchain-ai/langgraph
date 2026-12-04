@@ -585,6 +585,42 @@ def test_first_deploy_defaults_to_serverless(
     }
 
 
+def test_public_flag_marks_only_the_named_variables(
+    deploy_project: DeployProject,
+) -> None:
+    Path(".env").write_text("LOG_LEVEL=debug\nOPENAI_API_KEY=sk-test\n")
+
+    result = deploy_project.run("--remote", "--public", "LOG_LEVEL")
+
+    assert result.exit_code == 0, result.output
+    # A variable sent without a type keeps its stored type on the server, or is
+    # hidden if it is new.
+    assert deploy_project.control_plane.bodies[CREATE_DEPLOYMENT]["secrets"] == [
+        {"name": "LOG_LEVEL", "value": "debug", "type": "default"},
+        {"name": "OPENAI_API_KEY", "value": "sk-test"},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("env_file", "public"),
+    [
+        pytest.param("LOG_LEVEL=debug\n", "OPENAI_API_KEY", id="unset"),
+        pytest.param("OPENAI_API_KEY=\n", "OPENAI_API_KEY", id="empty"),
+        pytest.param("LANGCHAIN_PROJECT=demo\n", "LANGCHAIN_PROJECT", id="reserved"),
+    ],
+)
+def test_public_flag_rejects_a_name_that_is_not_deployed(
+    deploy_project: DeployProject, env_file: str, public: str
+) -> None:
+    Path(".env").write_text(env_file)
+
+    result = deploy_project.run("--remote", "--public", public)
+
+    assert result.exit_code != 0
+    assert public in result.output
+    assert CREATE_DEPLOYMENT not in deploy_project.control_plane.bodies
+
+
 @pytest.mark.parametrize(
     ("machine", "expected_command", "expected_flags"),
     [
