@@ -1243,3 +1243,19 @@ def test_non_ascii(fake_embeddings: CharacterEmbeddings) -> None:
     assert result3[0].key == "3"
     assert result4[0].key == "4"
     assert result5[0].key == "5"
+
+
+def test_inmemory_store_range_filter_incompatible_types() -> None:
+    """Regression test for #10000: range filters must return False for None/missing/non-numeric values."""
+    from langgraph.store.memory import InMemoryStore
+
+    store = InMemoryStore()
+    store.put(("ns",), "none_val", {"score": None})
+    store.put(("ns",), "missing", {"other": 1})
+    store.put(("ns",), "str_non_num", {"score": "not-a-number"})
+    store.put(("ns",), "str_num", {"score": "10"})
+    store.put(("ns",), "bool_val", {"score": True})
+    store.put(("ns",), "valid", {"score": 10})
+
+    res = store.search(("ns",), filter={"score": {"$gt": 5}})
+    assert [r.key for r in res] == ["valid"]

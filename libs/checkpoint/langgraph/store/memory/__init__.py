@@ -583,19 +583,26 @@ def _compare_values(item_value: Any, filter_value: Any) -> bool:
         return item_value == filter_value
 
 
+def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
 def _apply_operator(value: Any, operator: str, op_value: Any) -> bool:
     """Apply a comparison operator, matching PostgreSQL's JSONB behavior."""
     if operator == "$eq":
         return value == op_value
-    elif operator == "$gt":
-        return float(value) > float(op_value)
-    elif operator == "$gte":
-        return float(value) >= float(op_value)
-    elif operator == "$lt":
-        return float(value) < float(op_value)
-    elif operator == "$lte":
-        return float(value) <= float(op_value)
     elif operator == "$ne":
         return value != op_value
+    elif operator in ("$gt", "$gte", "$lt", "$lte"):
+        if not (_is_number(value) and _is_number(op_value)):
+            return False
+        lhs, rhs = float(value), float(op_value)
+        if operator == "$gt":
+            return lhs > rhs
+        if operator == "$gte":
+            return lhs >= rhs
+        if operator == "$lt":
+            return lhs < rhs
+        return lhs <= rhs
     else:
         raise ValueError(f"Unsupported operator: {operator}")
