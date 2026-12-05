@@ -277,6 +277,8 @@ class AsyncPostgresSaver(BasePostgresSaver):
             if isinstance(v, _DeltaSnapshot):
                 blob_values[k] = copy["channel_values"].pop(k)
                 copy["channel_values"][k] = True
+            elif isinstance(v, str) and "\u0000" in v:
+                blob_values[k] = copy["channel_values"].pop(k)
             elif v is None or isinstance(v, (str, int, float, bool)):
                 pass
             else:
