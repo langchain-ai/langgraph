@@ -520,7 +520,7 @@ class AsyncPostgresStore(AsyncBatchedBaseStore, BasePostgresStore[_ainternal.Con
                 _paramslist = queries[idx][1]
                 for i in range(len(_paramslist)):
                     if _paramslist[i] is PLACEHOLDER:
-                        _paramslist[i] = vector
+                        _paramslist[i] = [float(x) for x in vector]
 
         for (idx, _), (query, params) in zip(search_ops, queries, strict=False):
             await cur.execute(query, params)
