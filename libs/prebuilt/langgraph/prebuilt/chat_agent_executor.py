@@ -273,7 +273,7 @@ def _validate_chat_history(
 
 
 @deprecated(
-    "create_react_agent has been moved to `langchain.agents`. Please update your import to `from langchain.agents import create_agent`.",
+    "In LangChain v1, create_react_agent was replaced by create_agent in `langchain.agents`. Update your import to `from langchain.agents import create_agent`; the returned graph supports `stream_mode=\"messages\"`.",
     category=LangGraphDeprecatedSinceV10,
 )
 def create_react_agent(
