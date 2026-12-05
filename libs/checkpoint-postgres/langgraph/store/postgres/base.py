@@ -1093,7 +1093,7 @@ class PostgresStore(BaseStore, BasePostgresStore[_pg_internal.Conn]):
                 _paramslist = queries[idx][1]
                 for i in range(len(_paramslist)):
                     if _paramslist[i] is PLACEHOLDER:
-                        _paramslist[i] = embedding
+                        _paramslist[i] = [float(x) for x in embedding]
 
         for (idx, _), (query, params) in zip(search_ops, queries, strict=False):
             cur.execute(query, params)
