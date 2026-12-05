@@ -1243,3 +1243,32 @@ def test_non_ascii(fake_embeddings: CharacterEmbeddings) -> None:
     assert result3[0].key == "3"
     assert result4[0].key == "4"
     assert result5[0].key == "5"
+
+
+def test_range_operator_rejects_non_numeric_values() -> None:
+    """Range filters (`$gt`, `$gte`, `$lt`, `$lte`) must only match JSON numbers.
+
+    Regression test for #9808: `float(value)` succeeded on the string `"5"`
+    and on booleans, so `{"v": "5"}` matched `{"v": {"$gt": 1}}` and
+    `{"v": True}` matched `{"v": {"$gt": 0}}`.
+    """
+    store = InMemoryStore()
+    ns = ("ranges",)
+    store.put(ns, "num_5", {"v": 5})
+    store.put(ns, "str_5", {"v": "5"})
+    store.put(ns, "bool_true", {"v": True})
+    store.put(ns, "num_neg2", {"v": -2})
+    store.put(ns, "num_neg10", {"v": -10})
+
+    gt1 = {r.key for r in store.search(ns, filter={"v": {"$gt": 1}})}
+    assert gt1 == {"num_5"}
+
+    gt0 = {r.key for r in store.search(ns, filter={"v": {"$gt": 0}})}
+    assert gt0 == {"num_5"}
+
+    lt_neg5 = {r.key for r in store.search(ns, filter={"v": {"$lt": -5}})}
+    assert lt_neg5 == {"num_neg10"}
+
+    # Non-numeric filter values must not match
+    gt_str = {r.key for r in store.search(ns, filter={"v": {"$gt": "foo"}})}
+    assert gt_str == set()

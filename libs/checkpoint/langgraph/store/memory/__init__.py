@@ -583,18 +583,27 @@ def _compare_values(item_value: Any, filter_value: Any) -> bool:
         return item_value == filter_value
 
 
+def _is_number(x: Any) -> bool:
+    """True only for real numeric values. bool is not considered numeric here,
+    since `True`/`False` would otherwise compare as `1`/`0` in range filters."""
+    return isinstance(x, (int, float)) and not isinstance(x, bool)
+
+
 def _apply_operator(value: Any, operator: str, op_value: Any) -> bool:
     """Apply a comparison operator, matching PostgreSQL's JSONB behavior."""
     if operator == "$eq":
         return value == op_value
-    elif operator == "$gt":
-        return float(value) > float(op_value)
-    elif operator == "$gte":
-        return float(value) >= float(op_value)
-    elif operator == "$lt":
-        return float(value) < float(op_value)
-    elif operator == "$lte":
-        return float(value) <= float(op_value)
+    elif operator in ("$gt", "$gte", "$lt", "$lte"):
+        if not (_is_number(value) and _is_number(op_value)):
+            return False
+        if operator == "$gt":
+            return value > op_value
+        elif operator == "$gte":
+            return value >= op_value
+        elif operator == "$lt":
+            return value < op_value
+        else:  # $lte
+            return value <= op_value
     elif operator == "$ne":
         return value != op_value
     else:

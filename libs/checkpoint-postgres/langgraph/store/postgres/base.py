@@ -651,14 +651,18 @@ class BasePostgresStore(Generic[C]):
         """Helper to generate filter conditions."""
         if op == "$eq":
             return "value->%s = %s::jsonb", [key, json.dumps(value)]
-        elif op == "$gt":
-            return "value->>%s > %s", [key, str(value)]
-        elif op == "$gte":
-            return "value->>%s >= %s", [key, str(value)]
-        elif op == "$lt":
-            return "value->>%s < %s", [key, str(value)]
-        elif op == "$lte":
-            return "value->>%s <= %s", [key, str(value)]
+        elif op in ("$gt", "$gte", "$lt", "$lte"):
+            # Range operators only apply to JSON numbers on both sides.
+            # Guard against non-numeric filter values (str/bool) and cast the
+            # extracted item value to numeric so the comparison is numeric
+            # rather than lexicographic (`"-2" < "-5"` is false in SQL text).
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                return "FALSE", []
+            sql_op = {"$gt": ">", "$gte": ">=", "$lt": "<", "$lte": "<="}[op]
+            return (
+                f"jsonb_typeof(value->%s) = 'number' AND (value->>%s)::numeric {sql_op} %s::numeric",
+                [key, key, value],
+            )
         elif op == "$ne":
             return "value->%s != %s::jsonb", [key, json.dumps(value)]
         else:
