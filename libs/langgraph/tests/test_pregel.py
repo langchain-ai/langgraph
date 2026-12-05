@@ -1217,6 +1217,40 @@ def test_concurrent_emit_sends() -> None:
     ]
 
 
+@pytest.mark.parametrize("command_goto", [False, True])
+@pytest.mark.parametrize("mixed_with_valid_send", [False, True])
+def test_send_to_unknown_node_raises(
+    command_goto: bool, mixed_with_valid_send: bool
+) -> None:
+    class State(TypedDict):
+        value: int
+
+    def route(state: State):
+        sends = [Send("ghost", state)]
+        if mixed_with_valid_send:
+            sends.append(Send("ok", state))
+        return sends
+
+    def start(state: State):
+        if command_goto:
+            sends = [Send("ghost", state)]
+            if mixed_with_valid_send:
+                sends.append(Send("ok", state))
+            return Command(goto=sends if mixed_with_valid_send else sends[0])
+        return state
+
+    builder = StateGraph(State)
+    builder.add_node("start", start)
+    builder.add_node("ok", lambda state: state)
+    builder.add_edge(START, "start")
+    if not command_goto:
+        builder.add_conditional_edges("start", route)
+    graph = builder.compile()
+
+    with pytest.raises(InvalidUpdateError, match='Invalid node name "ghost"'):
+        graph.invoke({"value": 1})
+
+
 def test_send_sequences() -> None:
     class Node:
         def __init__(self, name: str):

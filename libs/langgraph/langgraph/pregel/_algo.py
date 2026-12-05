@@ -69,7 +69,7 @@ from langgraph.channels.base import BaseChannel
 from langgraph.channels.topic import Topic
 from langgraph.channels.untracked_value import UntrackedValue
 from langgraph.constants import TAG_HIDDEN
-from langgraph.errors import NodeError
+from langgraph.errors import InvalidUpdateError, NodeError
 from langgraph.managed.base import ManagedValueMapping
 from langgraph.pregel._call import get_runnable_for_task, identifier
 from langgraph.pregel._io import read_channels
@@ -975,6 +975,10 @@ def prepare_push_task_send(
             return
 
         if packet.node not in processes:
+            if for_execution:
+                raise InvalidUpdateError(
+                    f'Invalid node name "{packet.node}" in Send packet'
+                )
             logger.warning(f"Ignoring unknown node name {packet.node} in pending sends")
             return
         # find process
