@@ -1017,7 +1017,7 @@ wheels = [
 
 [[package]]
 name = "langgraph-api"
-version = "0.19.1"
+version = "0.19.3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anyio" },
@@ -1059,9 +1059,9 @@ dependencies = [
     { name = "websockets" },
     { name = "zstandard" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/97/d4/038943a8e0624020f81d8e297647b1a301548b2c15a8e7c0a5758fa9f423/langgraph_api-0.19.1.tar.gz", hash = "sha256:5639eb1c86fa218d2f811b620e6258ae81278f9810abafeff593ab8a2fac8a7c", size = 1005876, upload-time = "2026-11-26T16:00:46.732Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/f1/e0/dc51991dc110b2adb098d00deacfeccd65d05273e4e89a7036e5cea9a04d/langgraph_api-0.19.3.tar.gz", hash = "sha256:5cde51f700cd010308cf6dad06e60403064fa4a2647407b2bc0682f5c9727795", size = 975205, upload-time = "2026-12-03T17:10:48.343Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/ef/7f/a1fa5c6f9ebfd76c19631f5ec812c5650919b4d06aa28a861d90550d775c/langgraph_api-0.19.1-py3-none-any.whl", hash = "sha256:abf6b849f49f58dfdc13b1bcc8d1e11df4fb982ff2a19528100cc81b15a26560", size = 771426, upload-time = "2026-11-26T16:00:45.029Z" },
+    { url = "https://files.pythonhosted.org/packages/ed/60/78d3bb418a3b4e899c4828e0e86e7f262091e8ef555c2ee8652943f61c4a/langgraph_api-0.19.3-py3-none-any.whl", hash = "sha256:bb4cba5b46891559c8bf04d65830141a3929d0e52f34bbd95f1bed9f277b6cb8", size = 772032, upload-time = "2026-12-03T17:10:46.194Z" },
 ]
 
 [package.optional-dependencies]
