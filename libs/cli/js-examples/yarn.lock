@@ -900,10 +900,10 @@
   resolved "https://registry.yarnpkg.com/@keyv/serialize/-/serialize-1.1.1.tgz#0c01dd3a3483882af7cf3878d4e71d505c81fc4a"
   integrity sha512-dXn3FZhPv0US+7dtJsIi2R+c7qWYiReoEh5zUntWCf4oSpMNib8FDhSoed6m3QyZdx5hK7iLFkYk3rNxwt8vTA==
 
-"@langchain/core@^1.5.1":
-  version "1.5.1"
-  resolved "https://registry.yarnpkg.com/@langchain/core/-/core-1.5.1.tgz#41133473ab5bb68a3d79f95e4cd4a41abc4cceb9"
-  integrity sha512-vPtTZGYxzpJBDJ4BHkPJZpC4+ceAFl+Fs1YCXy2VQiUsPRvNEJmXIE/sJLza5MroKRltPLMfJ/qIsSPHqUBr1w==
+"@langchain/core@^1.5.2":
+  version "1.5.2"
+  resolved "https://registry.yarnpkg.com/@langchain/core/-/core-1.5.2.tgz#9580a9ea4da8675500b61b4eb465a9b6c7e0750d"
+  integrity sha512-qWVSMSnLu/7VQP0vqGCO+rj62LYONOZw1Yhy7pfN7WTOhyx827FSANvexFYQs64Cq8j2dQg8GiGHcBKpnrrB2w==
   dependencies:
     "@cfworker/json-schema" "^4.1.4"
     "@standard-schema/spec" "^1.1.0"
@@ -930,10 +930,10 @@
     p-queue "^9.0.1"
     p-retry "^7.1.1"
 
-"@langchain/langgraph@^1.7.5":
-  version "1.7.5"
-  resolved "https://registry.yarnpkg.com/@langchain/langgraph/-/langgraph-1.7.5.tgz#c27ac95252ba259b981a7ef040c189708d589b7d"
-  integrity sha512-HeT0O1aOrOIUXLEER5uEvb4HjuYhYOfLKr2vid2HR+NjRVsHnhTfF+wZdzARTBYvWmP83xJx6ItQOPFN3KcfuQ==
+"@langchain/langgraph@^1.7.7":
+  version "1.7.7"
+  resolved "https://registry.yarnpkg.com/@langchain/langgraph/-/langgraph-1.7.7.tgz#97d216caf757a3e13633455e4e91d603aaed1a7f"
+  integrity sha512-Ld4LddzssjOSQ5YCccRpToj220fY5OftDa/NRTgZpcJD+8OC5KN3hcy1E5/oZgO9CemH6SHB1Ni5HQGIeX2m1Q==
   dependencies:
     "@langchain/langgraph-checkpoint" "^1.2.3"
     "@langchain/langgraph-sdk" "~1.17.0"
@@ -4327,10 +4327,10 @@ prettier-linter-helpers@^1.0.1:
   dependencies:
     fast-diff "^1.1.2"
 
-prettier@^3.10.1:
-  version "3.10.1"
-  resolved "https://registry.yarnpkg.com/prettier/-/prettier-3.10.1.tgz#00b1c1872f9650ec22093d5bdafdca0fe6760f77"
-  integrity sha512-70vp3ZUYoPlFbF9uiTdXHUUCGEIp7d4+6p+8DYbkm2jP7x/3i/paXVF6dopSI3zd/CEitrZN1rc4i85xWmmXlg==
+prettier@^3.10.2:
+  version "3.10.2"
+  resolved "https://registry.yarnpkg.com/prettier/-/prettier-3.10.2.tgz#b5cecbafb490b54f749723ca735ee3407a5834c9"
+  integrity sha512-VQGIFOC0JNYLvfT57+Tre9wvgpc1Njx0JcnTDwRD6IFQGPTfPMghvi2A7gSwa/I0emKTK4KpBIN4mWYHyCDNDQ==
 
 pretty-format@30.2.0, pretty-format@^30.0.0:
   version "30.2.0"
