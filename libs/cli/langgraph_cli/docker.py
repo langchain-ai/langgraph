@@ -110,7 +110,7 @@ def check_capabilities(runner) -> DockerCapabilities:
     except (click.exceptions.Exit, json.JSONDecodeError):
         raise click.UsageError("Docker not installed or not running") from None
 
-    if not info["ServerVersion"]:
+    if not isinstance(info, dict) or not info.get("ServerVersion"):
         raise click.UsageError("Docker not running") from None
 
     compose_type: DockerComposeType
