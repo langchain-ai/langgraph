@@ -1,7 +1,7 @@
 import asyncio
 import json
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import partial
@@ -334,7 +334,7 @@ class _AsyncioRunner:
 
 
 @contextmanager
-def _fake_runner() -> Iterator[_AsyncioRunner]:
+def _fake_runner() -> Generator[_AsyncioRunner, None, None]:
     yield _AsyncioRunner()
 
 
@@ -388,7 +388,9 @@ def deploy_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> DeployPro
     uploads: list[tuple[str, str, int, dict[str, str] | None]] = []
 
     @contextmanager
-    def fake_create_archive(config_path: Path, config: dict) -> Iterator[tuple]:
+    def fake_create_archive(
+        config_path: Path, config: dict
+    ) -> Generator[tuple, None, None]:
         timeline.append("create_archive")
         yield ARCHIVE
 
