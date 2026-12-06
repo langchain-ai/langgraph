@@ -4,6 +4,7 @@ import io
 import json
 import os
 import sys
+import uuid
 from unittest.mock import MagicMock
 
 import click
@@ -50,6 +51,7 @@ from langgraph_cli.host_backend import (
     HostBackendClient,
     HostBackendError,
     LangSmithApiClient,
+    _quote_path_param,
 )
 from langgraph_cli.image_reference import ImageReference
 
@@ -1774,3 +1776,114 @@ def test_source_upload_sends_the_headers_the_signed_url_requires(
     )
 
     assert {name.lower(): value for name, value in sent[0].header_items()} == expected
+
+
+class TestHostBackendPathQuoting:
+    @pytest.mark.parametrize(
+        ("raw_id", "expected"),
+        [
+            (
+                "11111111-1111-1111-1111-111111111111",
+                "11111111-1111-1111-1111-111111111111",
+            ),
+            (
+                uuid.UUID("11111111-1111-1111-1111-111111111111"),
+                "11111111-1111-1111-1111-111111111111",
+            ),
+            ("agent.v1", "agent.v1"),
+            (".", "%2E"),
+            ("..", "%2E%2E"),
+            ("../listeners/target", "..%2Flisteners%2Ftarget"),
+            ("a\\b", "a%5Cb"),
+            ("id;p=1?foo=bar#frag", "id%3Bp%3D1%3Ffoo%3Dbar%23frag"),
+            ("%2e%2e", "%252e%252e"),
+            ("dep-café", "dep-caf%C3%A9"),
+        ],
+    )
+    def test_quote_path_param_valid_and_escaped(
+        self, raw_id: str | uuid.UUID, expected: str
+    ) -> None:
+        assert _quote_path_param(raw_id) == expected
+
+    @pytest.mark.parametrize("bad_id", ["", "   ", "id\r\n", "id\x00"])
+    def test_quote_path_param_rejects_blank_and_control_chars(
+        self, bad_id: str
+    ) -> None:
+        with pytest.raises(ValueError):
+            _quote_path_param(bad_id)
+
+    @pytest.mark.parametrize(
+        "bad_type", [None, b"abc", bytearray(b"abc"), True, 123, ["id"]]
+    )
+    def test_quote_path_param_rejects_invalid_types(self, bad_type: object) -> None:
+        with pytest.raises(TypeError):
+            _quote_path_param(bad_type)
+
+    def test_host_backend_client_quotes_all_endpoints(self) -> None:
+        seen: list[tuple[str, str]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append((request.method, str(request.url)))
+            return httpx.Response(200, json={"ok": True})
+
+        client = HostBackendClient(
+            "https://api.host.langchain.com",
+            api_key="test-key",
+            transport=httpx.MockTransport(handler),
+        )
+        client.get_deployment("../listeners/target-id")
+        client.delete_deployment("dep1/../../v1/other?foo=bar")
+        client.get_listener("..")
+        client.get_revision("..", ".")
+        client.get_build_logs("proj/1", "rev?2", {})
+        client.get_deploy_logs("proj/1", {}, "rev#3")
+        client.get_deploy_logs("proj/1", {})
+
+        assert seen == [
+            (
+                "GET",
+                "https://api.host.langchain.com/v2/deployments/..%2Flisteners%2Ftarget-id",
+            ),
+            (
+                "DELETE",
+                "https://api.host.langchain.com/v2/deployments/dep1%2F..%2F..%2Fv1%2Fother%3Ffoo%3Dbar",
+            ),
+            ("GET", "https://api.host.langchain.com/v2/listeners/%2E%2E"),
+            (
+                "GET",
+                "https://api.host.langchain.com/v2/deployments/%2E%2E/revisions/%2E",
+            ),
+            (
+                "POST",
+                "https://api.host.langchain.com/v1/projects/proj%2F1/revisions/rev%3F2/build_logs",
+            ),
+            (
+                "POST",
+                "https://api.host.langchain.com/v1/projects/proj%2F1/revisions/rev%233/deploy_logs",
+            ),
+            (
+                "POST",
+                "https://api.host.langchain.com/v1/projects/proj%2F1/deploy_logs",
+            ),
+        ]
+
+    @pytest.mark.parametrize(
+        "bad_path",
+        [
+            "/v2/deployments/../listeners/x",
+            "/v2/deployments/.",
+            "/v2/deployments/id?force=1",
+            "/v2/deployments/id#frag",
+            "/v2/deployments/a\\b",
+        ],
+    )
+    def test_request_path_guard_rejects_unencoded_traversal(
+        self, bad_path: str
+    ) -> None:
+        client = HostBackendClient(
+            "https://api.host.langchain.com",
+            api_key="test-key",
+            transport=httpx.MockTransport(lambda _: httpx.Response(200, json={})),
+        )
+        with pytest.raises(ValueError):
+            client._request("GET", bad_path)
