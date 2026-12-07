@@ -13,6 +13,7 @@ from typing_extensions import TypedDict
 
 from langgraph.constants import END, START
 from langgraph.graph import StateGraph
+from langgraph.pregel._executor import AsyncBackgroundExecutor
 from langgraph.stream import (
     StreamChannel,
     StreamTransformer,
@@ -599,6 +600,86 @@ class TestStreamV2Async:
         async with run:
             _ = await anext(aiter(run.values))
         assert run._exhausted is True
+
+    @pytest.mark.parametrize("with_msg", [False, True])
+    async def test_external_cancel_forwards_message_to_node(
+        self, with_msg: bool
+    ) -> None:
+        class Marker:
+            pass
+
+        marker = Marker()
+        started = asyncio.Event()
+        seen: list[asyncio.CancelledError] = []
+
+        class S(TypedDict):
+            value: str
+
+        async def slow(state: S) -> dict:
+            started.set()
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError as e:
+                seen.append(e)
+                raise
+            return {"value": "done"}
+
+        graph = StateGraph(S).add_node("slow", slow).set_entry_point("slow").compile()
+        run = await graph.astream_events({"value": "x"}, version="v3")
+
+        async def consume() -> None:
+            async for _ in run.values:
+                pass
+
+        task = asyncio.ensure_future(consume())
+        await started.wait()
+        if with_msg:
+            task.cancel(msg=marker)
+        else:
+            task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert len(seen) == 1
+        if with_msg:
+            assert seen[0].args == (marker,)
+        else:
+            # A bare cancel carries no user message (the executor's own
+            # sentinel may be present instead).
+            assert not any(isinstance(a, Marker) for a in seen[0].args)
+
+    async def test_multi_argument_cancel_preserves_cleanup(self) -> None:
+        args = ("stop", "details")
+        started = asyncio.Event()
+        seen: list[tuple[Any, ...]] = []
+        tasks: list[asyncio.Future] = []
+
+        async def node() -> None:
+            started.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError as exc:
+                seen.append(exc.args)
+                raise
+
+        async def parts() -> Any:
+            async with AsyncBackgroundExecutor({}) as submit:
+                tasks.append(submit(node, __cancel_on_exit__=True))
+                await started.wait()
+                raise asyncio.CancelledError(*args)
+            yield {}
+
+        run = AsyncGraphRunStream(parts(), StreamMux(factories=[], is_async=True))
+        try:
+            with pytest.raises(asyncio.CancelledError) as exc:
+                await anext(aiter(run))
+            assert exc.value.args == args
+            assert seen == [(args[0],)]
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await task
 
     async def test_abort_cancels_running_subgraph(self) -> None:
         class CountState(TypedDict):

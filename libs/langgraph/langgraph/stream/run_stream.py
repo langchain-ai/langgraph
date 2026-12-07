@@ -499,14 +499,15 @@ class AsyncGraphRunStream:
                 self._anext_task = asyncio.ensure_future(self._graph_aiter.__anext__())
                 try:
                     part = await self._anext_task
-                except asyncio.CancelledError:
+                except asyncio.CancelledError as exc:
                     if self._aborting:
                         # Abort-initiated cancel: stop gracefully.
                         self._exhausted = True
                         return False
                     # Genuine external cancel of this task: also stop the
-                    # in-flight pull, then propagate.
-                    self._anext_task.cancel()
+                    # in-flight pull, then propagate. Forward the cancel
+                    # message so nodes and tracers can tell why it was cancelled.
+                    self._anext_task.cancel(exc.args[0] if exc.args else None)
                     raise
                 finally:
                     self._anext_task = None
