@@ -33,6 +33,7 @@ from langgraph.pregel._messages import (
 from langgraph.pregel._messages import (
     input_message_id as input_message_id,
 )
+from langgraph.pregel._messages import is_auto_id
 from langgraph.warnings import LangGraphDeprecatedSinceV10
 
 __all__ = (
@@ -205,8 +206,14 @@ def add_messages(
     for m in left:
         if m.id is None:
             m.id = str(uuid.uuid4())
+    left_ids = {m.id for m in left}
     for idx, m in enumerate(right):
-        if m.id is None:
+        # An auto id that names no message here is langchain-core's default, not a target.
+        if m.id is None or (
+            is_auto_id(m.id)
+            and not isinstance(m, RemoveMessage)
+            and m.id not in left_ids
+        ):
             m.id = str(uuid.uuid4())
         if isinstance(m, RemoveMessage) and m.id == REMOVE_ALL_MESSAGES:
             remove_all_idx = idx
@@ -362,7 +369,7 @@ def push_message(
     config = get_config()
     message = next(x for x in convert_to_messages([message]))
 
-    if message.id is None:
+    if message.id is None or is_auto_id(message.id):
         raise ValueError("Message ID is required")
 
     if isinstance(config["callbacks"], BaseCallbackManager):

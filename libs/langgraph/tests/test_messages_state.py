@@ -1,5 +1,5 @@
 from typing import Annotated
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import langchain_core
 import pytest
@@ -62,11 +62,25 @@ def test_update_existing_message():
 
 
 def test_missing_ids():
-    left = [HumanMessage(content="Hello")]
-    right = [AIMessage(content="Hi there!")]
+    left = [HumanMessage(content="Hello", id=None)]
+    right = [AIMessage(content="Hi there!", id=None)]
     result = add_messages(left, right)
     assert len(result) == 2
     assert all(isinstance(m.id, str) and UUID(m.id, version=4) for m in result)
+
+
+def test_auto_ids_get_uuids_unless_they_name_a_message():
+    saved = HumanMessage("saved", id=f"lc_{uuid4()}")
+    new = AIMessage("new", id=f"lc_{uuid4()}")
+
+    result = add_messages([saved], [new, HumanMessage("edited", id=saved.id)])
+
+    assert [(m.content, m.id) for m in result] == [
+        ("edited", saved.id),
+        ("new", new.id),
+    ]
+    assert UUID(new.id, version=4)
+    assert add_messages([saved], [RemoveMessage(id=saved.id)]) == []
 
 
 def test_duplicates_in_input():
@@ -385,7 +399,9 @@ def test_push_messages_in_graph():
 
     def chat(_: MessagesState) -> MessagesState:
         with pytest.raises(ValueError, match="Message ID is required"):
-            push_message(AIMessage(content="No ID"))
+            push_message(AIMessage(content="No ID", id=None))
+        with pytest.raises(ValueError, match="Message ID is required"):
+            push_message(AIMessage(content="Auto ID", id=f"lc_{uuid4()}"))
 
         push_message(AIMessage(content="First", id="1"))
         push_message(HumanMessage(content="Second", id="2"))

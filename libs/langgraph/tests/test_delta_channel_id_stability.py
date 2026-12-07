@@ -13,7 +13,13 @@ from dataclasses import dataclass, field
 from typing import Annotated, Any
 
 import pytest
-from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, SystemMessage
+from langchain_core.messages import (
+    AIMessage,
+    AnyMessage,
+    HumanMessage,
+    RemoveMessage,
+    SystemMessage,
+)
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.memory import InMemorySaver
 from pydantic import BaseModel
@@ -790,6 +796,8 @@ async def test_an_async_run_keeps_the_message_ids_it_saves(
 
 
 RUN_ID = uuid.UUID("0190c5d2-7f3a-7c11-8a5e-2b9d4e6f1a03")
+AUTO_ID = "lc_4f0e7f5e-2b1c-4d8a-9e3f-6a7b8c9d0e1f"
+"""An id langchain-core >= 1.9 gives a message by default."""
 
 
 def _input_id(key: str, index: int) -> str:
@@ -823,6 +831,11 @@ def _run_config(**configurable: Any) -> dict:
         pytest.param(lambda: ("user", "hello"), id="pair"),
         pytest.param(lambda: [["user", "hello"]], id="JSON pair"),
         pytest.param(lambda: HumanMessage("hello"), id="message"),
+        pytest.param(lambda: HumanMessage("hello", id=AUTO_ID), id="auto id"),
+        pytest.param(
+            lambda: {"role": "user", "content": "hello", "id": AUTO_ID},
+            id="dict, auto id",
+        ),
     ],
 )
 def test_an_input_message_gets_an_id_from_the_run_id(channel: Any, input: Any) -> None:
@@ -1016,3 +1029,53 @@ def test_a_graph_a_node_invokes_does_not_get_the_callers_input_ids(
 
     assert out["messages"][0].id == _input_id("messages", 0)
     assert child_ids[0] not in (None, _input_id("messages", 0))
+
+
+@pytest.mark.parametrize("channel", MESSAGES_CHANNELS)
+def test_a_node_message_with_an_auto_id_streams_and_saves_one_uuid(
+    channel: Any,
+) -> None:
+    graph = _build_graph(
+        InMemorySaver(),
+        channel=channel(),
+        write=lambda: [AIMessage("reply", id=f"lc_{uuid.uuid4()}")],
+    )
+    config = {"configurable": {"thread_id": "t"}}
+
+    streamed = [
+        chunk[0].id
+        for mode, chunk in graph.stream(
+            {"messages": []}, config, stream_mode=["messages", "values"]
+        )
+        if mode == "messages"
+    ]
+
+    (saved,) = graph.get_state(config).values["messages"]
+    assert uuid.UUID(saved.id, version=4)
+    assert streamed == [saved.id]
+
+
+@pytest.mark.parametrize("channel", MESSAGES_CHANNELS)
+def test_a_saved_auto_id_still_names_its_message(channel: Any) -> None:
+    saver = InMemorySaver()
+    config = {"configurable": {"thread_id": "t"}}
+    kept = HumanMessage("keep", id=f"lc_{uuid.uuid4()}")
+    dropped = HumanMessage("drop", id=f"lc_{uuid.uuid4()}")
+    # A plain channel saves the auto ids, like a thread saved before they were replaced.
+    _build_graph(saver, channel=LastValue(list), write=lambda: [kept, dropped]).invoke(
+        {"messages": []}, config
+    )
+
+    graph = _build_graph(
+        saver,
+        channel=channel(),
+        write=lambda: [
+            HumanMessage("edited", id=kept.id),
+            RemoveMessage(id=dropped.id),
+        ],
+    )
+    graph.invoke({"messages": []}, config)
+
+    assert [(m.content, m.id) for m in graph.get_state(config).values["messages"]] == [
+        ("edited", kept.id)
+    ]

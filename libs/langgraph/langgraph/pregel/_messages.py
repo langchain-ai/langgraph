@@ -26,7 +26,14 @@ from typing import (
 from uuid import UUID, uuid4
 
 from langchain_core.callbacks import BaseCallbackHandler
-from langchain_core.messages import AnyMessage, BaseMessage, RemoveMessage, ToolMessage
+from langchain_core.messages import (
+    LC_AUTO_PREFIX,
+    LC_ID_PREFIX,
+    AnyMessage,
+    BaseMessage,
+    RemoveMessage,
+    ToolMessage,
+)
 from langchain_core.messages.utils import convert_to_messages
 from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, LLMResult
 from pydantic import BaseModel
@@ -147,7 +154,7 @@ class StreamMessagesHandler(BaseCallbackHandler, _StreamingCallbackHandler):
         if dedupe and message.id in self.seen:
             return
         else:
-            if message.id is None:
+            if message.id is None or is_auto_id(message.id):
                 message.id = str(uuid4())
             self.seen.add(message.id)
             self.stream((meta[0], "messages", (message, meta[1])))
@@ -563,7 +570,7 @@ class StreamMessagesHandlerV2(StreamMessagesHandler, _V2StreamingCallbackHandler
                 gen = response.generations[0][0]
                 if isinstance(gen, ChatGeneration):
                     if run_id in self._streamed_run_ids:
-                        if gen.message.id is None:
+                        if gen.message.id is None or is_auto_id(gen.message.id):
                             gen.message.id = str(uuid4())
                         self.seen.add(gen.message.id)
                     else:
@@ -776,8 +783,9 @@ def ensure_message_ids(
         if ch == START:
             new_value = _input_with_message_ids(channels, value, run_id, saved)
         else:
+            known = _known_ids(saved.get(ch))
             new_value = _channel_value_with_message_ids(
-                channels.get(ch), value, _input_ids(run_id, ch, saved)
+                channels.get(ch), value, _input_ids(run_id, ch, known), known
             )
         if new_value is not value:
             cast(MutableSequence[tuple[str, object]], writes)[i] = (ch, new_value)
@@ -785,6 +793,33 @@ def ensure_message_ids(
 
 InputIds = Callable[[int], str]
 """The id of the input message at an index, for one channel."""
+
+KnownIds = Callable[[], frozenset[str]]
+"""The message ids saved in one channel, read on first call."""
+
+
+def is_auto_id(id: object) -> bool:
+    """Whether `id` is an `lc_<uuid>` id langchain-core gave a message by default.
+
+    A model reply's `lc_run-` id is not one: it names the run that made it.
+    """
+    return (
+        isinstance(id, str)
+        and id.startswith(LC_AUTO_PREFIX)
+        and not id.startswith(LC_ID_PREFIX)
+    )
+
+
+def _known_ids(channel: BaseChannel | None) -> KnownIds:
+    ids: frozenset[str] | None = None
+
+    def known() -> frozenset[str]:
+        nonlocal ids
+        if ids is None:
+            ids = _saved_message_ids(channel)
+        return ids
+
+    return known
 
 
 def _as_uuid(run_id: str | UUID | None) -> UUID | None:
@@ -798,19 +833,13 @@ def _as_uuid(run_id: str | UUID | None) -> UUID | None:
     return None
 
 
-def _input_ids(
-    run_id: UUID | None, key: str, saved: Mapping[str, BaseChannel]
-) -> InputIds | None:
+def _input_ids(run_id: UUID | None, key: str, known: KnownIds) -> InputIds | None:
     if run_id is None:
         return None
-    taken: frozenset[str] | None = None
 
     def input_id(index: int) -> str:
-        nonlocal taken
         id = input_message_id(run_id, key, index)
-        if taken is None:
-            taken = _saved_message_ids(saved.get(key))
-        if id not in taken:
+        if id not in known():
             return id
         logger.warning(
             "Run %s reuses an earlier run's id: the input message at %s[%d] "
@@ -844,14 +873,17 @@ def _dict_id(item: object) -> object:
 
 
 def _channel_value_with_message_ids(
-    spec: object, value: object, input_ids: InputIds | None = None
+    spec: object,
+    value: object,
+    input_ids: InputIds | None = None,
+    known: KnownIds | None = None,
 ) -> object:
     if isinstance(spec, DeltaChannel):
         if spec.reducer is _messages_delta_reducer:
-            return _delta_messages_ids(value, input_ids)
-        return _delta_ids(value, input_ids)
+            return _delta_messages_ids(value, input_ids, known)
+        return _delta_ids(value, input_ids, known)
     if isinstance(spec, BinaryOperatorAggregate) and _is_add_messages(spec.operator):
-        return _add_messages_ids(value, input_ids)
+        return _add_messages_ids(value, input_ids, known)
     return value
 
 
@@ -862,19 +894,18 @@ def _input_with_message_ids(
     saved: Mapping[str, BaseChannel],
 ) -> object:
     if ROOT in channels:
+        known = _known_ids(saved.get(ROOT))
         return _channel_value_with_message_ids(
-            channels[ROOT], value, _input_ids(run_id, ROOT, saved)
+            channels[ROOT], value, _input_ids(run_id, ROOT, known), known
         )
-    changed = {
-        name: new
-        for name, old in _state_items(value)
-        if (
-            new := _channel_value_with_message_ids(
-                channels.get(name), old, _input_ids(run_id, name, saved)
-            )
+    changed = {}
+    for name, old in _state_items(value):
+        known = _known_ids(saved.get(name))
+        new = _channel_value_with_message_ids(
+            channels.get(name), old, _input_ids(run_id, name, known), known
         )
-        is not old
-    }
+        if new is not old:
+            changed[name] = new
     if not changed:
         return value
     if isinstance(value, dict):
@@ -903,10 +934,12 @@ def _is_add_messages(operator: object) -> bool:
     return operator is add_messages
 
 
-def _add_messages_ids(value: object, input_ids: InputIds | None) -> object:
+def _add_messages_ids(
+    value: object, input_ids: InputIds | None, known: KnownIds | None = None
+) -> object:
     is_overwrite, items = _unwrap(value)
     # The reducer keys an empty id like any other; an input id replaces it.
-    step = partial(_add_messages_item, keep_empty=input_ids is None)
+    step = partial(_add_messages_item, keep_empty=input_ids is None, known=known)
     if _is_many(items, is_overwrite):
         new = _map_messages(items, step, input_ids)
     else:
@@ -914,31 +947,37 @@ def _add_messages_ids(value: object, input_ids: InputIds | None) -> object:
     return _rewrap(value, is_overwrite, items, new)
 
 
-def _delta_messages_ids(value: object, input_ids: InputIds | None) -> object:
+def _delta_messages_ids(
+    value: object, input_ids: InputIds | None, known: KnownIds | None = None
+) -> object:
     is_overwrite, items = _unwrap(value)
     if not _is_many(items, is_overwrite):
-        new = _message(items, _id_at(input_ids, 0))
+        new = _message(items, _id_at(input_ids, 0), known=known)
         if is_overwrite and isinstance(new, BaseMessage):
             new = [new]
     elif is_overwrite:
-        new = _map_messages(items, _message, input_ids)
+        new = _map_messages(items, partial(_message, known=known), input_ids)
     else:
-        new = _map_messages(items, _delta_messages_list_item, input_ids)
+        new = _map_messages(
+            items, partial(_delta_messages_list_item, known=known), input_ids
+        )
     return _rewrap(value, is_overwrite, items, new)
 
 
-def _delta_ids(value: object, input_ids: InputIds | None) -> object:
+def _delta_ids(
+    value: object, input_ids: InputIds | None, known: KnownIds | None = None
+) -> object:
     """Other DeltaChannels may hold other data, so less is converted."""
     is_overwrite, items = _unwrap(value)
     if is_overwrite:
         if _is_many(items, is_overwrite):
-            new = _map_messages(items, _stamped, input_ids)
+            new = _map_messages(items, partial(_stamped, known=known), input_ids)
         else:
-            new = _stamped(items, _id_at(input_ids, 0))
+            new = _stamped(items, _id_at(input_ids, 0), known=known)
     elif isinstance(items, list):
-        new = _map_messages(items, _delta_list_item, input_ids)
+        new = _map_messages(items, partial(_delta_list_item, known=known), input_ids)
     else:
-        new = _dict_with_id(items, _id_at(input_ids, 0))
+        new = _dict_with_id(items, _id_at(input_ids, 0), known=known)
     return _rewrap(value, is_overwrite, items, new)
 
 
@@ -995,14 +1034,32 @@ def _id_at(input_ids: InputIds | None, index: int) -> Callable[[], str]:
     return _new_id if input_ids is None else partial(input_ids, index)
 
 
-def _needs_id(id: object, *, keep_empty: bool) -> bool:
-    return id is None or (not keep_empty and not id)
+def _needs_id(
+    id: object,
+    *,
+    keep_empty: bool,
+    known: KnownIds | None = None,
+    is_target: bool = False,
+) -> bool:
+    if id is None or (not keep_empty and not id):
+        return True
+    # A removal's id names its target, and so does an auto id already saved.
+    return not is_target and is_auto_id(id) and (known is None or id not in known())
 
 
 def _stamped(
-    item: T, new_id: Callable[[], str] = _new_id, *, keep_empty: bool = False
+    item: T,
+    new_id: Callable[[], str] = _new_id,
+    *,
+    keep_empty: bool = False,
+    known: KnownIds | None = None,
 ) -> T:
-    if isinstance(item, BaseMessage) and _needs_id(item.id, keep_empty=keep_empty):
+    if isinstance(item, BaseMessage) and _needs_id(
+        item.id,
+        keep_empty=keep_empty,
+        known=known,
+        is_target=isinstance(item, RemoveMessage),
+    ):
         item.id = new_id()
     return item
 
@@ -1013,11 +1070,15 @@ def _dict_with_id(
     *,
     keep_empty: bool = False,
     messages_channel: bool = False,
+    known: KnownIds | None = None,
 ) -> object:
     if not isinstance(item, dict):
-        return _stamped(item, new_id, keep_empty=keep_empty)
+        return _stamped(item, new_id, keep_empty=keep_empty, known=known)
     if _is_message_dict(item, messages_channel=messages_channel) and _needs_id(
-        item.get("id"), keep_empty=keep_empty
+        item.get("id"),
+        keep_empty=keep_empty,
+        known=known,
+        is_target=item.get("type") == "remove",
     ):
         return {**item, "id": new_id()}
     return item
@@ -1029,6 +1090,7 @@ def _message(
     *,
     strict: bool = False,
     keep_empty: bool = False,
+    known: KnownIds | None = None,
 ) -> object:
     if not isinstance(item, BaseMessage):
         try:
@@ -1037,7 +1099,7 @@ def _message(
             if strict:
                 raise
             return item
-    return _stamped(item, new_id, keep_empty=keep_empty)
+    return _stamped(item, new_id, keep_empty=keep_empty, known=known)
 
 
 def _is_list_message_dict(
@@ -1049,20 +1111,30 @@ def _is_list_message_dict(
     )
 
 
-def _delta_messages_list_item(item: object, new_id: Callable[[], str]) -> object:
+def _delta_messages_list_item(
+    item: object, new_id: Callable[[], str], *, known: KnownIds | None = None
+) -> object:
     strict = _is_list_message_dict(item, messages_channel=True)
-    return _message(item, new_id, strict=strict)
+    return _message(item, new_id, strict=strict, known=known)
 
 
-def _delta_list_item(item: object, new_id: Callable[[], str]) -> object:
+def _delta_list_item(
+    item: object, new_id: Callable[[], str], *, known: KnownIds | None = None
+) -> object:
     if _is_list_message_dict(item):
-        return _message(item, new_id, strict=True)
-    return _dict_with_id(item, new_id)
+        return _message(item, new_id, strict=True, known=known)
+    return _dict_with_id(item, new_id, known=known)
 
 
 def _add_messages_item(
-    item: object, new_id: Callable[[], str], *, keep_empty: bool
+    item: object,
+    new_id: Callable[[], str],
+    *,
+    keep_empty: bool,
+    known: KnownIds | None = None,
 ) -> object:
     if isinstance(item, dict):
-        return _dict_with_id(item, new_id, keep_empty=keep_empty, messages_channel=True)
-    return _message(item, new_id, keep_empty=keep_empty)
+        return _dict_with_id(
+            item, new_id, keep_empty=keep_empty, messages_channel=True, known=known
+        )
+    return _message(item, new_id, keep_empty=keep_empty, known=known)

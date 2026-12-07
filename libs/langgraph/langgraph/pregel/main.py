@@ -4319,7 +4319,7 @@ def _store_or_fork_delta_writes(
     loop's `put_writes` does, so pass the writes the update then applies.
     """
     for _, task_writes, _ in writes:
-        ensure_message_ids(channels, task_writes)
+        ensure_message_ids(channels, task_writes, saved=channels)
     if saved is None:
         return
     if is_first and checkpoint_superseded(checkpointer, config, saved):
@@ -4353,7 +4353,7 @@ async def _astore_or_fork_delta_writes(
 ) -> None:
     """Async `_store_or_fork_delta_writes`."""
     for _, task_writes, _ in writes:
-        ensure_message_ids(channels, task_writes)
+        ensure_message_ids(channels, task_writes, saved=channels)
     if saved is None:
         return
     if is_first and await acheckpoint_superseded(checkpointer, config, saved):

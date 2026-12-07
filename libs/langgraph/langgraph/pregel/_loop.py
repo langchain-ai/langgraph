@@ -493,7 +493,7 @@ class PregelLoop:
             writes = list({w[0]: w for w in writes}.values())
         # Before the writes are saved, kept in `checkpoint_pending_writes` or
         # applied, so all of them hold the same message ids.
-        ensure_message_ids(self.specs, writes)
+        ensure_message_ids(self.specs, writes, saved=self.channels)
         if task_id == NULL_TASK_ID:
             # writes for the null task are accumulated
             self.checkpoint_pending_writes = [
@@ -1098,7 +1098,7 @@ class PregelLoop:
             for tid, ws in writes.items():
                 if forks:
                     # These skip `put_writes`, which gives messages their ids.
-                    ensure_message_ids(self.specs, ws)
+                    ensure_message_ids(self.specs, ws, saved=self.channels)
                     carried.extend((tid, c, v) for c, v in ws)
                 else:
                     self.put_writes(tid, ws)
