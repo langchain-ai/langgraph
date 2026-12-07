@@ -884,6 +884,9 @@ def _msgpack_ext_hook_to_json(code: int, data: bytes) -> Any:
             return arr.reshape(shape, order=order).tolist()
         except Exception:
             return
+    elif code == EXT_TRANSCRIPT_REF:
+        transcript_id, head = ormsgpack.unpackb(data)
+        return {"transcript_id": transcript_id, "head": head}
 
 
 class InvalidModuleError(Exception):

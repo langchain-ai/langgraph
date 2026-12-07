@@ -9,7 +9,7 @@ compares values, or expects `"invalid"`, and `expect_later` compares
 `has_later_entries`, and `expect_message_ids` compares each entry's
 `message_id`. `ns` is the checkpoint namespace, default `""`. A write's `base` is the
 head it appends after; with `"carried": true` its channel is left out of
-`new_versions`. An entry `{"seq": n, "text": s}` has `value = s` and `message_id`
+`new_versions` and keeps the version it has in checkpoint `from`. An entry `{"seq": n, "text": s}` has `value = s` and `message_id`
 from `"message_id"` (default `s`).
 """
 
@@ -43,6 +43,7 @@ CASES: list[dict[str, Any]] = json.loads(
 
 async def _run_case(saver: BaseCheckpointSaver, case: dict[str, Any]) -> None:
     names: dict[tuple[str, str], str] = {}
+    versions: dict[str, dict[str, int]] = {}
 
     def ident(kind: str, name: str) -> str:
         if (kind, name) not in names:
@@ -83,10 +84,20 @@ async def _run_case(saver: BaseCheckpointSaver, case: dict[str, Any]) -> None:
                 for w in put["writes"]
             ]
             values = {f"messages{n or ''}": w for n, w in enumerate(writes)}
+            parent_versions = versions.get(put.get("from", ""), {})
+            new_versions = {
+                k: i + 1
+                for k, w in zip(values, put["writes"], strict=True)
+                if not w.get("carried")
+            }
+            channel_versions = {
+                k: new_versions.get(k, parent_versions.get(k, i + 1)) for k in values
+            }
+            versions[put["checkpoint"]] = channel_versions
             checkpoint = generate_checkpoint(
                 checkpoint_id=ident("checkpoint", put["checkpoint"]),
                 channel_values=values,
-                channel_versions={k: i + 1 for k in values},
+                channel_versions=channel_versions,
             )
             outcome = None
             try:
@@ -94,11 +105,7 @@ async def _run_case(saver: BaseCheckpointSaver, case: dict[str, Any]) -> None:
                     config(put["thread"], put.get("ns", ""), put.get("from")),
                     checkpoint,
                     generate_metadata(step=i),
-                    {
-                        k: i + 1
-                        for k, w in zip(values, put["writes"], strict=True)
-                        if not w.get("carried")
-                    },
+                    new_versions,
                 )
             except TranscriptConflictError:
                 outcome = "conflict"

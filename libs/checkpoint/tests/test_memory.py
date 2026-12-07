@@ -18,6 +18,7 @@ from langgraph.checkpoint.memory import InMemorySaver, PersistentDict
 from langgraph.checkpoint.serde.encrypted import EncryptedSerializer
 from langgraph.checkpoint.serde.jsonplus import (
     JsonPlusSerializer,
+    _msgpack_ext_hook_to_json,
     _warned_blocked_types,
     _warned_unregistered_types,
 )
@@ -810,6 +811,10 @@ def test_transcript_ref_round_trips() -> None:
     ref = _TranscriptRef("T", 2)
     assert serde.loads_typed(serde.dumps_typed(ref)) == ref
     assert serde.loads_typed(serde.dumps_typed({"messages": ref})) == {"messages": ref}
+    as_json = JsonPlusSerializer(__unpack_ext_hook__=_msgpack_ext_hook_to_json)
+    assert as_json.loads_typed(serde.dumps_typed({"messages": ref})) == {
+        "messages": {"transcript_id": "T", "head": 2}
+    }
 
 
 @pytest.mark.parametrize("nested", [False, True])
