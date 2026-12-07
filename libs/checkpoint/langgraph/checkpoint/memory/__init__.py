@@ -324,6 +324,11 @@ class InMemorySaver(
                         raise ValueError(
                             f"transcript {tid}: no stored parent entry at fork_seq {given[1]}"
                         )
+                    if parent_heads.get(given[0], -1) < given[1]:
+                        raise ValueError(
+                            f"transcript {tid}: the parent checkpoint does not point at "
+                            f"{given[0]} through fork_seq {given[1]}"
+                        )
                 fork = given
                 if w.base != (given[1] if given else 0):
                     raise ValueError(

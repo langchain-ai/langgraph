@@ -74,7 +74,8 @@ class _TranscriptWrite(NamedTuple):
     - `parent_transcript_id` and `fork_seq` are set together, on the write that
       creates a fork. Later writes may omit them; if given, they must match. The
       parent must already be stored, before this put, in the same thread and
-      namespace with entries through `fork_seq`.
+      namespace, and the parent checkpoint must point at it with a head of at
+      least `fork_seq`, so a fork shares only entries its history holds.
     - Only a channel in `new_versions` may carry entries, and one put writes each
       transcript at most once.
     - A pointer on a channel not in `new_versions` carries a stored value

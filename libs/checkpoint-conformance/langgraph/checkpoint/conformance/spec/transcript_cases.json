@@ -256,6 +256,16 @@
     ]
   },
   {
+    "name": "fork_past_parent_checkpoint_head_is_invalid",
+    "steps": [
+      {"put": {"thread": "t", "checkpoint": "c1", "writes": [{"transcript": "T", "base": 0, "entries": [{"seq": 1, "text": "a"}], "head": 1}]}},
+      {"put": {"thread": "t", "checkpoint": "c2", "writes": [{"transcript": "T", "base": 1, "entries": [{"seq": 2, "text": "lost"}], "head": 2}], "from": "c1"}},
+      {"put": {"thread": "t", "checkpoint": "c3", "writes": [{"transcript": "T2", "parent": "T", "fork_seq": 2, "base": 2, "entries": [{"seq": 3, "text": "x"}], "head": 3}], "from": "c1"}, "expect": "invalid"},
+      {"put": {"thread": "t", "checkpoint": "c4", "writes": [{"transcript": "T3", "parent": "T", "fork_seq": 1, "base": 1, "entries": [{"seq": 2, "text": "x"}], "head": 2}], "from": "c1"}},
+      {"read": {"thread": "t", "transcript": "T3", "head": 2}, "expect": ["a", "x"]}
+    ]
+  },
+  {
     "name": "fork_seq_without_parent_is_invalid",
     "steps": [
       {"put": {"thread": "t", "checkpoint": "c1", "writes": [{"transcript": "T", "fork_seq": 0, "base": 0, "entries": [{"seq": 1, "text": "a"}], "head": 1}]}, "expect": "invalid"}
