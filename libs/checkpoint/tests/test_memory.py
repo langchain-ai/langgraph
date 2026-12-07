@@ -817,8 +817,12 @@ def test_transcript_ref_round_trips() -> None:
     }
 
 
+@pytest.mark.parametrize("pickle_fallback", [False, True])
 @pytest.mark.parametrize("nested", [False, True])
-def test_transcript_write_is_not_serializable(nested: bool) -> None:
+def test_transcript_write_is_not_serializable(
+    nested: bool, pickle_fallback: bool
+) -> None:
     write = _TranscriptWrite("T", 0, 1, [_TranscriptEntry(1, "m1", "a")])
-    with pytest.raises(TypeError):
-        JsonPlusSerializer().dumps_typed({"messages": write} if nested else write)
+    serde = JsonPlusSerializer(pickle_fallback=pickle_fallback)
+    with pytest.raises(TypeError, match="does not store transcripts"):
+        serde.dumps_typed({"messages": write} if nested else write)

@@ -292,6 +292,9 @@ class JsonPlusSerializer(SerializerProtocol):
             try:
                 return "msgpack", _msgpack_enc(obj)
             except ormsgpack.MsgpackEncodeError as exc:
+                # ormsgpack drops the message raised in `_msgpack_default`
+                if "_TranscriptWrite" in str(exc):
+                    raise TypeError(_TRANSCRIPT_UNSUPPORTED) from exc
                 if self.pickle_fallback:
                     return "pickle", pickle.dumps(obj)
                 raise exc
