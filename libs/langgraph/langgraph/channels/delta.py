@@ -10,7 +10,12 @@ from langgraph.checkpoint.serde.types import _DeltaSnapshot
 
 from langgraph._internal._typing import MISSING
 from langgraph.channels.base import BaseChannel, Value
-from langgraph.channels.binop import _get_overwrite, _operators_equal, _strip_extras
+from langgraph.channels.binop import (
+    _get_overwrite,
+    _IndexedMessageCache,
+    _operators_equal,
+    _strip_extras,
+)
 from langgraph.errors import (
     EmptyChannelError,
     ErrorCode,
@@ -62,7 +67,7 @@ class DeltaChannel(Generic[Value], BaseChannel[Any, Any, Any]):
             blob (default `100`). Must be a positive int.
     """
 
-    __slots__ = ("value", "reducer", "snapshot_frequency")
+    __slots__ = ("value", "reducer", "snapshot_frequency", "_indexed_ops", "_idx")
     value: Value | Any
 
     def __init__(
@@ -81,6 +86,12 @@ class DeltaChannel(Generic[Value], BaseChannel[Any, Any, Any]):
         super().__init__(typ)
         self.reducer = reducer
         self.snapshot_frequency = snapshot_frequency
+        self._indexed_ops: Any = getattr(
+            reducer, "_langgraph_indexed_delta_reducer", None
+        )
+        self._idx: _IndexedMessageCache | None = (
+            _IndexedMessageCache() if self._indexed_ops is not None else None
+        )
         typ = _strip_extras(typ)
         if typ in (collections.abc.Sequence, collections.abc.MutableSequence):
             typ = list
@@ -112,6 +123,8 @@ class DeltaChannel(Generic[Value], BaseChannel[Any, Any, Any]):
         )
         new.key = self.key
         new.value = self.value if self.value is MISSING else _copy.copy(self.value)
+        if self._idx is not None and self.value is self._idx.tracked_list:
+            new._idx = self._idx.fork(new.value)
         return new
 
     def from_checkpoint(self, checkpoint: Any) -> Self:
@@ -153,6 +166,20 @@ class DeltaChannel(Generic[Value], BaseChannel[Any, Any, Any]):
                 base = _copy.copy(ow_value) if ow_value is not None else self.typ()
                 start = i + 1
         remaining = values[start:]
+        if self._idx is not None:
+            if not remaining:
+                self.value = base
+                self._idx.invalidate()
+                return
+            cold_step = self._indexed_ops[0]
+            try:
+                result, index = cold_step(base, remaining)
+            except Exception:
+                self._idx.invalidate()
+                raise
+            self.value = result
+            self._idx.store(result, index)
+            return
         self.value = self.reducer(base, remaining) if remaining else base
 
     def update(self, values: Sequence[Any]) -> bool:
@@ -176,10 +203,41 @@ class DeltaChannel(Generic[Value], BaseChannel[Any, Any, Any]):
                 if overwrite_value is not None
                 else self.typ()
             )
+            if self._idx is not None:
+                self._idx.invalidate()
             return True
         base = self.typ() if self.value is MISSING else self.value
-        self.value = self.reducer(base, list(values))
+        if self._idx is not None:
+            self.value = self._update_indexed(base, values)
+        else:
+            self.value = self.reducer(base, list(values))
         return True
+
+    def _update_indexed(self, base: Any, values: Sequence[Any]) -> Any:
+        cache = self._idx
+        assert cache is not None
+        cold_step, warm_step, readonly_step = self._indexed_ops
+        try:
+            if cache.is_valid(base):
+                if cache.is_copy:
+                    readonly_res = readonly_step(base, values, cache.index)
+                    if readonly_res is not None:
+                        cache.invalidate()
+                        return readonly_res
+                working = list(base) if cache.snapshot_shared else cache.snapshot
+                assert cache.index is not None
+                index = cache.index.copy() if cache.index_shared else cache.index
+                warm_res = warm_step(working, values, index)
+                if warm_res is not None:
+                    result, new_index = warm_res
+                    cache.store(result, new_index)
+                    return result
+            result, new_index = cold_step(base, values)
+            cache.store(result, new_index)
+            return result
+        except Exception:
+            cache.invalidate()
+            raise
 
     def get(self) -> Any:
         if self.value is MISSING:
