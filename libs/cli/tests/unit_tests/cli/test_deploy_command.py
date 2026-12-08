@@ -2039,6 +2039,67 @@ def test_byoc_without_cli_builds_still_deploys_an_external_image(
 
 
 @pytest.mark.parametrize(
+    ("type_args", "source_config"),
+    [
+        pytest.param([], {"resource_spec": {}}, id="unset_keeps_resource_spec_sizing"),
+        pytest.param(["--agent-server-type", "dev"], {"resource_spec": {}}, id="dev"),
+        pytest.param(
+            ["--agent-server-type", "dedicated"],
+            {"resource_spec": {}, "deployment_type": "prod"},
+            id="dedicated",
+        ),
+        pytest.param(
+            ["--agent-server-type", "prod"],
+            {"resource_spec": {}, "deployment_type": "prod"},
+            id="legacy_prod_is_dedicated",
+        ),
+        pytest.param(
+            ["--agent-server-type", "serverless"],
+            {"resource_spec": {}, "deployment_type": "dev_zero"},
+            id="serverless",
+        ),
+        pytest.param(
+            ["--agent-server-type", "dedicated", "--image-pull-secret", "regcred"],
+            {
+                "resource_spec": {"image_pull_secrets": [{"name": "regcred"}]},
+                "deployment_type": "prod",
+            },
+            id="dedicated_keeps_image_pull_secrets",
+        ),
+    ],
+)
+def test_byoc_image_uri_creates_the_requested_agent_server_type(
+    byoc_project: DeployProject, type_args: list[str], source_config: dict
+) -> None:
+    result = byoc_project.run("--image-uri", EXTERNAL_DIGEST, *type_args, host_url=None)
+
+    assert result.exit_code == 0, result.output
+    assert (
+        byoc_project.control_plane.bodies[CREATE_DEPLOYMENT]["source_config"]
+        == source_config
+    )
+
+
+def test_byoc_push_to_refuses_an_unsupported_type_before_any_docker_work(
+    byoc_project: DeployProject,
+) -> None:
+    byoc_project.control_plane.instance_flags = {}
+
+    result = byoc_project.run(
+        "--push-to",
+        PUSH_REPOSITORY,
+        "--agent-server-type",
+        "dedicated",
+        host_url=None,
+    )
+
+    assert result.exit_code == 2, result.output
+    assert "does not support dedicated Agent Servers" in result.output
+    assert byoc_project.docker.verbs() == []
+    assert CREATE_DEPLOYMENT not in byoc_project.timeline
+
+
+@pytest.mark.parametrize(
     ("workspaces", "workspaces_status"),
     [
         pytest.param([SAAS_WORKSPACE], 200, id="workspace_without_a_data_plane"),
