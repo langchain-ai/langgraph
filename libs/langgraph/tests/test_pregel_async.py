@@ -7987,6 +7987,86 @@ async def test_stream_messages_dedupe_growing_history() -> None:
     assert chunks == [("a1", "model"), ("a2", "inner_model"), ("a3", "after_trim")]
 
 
+async def test_stream_messages_dedupe_message_sent_without_id() -> None:
+    """A message sent into a subgraph without an id is not emitted again after
+    the subgraph's reducer gives it one."""
+
+    async def reply(state):
+        return {"messages": [AIMessage("done", id="done")]}
+
+    subgraph = (
+        StateGraph(MessagesState)
+        .add_sequence(
+            [
+                ("inner_noop", lambda state: {}),
+                ("reply", reply),
+                ("inner_echo", lambda state: state),
+            ]
+        )
+        .add_edge(START, "inner_noop")
+        .compile()
+    )
+    graph = (
+        StateGraph(MessagesState)
+        .add_node("fan_out", lambda state: {})
+        .add_node("sub", subgraph)
+        .add_edge(START, "fan_out")
+        .add_conditional_edges(
+            "fan_out",
+            lambda state: [Send("sub", {"messages": [HumanMessage("task")]})],
+        )
+        .compile()
+    )
+
+    chunks = [
+        msg.content
+        async for _, (msg, _) in graph.astream(
+            {"messages": [HumanMessage("hi", id="hi")]},
+            stream_mode="messages",
+            subgraphs=True,
+        )
+    ]
+
+    assert chunks == ["done"]
+
+
+async def test_stream_messages_dedupe_handoff_from_subgraph() -> None:
+    """A message a subgraph hands to its parent with `Command.PARENT` is not
+    emitted by a later parent node that returns the history."""
+
+    async def handoff(state):
+        return Command(
+            graph=Command.PARENT,
+            goto="echo",
+            update={"messages": [AIMessage("handoff", id="handoff")]},
+        )
+
+    subgraph = (
+        StateGraph(MessagesState)
+        .add_node("handoff", handoff)
+        .add_edge(START, "handoff")
+        .compile()
+    )
+    graph = (
+        StateGraph(MessagesState)
+        .add_node("noop", lambda state: {})
+        .add_node("sub", subgraph, destinations=("echo",))
+        .add_node("echo", lambda state: {"messages": state["messages"]})
+        .add_edge(START, "noop")
+        .add_edge("noop", "sub")
+        .compile()
+    )
+
+    chunks = [
+        msg.id
+        async for msg, _ in graph.astream(
+            {"messages": [HumanMessage("hi", id="hi")]}, stream_mode="messages"
+        )
+    ]
+
+    assert chunks == []
+
+
 async def test_stream_messages_dedupe_state(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:

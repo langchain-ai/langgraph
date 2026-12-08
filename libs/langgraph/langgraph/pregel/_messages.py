@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import logging
 import operator
+import threading
 import uuid
 from collections.abc import (
     AsyncIterator,
@@ -134,6 +135,8 @@ class StreamMessagesHandler(BaseCallbackHandler, _StreamingCallbackHandler):
         self.seen: set[int | str] = set()
         self._scanned: dict[str, list[Any]] = {}
         """Per state key, a copy of the last input list scanned into `seen`."""
+        self._scanned_lock = threading.Lock()
+        """Guards `_scanned`, which parallel tasks of a sync graph update from executor threads."""
         self.parent_ns = parent_ns
 
     def _emit(self, meta: Meta, message: BaseMessage, *, dedupe: bool = False) -> None:
@@ -271,19 +274,31 @@ class StreamMessagesHandler(BaseCallbackHandler, _StreamingCallbackHandler):
         items after them are scanned; otherwise all of `items` is. The
         comparison is by identity against a copy taken at scan time, so a list
         changed in place is scanned again.
+
+        The copy stops before the first message without an id: a reducer may
+        give that same object an id later (a message sent into a subgraph,
+        say), so it and everything after it are scanned again next time.
         """
-        scanned = self._scanned.get(key)
-        if (
-            scanned is not None
-            and len(items) >= len(scanned)
-            and all(map(operator.is_, items, scanned))
-        ):
-            new = items[len(scanned) :]
-            scanned.extend(new)
-        else:
-            new = items
-            self._scanned[key] = list(items)
-        self._see(new)
+        with self._scanned_lock:
+            scanned = self._scanned.get(key)
+            if (
+                scanned is not None
+                and len(items) >= len(scanned)
+                and all(map(operator.is_, items, scanned))
+            ):
+                start = len(scanned)
+            else:
+                start = 0
+                scanned = self._scanned[key] = []
+            keep = True
+            for item in items[start:]:
+                if isinstance(item, BaseMessage):
+                    if item.id is None:
+                        keep = False
+                    else:
+                        self.seen.add(item.id)
+                if keep:
+                    scanned.append(item)
 
     def on_chain_end(
         self,
