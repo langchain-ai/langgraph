@@ -5958,6 +5958,71 @@ async def test_debug_retry(async_checkpointer: BaseCheckpointSaver):
         assert stream_parent_conf == history_parent_conf
 
 
+async def test_streamed_checkpoint_parent_matches_saved_parent(
+    async_checkpointer: BaseCheckpointSaver, durability: Durability
+) -> None:
+    """Streamed checkpoint parents match the parents the saver stored.
+
+    Covers a resume and a later input on the same thread. With
+    durability="exit" those runs used to stream a parent of None.
+    """
+
+    class State(TypedDict):
+        log: Annotated[list[str], operator.add]
+
+    def ask(state: State) -> State:
+        return {"log": [interrupt("ok?")]}
+
+    graph = (
+        StateGraph(State)
+        .add_node("a", lambda state: {"log": ["a"]})
+        .add_node("ask", ask)
+        .add_edge(START, "a")
+        .add_edge("a", "ask")
+        .compile(checkpointer=async_checkpointer)
+    )
+    config = {"configurable": {"thread_id": "1"}}
+
+    def checkpoint_id(cfg: dict | None) -> str | None:
+        if cfg is None:
+            return None
+        return cfg["configurable"]["checkpoint_id"]
+
+    for index, run_input in enumerate(
+        ({"log": []}, Command(resume="yes"), {"log": []})
+    ):
+        streamed = [
+            chunk
+            async for chunk in graph.astream(
+                run_input,
+                config,
+                stream_mode="checkpoints",
+                durability=durability,
+            )
+        ]
+        saved = {
+            c.config["configurable"]["checkpoint_id"]: c
+            async for c in graph.aget_state_history(config)
+        }
+        assert streamed
+        last = streamed[-1]
+        last_id = last["config"]["configurable"]["checkpoint_id"]
+        assert last_id in saved
+        last_saved = await graph.aget_state(last["config"])
+        assert checkpoint_id(last["parent_config"]) == checkpoint_id(
+            last_saved.parent_config
+        )
+        if index:
+            assert last_saved.parent_config is not None
+        for event in streamed:
+            event_id = event["config"]["configurable"]["checkpoint_id"]
+            if event_id not in saved:
+                continue
+            assert checkpoint_id(event["parent_config"]) == checkpoint_id(
+                saved[event_id].parent_config
+            )
+
+
 async def test_interrupt_after_streams_the_checkpoint_it_pauses_on(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:
