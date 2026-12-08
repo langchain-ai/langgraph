@@ -5,6 +5,7 @@ import json
 import logging
 import operator
 import random
+import sys
 import threading
 import time
 import uuid
@@ -71,6 +72,7 @@ from langgraph.pregel import (
     Pregel,
 )
 from langgraph.pregel._loop import PregelLoop, SyncPregelLoop
+from langgraph.pregel._messages import StreamMessagesHandler
 from langgraph.pregel._runner import PregelRunner
 from langgraph.runtime import RunControl
 from langgraph.types import (
@@ -7563,6 +7565,164 @@ def test_stream_messages_dedupe_input_list_changed_in_place() -> None:
     ]
 
     assert chunks == ["new"]
+
+
+def test_stream_messages_dedupe_in_place_output_mutation() -> None:
+    """In-place mutations to the input list before returning `state` must still
+    be emitted by `on_chain_end`."""
+
+    def swap_and_return(state):
+        state["messages"][0] = AIMessage("swapped", id="swapped")
+        return state
+
+    def append_and_return(state):
+        state["messages"].append(AIMessage("appended", id="appended"))
+        return state
+
+    graph = (
+        StateGraph(MessagesState)
+        .add_sequence(
+            [
+                ("swap_and_return", swap_and_return),
+                ("append_and_return", append_and_return),
+                ("echo", lambda state: state),
+            ]
+        )
+        .add_edge(START, "swap_and_return")
+        .compile()
+    )
+
+    chunks = [
+        (msg.id, meta["langgraph_node"])
+        for msg, meta in graph.stream(
+            {"messages": [HumanMessage("hi", id="hi")]}, stream_mode="messages"
+        )
+    ]
+
+    assert chunks == [("swapped", "swap_and_return"), ("appended", "append_and_return")]
+
+
+def test_stream_messages_dedupe_send_without_id() -> None:
+    """A `Send` input message without an id gets an id assigned inside the
+    subgraph and must not be re-emitted when the subgraph completes."""
+
+    subgraph = (
+        StateGraph(MessagesState)
+        .add_node("reply", lambda state: {"messages": [AIMessage("ok", id="r1")]})
+        .add_edge(START, "reply")
+        .compile()
+    )
+    graph = (
+        StateGraph(MessagesState)
+        .add_node("sub", subgraph)
+        .add_conditional_edges(
+            START,
+            lambda state: [Send("sub", {"messages": [HumanMessage("task one")]})],
+        )
+        .compile()
+    )
+
+    chunks = [
+        (msg.content, meta["langgraph_node"])
+        for _, (msg, meta) in graph.stream(
+            {"messages": []}, stream_mode="messages", subgraphs=True
+        )
+    ]
+
+    assert chunks == [("ok", "reply")]
+
+
+def test_stream_messages_dedupe_subgraph_parent_command_handoff() -> None:
+    """A message added via `Command(graph=Command.PARENT)` is scanned on the
+    next parent node's input tail so echoing state does not stream it."""
+
+    def handoff(state):
+        return Command(
+            graph=Command.PARENT,
+            goto="after",
+            update={"messages": [AIMessage("handoff", id="handoff")]},
+        )
+
+    subgraph = (
+        StateGraph(MessagesState)
+        .add_node("handoff", handoff)
+        .add_edge(START, "handoff")
+        .compile()
+    )
+    graph = (
+        StateGraph(MessagesState)
+        .add_node("noop", lambda state: {})
+        .add_node("sub", subgraph, destinations=("after",))
+        .add_node("after", lambda state: state)
+        .add_edge(START, "noop")
+        .add_edge("noop", "sub")
+        .compile()
+    )
+
+    chunks = [
+        msg.id
+        for msg, _ in graph.stream(
+            {"messages": [HumanMessage("hi", id="hi")]},
+            stream_mode="messages",
+            subgraphs=False,
+        )
+    ]
+
+    assert chunks == []
+
+
+def test_stream_messages_handler_namespace_isolation_and_thread_safety() -> None:
+    """Subgraph namespaces do not evict parent `_scanned` caches, concurrent
+    `_see_list` calls do not lose message ids, and `str`/`bytes` outputs are
+    ignored without scanning."""
+
+    emitted: list[Any] = []
+    handler = StreamMessagesHandler(emitted.append, subgraphs=True)
+    parent_msgs = [HumanMessage(f"p{i}", id=f"p{i}") for i in range(10)]
+    sub_msgs = [HumanMessage("s0", id="s0")]
+    parent_meta = {"langgraph_node": "p", "langgraph_checkpoint_ns": "p:1"}
+    sub_meta = {"langgraph_node": "s", "langgraph_checkpoint_ns": "sub:1|s:2"}
+
+    r1, r2 = uuid.uuid4(), uuid.uuid4()
+    handler.on_chain_start(
+        {}, {"messages": parent_msgs}, run_id=r1, name="p", metadata=parent_meta
+    )
+    handler.on_chain_start(
+        {}, {"messages": sub_msgs}, run_id=r2, name="s", metadata=sub_meta
+    )
+    assert len(handler._scanned[((), "messages")]) == 10
+    assert len(handler._scanned[(("sub:1",), "messages")]) == 1
+
+    handler.on_chain_end(
+        {"text": "hello", "raw": b"bytes", "buf": bytearray(b"buf")}, run_id=r1
+    )
+    handler.on_chain_end("plain string", run_id=r2)
+    assert emitted == []
+
+    base = [HumanMessage(f"m{i}", id=f"m{i}") for i in range(500)]
+    prev_interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-5)
+    try:
+        for _ in range(25):
+            h = StreamMessagesHandler(lambda _: None, subgraphs=False)
+            h._see_list(((), "messages"), base)
+            a = [*base, AIMessage("a", id="a")]
+            b = [*base, AIMessage("b", id="b")]
+            barrier = threading.Barrier(2)
+
+            def scan(items: list[Any]) -> None:
+                barrier.wait()
+                h._see_list(((), "messages"), items)
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f1 = pool.submit(scan, a)
+                f2 = pool.submit(scan, b)
+                f1.result()
+                f2.result()
+
+            assert "a" in h.seen and "b" in h.seen
+    finally:
+        sys.setswitchinterval(prev_interval)
 
 
 def test_stream_messages_dedupe_pydantic_subgraph_interrupt(

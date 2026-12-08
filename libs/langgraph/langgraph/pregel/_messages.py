@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import logging
 import operator
+import threading
 import uuid
 from collections.abc import (
     AsyncIterator,
@@ -54,14 +55,9 @@ T = TypeVar("T")
 Meta = tuple[tuple[str, ...], dict[str, Any]]
 
 
-def _state_values(obj: Any) -> Sequence[Any]:
-    """Extract top-level field values from a state object (dict, BaseModel, or dataclass)."""
-    return [v for _, v in _state_items(obj)]
-
-
-def _state_items(obj: object) -> Sequence[tuple[str, object]]:
+def _state_items(obj: object) -> Iterable[tuple[str, object]]:
     if isinstance(obj, dict):
-        return list(obj.items())
+        return obj.items()
     elif isinstance(obj, BaseModel):
         return [(k, getattr(obj, k)) for k in type(obj).model_fields]
     elif is_dataclass(obj) and not isinstance(obj, type):
@@ -77,7 +73,10 @@ def graph_namespace(metadata: Mapping[str, Any]) -> tuple[str, ...]:
     call's `langgraph_path` is `(PUSH, <caller's path>, <index>, True)`, while
     a `Send` task's ends in `False`.
     """
-    ns = tuple(cast(str, metadata["langgraph_checkpoint_ns"]).split(NS_SEP))
+    checkpoint_ns = cast(str, metadata["langgraph_checkpoint_ns"])
+    if NS_SEP not in checkpoint_ns:
+        return ()
+    ns = tuple(checkpoint_ns.split(NS_SEP))
     path = metadata.get("langgraph_path", ())
     drop = 1
     while len(path) == 4 and path[0] == PUSH and path[-1] is True:
@@ -132,8 +131,9 @@ class StreamMessagesHandler(BaseCallbackHandler, _StreamingCallbackHandler):
         self.subgraphs = subgraphs
         self.metadata: dict[UUID, Meta] = {}
         self.seen: set[int | str] = set()
-        self._scanned: dict[str, list[Any]] = {}
-        """Per state key, a copy of the last input list scanned into `seen`."""
+        self._scanned: dict[tuple[tuple[str, ...], str], list[Any]] = {}
+        """Per `(namespace, state key)`, a copy of the last input list prefix scanned into `seen`."""
+        self._lock = threading.Lock()
         self.parent_ns = parent_ns
 
     def _emit(self, meta: Meta, message: BaseMessage, *, dedupe: bool = False) -> None:
@@ -145,21 +145,60 @@ class StreamMessagesHandler(BaseCallbackHandler, _StreamingCallbackHandler):
             self.seen.add(message.id)
             self.stream((meta[0], "messages", (message, meta[1])))
 
+    def _emit_message(self, meta: Meta, message: BaseMessage) -> None:
+        if message.id not in self.seen:
+            self._emit(meta, message, dedupe=True)
+
+    def _emit_messages(self, meta: Meta, items: Sequence[Any]) -> None:
+        seen = self.seen
+        for item in items:
+            if isinstance(item, BaseMessage) and item.id not in seen:
+                self._emit(meta, item, dedupe=True)
+
+    def _unseen_tail(
+        self, cache_key: tuple[tuple[str, ...], str], items: list[Any]
+    ) -> Sequence[Any]:
+        """Return the slice of `items` after any already-scanned identity prefix."""
+        with self._lock:
+            scanned = self._scanned.get(cache_key)
+            if (
+                scanned is not None
+                and len(items) >= len(scanned)
+                and all(map(operator.is_, items, scanned))
+            ):
+                if len(items) == len(scanned):
+                    return ()
+                return items[len(scanned) :]
+        return items
+
     def _find_and_emit_messages(self, meta: Meta, response: Any) -> None:
-        if isinstance(response, BaseMessage):
-            self._emit(meta, response, dedupe=True)
+        if response is None or isinstance(response, (str, bytes, bytearray)):
+            return
+        if isinstance(response, dict):
+            if not response:
+                return
+            items_iter: Iterable[tuple[str, object]] = response.items()
+        elif isinstance(response, BaseMessage):
+            self._emit_message(meta, response)
+            return
         elif isinstance(response, Sequence):
-            for value in response:
-                if isinstance(value, BaseMessage):
-                    self._emit(meta, value, dedupe=True)
+            self._emit_messages(meta, response)
+            return
         else:
-            for value in _state_values(response):
-                if isinstance(value, BaseMessage):
-                    self._emit(meta, value, dedupe=True)
-                elif isinstance(value, Sequence):
-                    for item in value:
-                        if isinstance(item, BaseMessage):
-                            self._emit(meta, item, dedupe=True)
+            items_iter = _state_items(response)
+        ns = meta[0]
+        for key, value in items_iter:
+            if isinstance(value, list):
+                if value:
+                    tail = self._unseen_tail((ns, key), value)
+                    if tail:
+                        self._emit_messages(meta, tail)
+            elif isinstance(value, BaseMessage):
+                self._emit_message(meta, value)
+            elif not isinstance(value, (str, bytes, bytearray)) and isinstance(
+                value, Sequence
+            ):
+                self._emit_messages(meta, value)
 
     def tap_output_aiter(
         self, run_id: UUID, output: AsyncIterator[T]
@@ -249,41 +288,92 @@ class StreamMessagesHandler(BaseCallbackHandler, _StreamingCallbackHandler):
                 return
             self.metadata[run_id] = (ns, metadata)
             for key, value in _state_items(inputs):
-                if isinstance(value, BaseMessage):
+                if isinstance(value, list):
+                    self._see_list((ns, key), value)
+                elif isinstance(value, BaseMessage):
                     if value.id is not None:
                         self.seen.add(value.id)
-                elif isinstance(value, list):
-                    self._see_list(key, value)
-                elif isinstance(value, Sequence) and not isinstance(value, str):
+                elif not isinstance(value, (str, bytes, bytearray)) and isinstance(
+                    value, Sequence
+                ):
                     self._see(value)
 
     def _see(self, items: Iterable[Any]) -> None:
+        seen_add = self.seen.add
         for item in items:
             if isinstance(item, BaseMessage) and item.id is not None:
-                self.seen.add(item.id)
+                seen_add(item.id)
 
-    def _see_list(self, key: str, items: list[Any]) -> None:
+    def _see_prefix(self, items: Sequence[Any]) -> int:
+        """Add message ids in `items` to `seen` and return the cacheable prefix length."""
+        seen_add = self.seen.add
+        prefix_end = len(items)
+        for i, item in enumerate(items):
+            if isinstance(item, BaseMessage):
+                msg_id = item.id
+                if msg_id:
+                    seen_add(msg_id)
+                else:
+                    if msg_id is not None:
+                        seen_add(msg_id)
+                    if prefix_end == len(items):
+                        prefix_end = i
+        return prefix_end
+
+    def _see_list(
+        self, cache_key: tuple[tuple[str, ...], str], items: list[Any]
+    ) -> None:
         """Add the ids of the messages in a node's input list to `seen`.
 
         Successive nodes usually get the same list, or a new list that starts
         with the same objects plus a few appended messages. When `items`
-        starts with the objects of the last list scanned for `key`, only the
-        items after them are scanned; otherwise all of `items` is. The
+        starts with the objects of the last list scanned for `cache_key`, only
+        the items after them are scanned; otherwise all of `items` is. The
         comparison is by identity against a copy taken at scan time, so a list
-        changed in place is scanned again.
+        changed in place is scanned again. Items starting from a message with
+        a missing or empty id are not cached so later in-place id assignment is
+        still observed.
         """
-        scanned = self._scanned.get(key)
-        if (
-            scanned is not None
-            and len(items) >= len(scanned)
-            and all(map(operator.is_, items, scanned))
-        ):
-            new = items[len(scanned) :]
-            scanned.extend(new)
-        else:
-            new = items
-            self._scanned[key] = list(items)
-        self._see(new)
+        if not items:
+            if cache_key in self._scanned:
+                with self._lock:
+                    self._scanned.pop(cache_key, None)
+            return
+        ns, key = cache_key
+        with self._lock:
+            scanned = self._scanned.get(cache_key)
+            from_parent = False
+            if scanned is None and ns:
+                scanned = self._scanned.get((ns[:-1], key))
+                from_parent = scanned is not None
+            if (
+                scanned is not None
+                and len(items) >= len(scanned)
+                and all(map(operator.is_, items, scanned))
+            ):
+                n = len(scanned)
+                if len(items) == n:
+                    if from_parent:
+                        self._scanned[cache_key] = list(scanned)
+                    return
+                new = items[n:]
+                cacheable = self._see_prefix(new)
+                if from_parent:
+                    self._scanned[cache_key] = (
+                        scanned + new
+                        if cacheable == len(new)
+                        else scanned + new[:cacheable]
+                    )
+                elif cacheable:
+                    scanned.extend(new if cacheable == len(new) else new[:cacheable])
+            else:
+                cacheable = self._see_prefix(items)
+                if cacheable:
+                    self._scanned[cache_key] = (
+                        list(items) if cacheable == len(items) else items[:cacheable]
+                    )
+                else:
+                    self._scanned.pop(cache_key, None)
 
     def on_chain_end(
         self,
@@ -294,9 +384,14 @@ class StreamMessagesHandler(BaseCallbackHandler, _StreamingCallbackHandler):
         **kwargs: Any,
     ) -> Any:
         if meta := self.metadata.pop(run_id, None):
+            if isinstance(response, dict):
+                if response:
+                    self._find_and_emit_messages(meta, response)
             # Handle Command node updates
-            if isinstance(response, Command):
+            elif isinstance(response, Command):
                 self._find_and_emit_messages(meta, response.update)
+            elif isinstance(response, (str, bytes, bytearray)):
+                return
             # Handle list of Command updates
             elif isinstance(response, Sequence) and any(
                 isinstance(value, Command) for value in response
@@ -368,35 +463,23 @@ class StreamMessagesHandlerV2(StreamMessagesHandler, _V2StreamingCallbackHandler
     ) -> None:
         super().__init__(stream, subgraphs, parent_ns=parent_ns)
         self._streamed_run_ids: set[UUID] = set()
+        self._v2_metadata: dict[UUID, Meta] = {}
 
-    def _find_and_emit_messages(self, meta: Meta, response: Any) -> None:
-        """Like the v1 handler, but skip ToolMessage from node outputs.
+    def _emit_message(self, meta: Meta, message: BaseMessage) -> None:
+        """Skip `ToolMessage` from node outputs; v2 streams only emit chat messages."""
+        if message.id not in self.seen and not isinstance(message, ToolMessage):
+            self._emit(meta, message, dedupe=True)
 
-        Tool results belong on the tools channel / state in v3; v2-flagged streams
-        must not replay finalized ToolMessages as chat tokens (see MessagesTransformer).
-        Legacy v1-only `stream_mode="messages"` still emits ToolMessages (see subgraph
-        streaming tests).
-        """
-        if isinstance(response, BaseMessage) and not isinstance(response, ToolMessage):
-            self._emit(meta, response, dedupe=True)
-        elif isinstance(response, Sequence):
-            for value in response:
-                if isinstance(value, BaseMessage) and not isinstance(
-                    value, ToolMessage
-                ):
-                    self._emit(meta, value, dedupe=True)
-        else:
-            for value in _state_values(response):
-                if isinstance(value, BaseMessage) and not isinstance(
-                    value, ToolMessage
-                ):
-                    self._emit(meta, value, dedupe=True)
-                elif isinstance(value, Sequence):
-                    for item in value:
-                        if isinstance(item, BaseMessage) and not isinstance(
-                            item, ToolMessage
-                        ):
-                            self._emit(meta, item, dedupe=True)
+    def _emit_messages(self, meta: Meta, items: Sequence[Any]) -> None:
+        """Like the v1 handler, but skip `ToolMessage` from node outputs."""
+        seen = self.seen
+        for item in items:
+            if (
+                isinstance(item, BaseMessage)
+                and item.id not in seen
+                and not isinstance(item, ToolMessage)
+            ):
+                self._emit(meta, item, dedupe=True)
 
     def on_llm_end(
         self,
@@ -417,6 +500,7 @@ class StreamMessagesHandlerV2(StreamMessagesHandler, _V2StreamingCallbackHandler
                     else:
                         self._emit(meta, gen.message, dedupe=True)
         self._streamed_run_ids.discard(run_id)
+        self._v2_metadata.pop(run_id, None)
         self.metadata.pop(run_id, None)
 
     def on_llm_error(
@@ -428,6 +512,7 @@ class StreamMessagesHandlerV2(StreamMessagesHandler, _V2StreamingCallbackHandler
         **kwargs: Any,
     ) -> Any:
         self._streamed_run_ids.discard(run_id)
+        self._v2_metadata.pop(run_id, None)
         super().on_llm_error(
             error,
             run_id=run_id,
@@ -459,18 +544,19 @@ class StreamMessagesHandlerV2(StreamMessagesHandler, _V2StreamingCallbackHandler
         v2 handler is attached keeps the message channel's shape
         predictable for v1 callers.
         """
-        if meta := self.metadata.get(run_id):
-            # Record message_id on message-start so on_chain_end's
-            # dedupe skips the finalized AIMessage the node returns
-            # (otherwise the messages projection double-counts: once
-            # from streaming, once from the chain output).
-            if event.get("event") == "message-start":
-                self._streamed_run_ids.add(run_id)
-                msg_id = event.get("message_id")
-                if msg_id:
-                    self.seen.add(msg_id)
-            v2_meta = {**meta[1], "run_id": str(run_id)}
-            self.stream((meta[0], "messages", (event, v2_meta)))
+        v2_meta = self._v2_metadata.get(run_id)
+        if v2_meta is None:
+            meta = self.metadata.get(run_id)
+            if meta is None:
+                return
+            v2_meta = (meta[0], {**meta[1], "run_id": str(run_id)})
+            self._v2_metadata[run_id] = v2_meta
+        if event.get("event") == "message-start":
+            self._streamed_run_ids.add(run_id)
+            msg_id = event.get("message_id")
+            if msg_id:
+                self.seen.add(msg_id)
+        self.stream((v2_meta[0], "messages", (event, v2_meta[1])))
 
 
 # Defined here rather than in `langgraph.graph.message`, which re-exports it:
