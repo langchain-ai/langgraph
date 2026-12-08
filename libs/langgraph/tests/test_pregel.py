@@ -5,6 +5,7 @@ import json
 import logging
 import operator
 import random
+import sys
 import threading
 import time
 import uuid
@@ -71,6 +72,7 @@ from langgraph.pregel import (
     Pregel,
 )
 from langgraph.pregel._loop import PregelLoop, SyncPregelLoop
+from langgraph.pregel._messages import StreamMessagesHandler
 from langgraph.pregel._runner import PregelRunner
 from langgraph.runtime import RunControl
 from langgraph.types import (
@@ -7643,6 +7645,139 @@ def test_stream_messages_dedupe_handoff_from_subgraph() -> None:
     ]
 
     assert chunks == []
+
+
+def test_stream_messages_dedupe_in_place_output_mutation() -> None:
+    """In-place mutations to the input list before returning `state` must still
+    be emitted by `on_chain_end`."""
+
+    def swap_and_return(state):
+        state["messages"][0] = AIMessage("swapped", id="swapped")
+        return state
+
+    def append_and_return(state):
+        state["messages"].append(AIMessage("appended", id="appended"))
+        return state
+
+    graph = (
+        StateGraph(MessagesState)
+        .add_sequence(
+            [
+                ("swap_and_return", swap_and_return),
+                ("append_and_return", append_and_return),
+                ("echo", lambda state: state),
+            ]
+        )
+        .add_edge(START, "swap_and_return")
+        .compile()
+    )
+
+    chunks = [
+        (msg.id, meta["langgraph_node"])
+        for msg, meta in graph.stream(
+            {"messages": [HumanMessage("hi", id="hi")]}, stream_mode="messages"
+        )
+    ]
+
+    assert chunks == [("swapped", "swap_and_return"), ("appended", "append_and_return")]
+
+
+def test_stream_messages_handler_namespace_isolation_and_eviction() -> None:
+    """Subgraph namespaces share parent prefixes without copying, keep separate
+    lists isolated from the parent cache, evict on subgraph completion, stay
+    bounded under fan-out, and ignore `str`/`bytes` outputs."""
+
+    emitted: list[Any] = []
+    handler = StreamMessagesHandler(emitted.append, subgraphs=True)
+    parent_msgs = [HumanMessage(f"p{i}", id=f"p{i}") for i in range(10)]
+    sub_msgs = [HumanMessage("s0", id="s0")]
+    parent_meta = {"langgraph_node": "p", "langgraph_checkpoint_ns": "p:1"}
+    sub_root_meta = {"langgraph_node": "sub", "langgraph_checkpoint_ns": "sub:1"}
+    sub_inner_meta = {"langgraph_node": "s", "langgraph_checkpoint_ns": "sub:1|s:2"}
+
+    r_parent = uuid.uuid4()
+    handler.on_chain_start(
+        {}, {"messages": parent_msgs}, run_id=r_parent, name="p", metadata=parent_meta
+    )
+    assert len(handler._scanned["messages"]) == 10
+
+    # Child receiving the parent's exact prefix reuses it without copying.
+    r_sub_same = uuid.uuid4()
+    handler.on_chain_start(
+        {},
+        {"messages": parent_msgs},
+        run_id=r_sub_same,
+        name="s",
+        metadata={"langgraph_node": "s", "langgraph_checkpoint_ns": "same:1|s:2"},
+    )
+    assert handler._sub_scanned == {}
+    handler.on_chain_end({"messages": parent_msgs}, run_id=r_sub_same)
+    assert emitted == []
+
+    # Child with its own list stays isolated from the parent cache and is evicted
+    # when the parent's subgraph node finishes.
+    r_sub_root, r_sub_inner = uuid.uuid4(), uuid.uuid4()
+    handler.on_chain_start(
+        {},
+        {"messages": parent_msgs},
+        run_id=r_sub_root,
+        name="sub",
+        metadata=sub_root_meta,
+    )
+    handler.on_chain_start(
+        {},
+        {"messages": sub_msgs},
+        run_id=r_sub_inner,
+        name="s",
+        metadata=sub_inner_meta,
+    )
+    assert len(handler._scanned["messages"]) == 10
+    assert len(handler._sub_scanned[("sub:1",)]["messages"]) == 1
+    handler.on_chain_end("plain string", run_id=r_sub_inner)
+    handler.on_chain_end({}, run_id=r_sub_root)
+    assert ("sub:1",) not in handler._sub_scanned
+
+    handler.on_chain_end(
+        {"text": "hello", "raw": b"bytes", "buf": bytearray(b"buf")}, run_id=r_parent
+    )
+    assert emitted == []
+
+    # Concurrent fan-out to many distinct subgraph namespaces stays bounded.
+    for i in range(64):
+        rid = uuid.uuid4()
+        handler.on_chain_start(
+            {},
+            {"messages": [HumanMessage(f"f{i}", id=f"f{i}")]},
+            run_id=rid,
+            name="s",
+            metadata={"langgraph_node": "s", "langgraph_checkpoint_ns": f"fan:{i}|s:1"},
+        )
+    assert len(handler._sub_scanned) <= 32
+
+    base = [HumanMessage(f"m{i}", id=f"m{i}") for i in range(500)]
+    prev_interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-5)
+    try:
+        for _ in range(25):
+            h = StreamMessagesHandler(lambda _: None, subgraphs=False)
+            h._see_list((), "messages", base)
+            a = [*base, AIMessage("a", id="a")]
+            b = [*base, AIMessage("b", id="b")]
+            barrier = threading.Barrier(2)
+
+            def scan(items: list[Any]) -> None:
+                barrier.wait()
+                h._see_list((), "messages", items)
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f1 = pool.submit(scan, a)
+                f2 = pool.submit(scan, b)
+                f1.result()
+                f2.result()
+
+            assert "a" in h.seen and "b" in h.seen
+    finally:
+        sys.setswitchinterval(prev_interval)
 
 
 def test_stream_messages_dedupe_pydantic_subgraph_interrupt(
