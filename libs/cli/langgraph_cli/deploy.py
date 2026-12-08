@@ -1624,26 +1624,35 @@ def _require_cli_builds(client: HostBackendClient) -> InstanceFlags | None:
     return flags
 
 
-def _data_plane_source_config(
+def _data_plane_deployment_type(
     flags: InstanceFlags, agent_server_type: str | None
-) -> dict[str, object]:
+) -> str | None:
+    """The wire deployment type to request, or None for a dev Agent Server."""
     requested = agent_server_type or (
         _DEFAULT_AGENT_SERVER_TYPE if flags.scale_to_zero else "dev"
     )
     if requested == "dev":
-        return {"resource_spec": _OPERATOR_DEFAULT_RESOURCE_SPEC}
+        return None
     if requested == "serverless":
         if not flags.scale_to_zero:
             raise _unsupported_agent_server_type("serverless (scale to zero)")
-        return {
-            "resource_spec": _OPERATOR_DEFAULT_RESOURCE_SPEC,
-            "deployment_type": _WIRE_DEPLOYMENT_TYPES["serverless"],
-        }
+        return _WIRE_DEPLOYMENT_TYPES["serverless"]
     if not flags.dedicated:
         raise _unsupported_agent_server_type("dedicated")
+    return _WIRE_DEPLOYMENT_TYPES["dedicated"]
+
+
+def _data_plane_source_config(
+    flags: InstanceFlags, agent_server_type: str | None
+) -> dict[str, object]:
+    deployment_type = _data_plane_deployment_type(flags, agent_server_type)
+    if deployment_type is None:
+        return {"resource_spec": _OPERATOR_DEFAULT_RESOURCE_SPEC}
+    if deployment_type == _WIRE_DEPLOYMENT_TYPES["dedicated"]:
+        return {"resource_spec": None, "deployment_type": deployment_type}
     return {
-        "resource_spec": None,
-        "deployment_type": _WIRE_DEPLOYMENT_TYPES["dedicated"],
+        "resource_spec": _OPERATOR_DEFAULT_RESOURCE_SPEC,
+        "deployment_type": deployment_type,
     }
 
 
@@ -1968,9 +1977,23 @@ class CustomerRegistrySource:
                 k8s_namespace=placement.k8s_namespace,
             )
 
+    def _deployment_type_config(
+        self, ctx: DeployContext, placement: Placement
+    ) -> dict[str, object]:
+        """Only a data plane's own operator runs typed Agent Servers, so the
+        requested type applies there and not on a listener."""
+        if ctx.agent_server_type is None or isinstance(placement, OnListener):
+            return {}
+        flags = ctx.client.instance_flags()
+        if flags is None:
+            return {}
+        deployment_type = _data_plane_deployment_type(flags, ctx.agent_server_type)
+        return {} if deployment_type is None else {"deployment_type": deployment_type}
+
     def _create(self, ctx: DeployContext, name: str | None, step: int) -> DeployOutcome:
         placement = self._resolve_placement(ctx)
         self._announce(placement)
+        deployment_type_config = self._deployment_type_config(ctx, placement)
         image_uri, step = self._publish(ctx, step)
         try:
             created, _ = _create_deployment(
@@ -1986,6 +2009,7 @@ class CustomerRegistrySource:
                         self.create_only.image_pull_secrets
                     ),
                     **placement.source_config(),
+                    **deployment_type_config,
                 },
                 source_revision_config={"image_uri": image_uri},
                 secrets=ctx.secrets,
@@ -2444,7 +2468,8 @@ def _deploy_base_options(
                     "serverless (scale to zero) or dedicated (prod); "
                     "legacy dev and prod are also accepted. Defaults to dev on "
                     "a LangSmith data plane without scale to zero. "
-                    "Ignored with --push-to."
+                    "With --push-to or --image-uri, it applies only on a "
+                    "LangSmith data plane, and only when set."
                 ),
             ),
             click.option(
