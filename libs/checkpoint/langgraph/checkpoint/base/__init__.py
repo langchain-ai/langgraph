@@ -141,7 +141,11 @@ def copy_checkpoint(checkpoint: Checkpoint) -> Checkpoint:
         channel_versions=checkpoint["channel_versions"].copy(),
         versions_seen={k: v.copy() for k, v in checkpoint["versions_seen"].items()},
         pending_sends=checkpoint.get("pending_sends", []).copy(),
-        updated_channels=checkpoint.get("updated_channels", None),
+        updated_channels=(
+            checkpoint["updated_channels"].copy()
+            if checkpoint.get("updated_channels") is not None
+            else None
+        ),
     )
 
 
