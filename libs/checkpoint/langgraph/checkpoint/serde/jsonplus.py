@@ -36,6 +36,8 @@ from langgraph.checkpoint.serde.event_hooks import emit_serde_event
 from langgraph.checkpoint.serde.types import (
     SendProtocol,
     _DeltaSnapshot,
+    _TranscriptRef,
+    _TranscriptWrite,
 )
 from langgraph.store.base import Item
 
@@ -284,10 +286,15 @@ class JsonPlusSerializer(SerializerProtocol):
             return "bytes", obj
         elif isinstance(obj, bytearray):
             return "bytearray", obj
+        elif isinstance(obj, _TranscriptWrite):
+            raise TypeError(_TRANSCRIPT_UNSUPPORTED)
         else:
             try:
                 return "msgpack", _msgpack_enc(obj)
             except ormsgpack.MsgpackEncodeError as exc:
+                # ormsgpack drops the message raised in `_msgpack_default`
+                if "_TranscriptWrite" in str(exc):
+                    raise TypeError(_TRANSCRIPT_UNSUPPORTED) from exc
                 if self.pickle_fallback:
                     return "pickle", pickle.dumps(obj)
                 raise exc
@@ -314,6 +321,14 @@ class JsonPlusSerializer(SerializerProtocol):
 
 # --- msgpack ---
 
+# A saver that stores transcripts replaces each `_TranscriptWrite` with its
+# `_TranscriptRef` before serializing; one that doesn't would store every entry
+# in every checkpoint.
+_TRANSCRIPT_UNSUPPORTED = (
+    "this checkpointer does not store transcripts: it must override "
+    "`get_transcript` and store each `_TranscriptWrite` in `put`"
+)
+
 EXT_CONSTRUCTOR_SINGLE_ARG = 0
 EXT_CONSTRUCTOR_POS_ARGS = 1
 EXT_CONSTRUCTOR_KW_ARGS = 2
@@ -322,11 +337,18 @@ EXT_PYDANTIC_V1 = 4
 EXT_PYDANTIC_V2 = 5
 EXT_NUMPY_ARRAY = 6
 EXT_DELTA_SNAPSHOT = 7
+EXT_TRANSCRIPT_REF = 8
 
 
 def _msgpack_default(obj: Any) -> str | ormsgpack.Ext:
     if isinstance(obj, _DeltaSnapshot):
         return ormsgpack.Ext(EXT_DELTA_SNAPSHOT, _msgpack_enc(obj.value))
+    elif isinstance(obj, _TranscriptRef):
+        return ormsgpack.Ext(
+            EXT_TRANSCRIPT_REF, _msgpack_enc([obj.transcript_id, obj.head])
+        )
+    elif isinstance(obj, _TranscriptWrite):
+        raise TypeError(_TRANSCRIPT_UNSUPPORTED)
     elif hasattr(obj, "model_dump") and callable(obj.model_dump):  # pydantic v2
         return ormsgpack.Ext(
             EXT_PYDANTIC_V2,
@@ -653,7 +675,9 @@ def _create_msgpack_ext_hook(
         return False
 
     def ext_hook(code: int, data: bytes) -> Any:
-        if code == EXT_DELTA_SNAPSHOT:
+        if code == EXT_TRANSCRIPT_REF:
+            return _TranscriptRef(*ormsgpack.unpackb(data))
+        elif code == EXT_DELTA_SNAPSHOT:
             return _DeltaSnapshot(
                 ormsgpack.unpackb(
                     data, ext_hook=ext_hook, option=ormsgpack.OPT_NON_STR_KEYS
@@ -863,6 +887,9 @@ def _msgpack_ext_hook_to_json(code: int, data: bytes) -> Any:
             return arr.reshape(shape, order=order).tolist()
         except Exception:
             return
+    elif code == EXT_TRANSCRIPT_REF:
+        transcript_id, head = ormsgpack.unpackb(data)
+        return {"transcript_id": transcript_id, "head": head}
 
 
 class InvalidModuleError(Exception):
