@@ -7567,6 +7567,86 @@ def test_stream_messages_dedupe_input_list_changed_in_place() -> None:
     assert chunks == ["new"]
 
 
+def test_stream_messages_dedupe_message_sent_without_id() -> None:
+    """A message sent into a subgraph without an id is not emitted again after
+    the subgraph's reducer gives it one."""
+
+    def reply(state):
+        return {"messages": [AIMessage("done", id="done")]}
+
+    subgraph = (
+        StateGraph(MessagesState)
+        .add_sequence(
+            [
+                ("inner_noop", lambda state: {}),
+                ("reply", reply),
+                ("inner_echo", lambda state: state),
+            ]
+        )
+        .add_edge(START, "inner_noop")
+        .compile()
+    )
+    graph = (
+        StateGraph(MessagesState)
+        .add_node("fan_out", lambda state: {})
+        .add_node("sub", subgraph)
+        .add_edge(START, "fan_out")
+        .add_conditional_edges(
+            "fan_out",
+            lambda state: [Send("sub", {"messages": [HumanMessage("task")]})],
+        )
+        .compile()
+    )
+
+    chunks = [
+        msg.content
+        for _, (msg, _) in graph.stream(
+            {"messages": [HumanMessage("hi", id="hi")]},
+            stream_mode="messages",
+            subgraphs=True,
+        )
+    ]
+
+    assert chunks == ["done"]
+
+
+def test_stream_messages_dedupe_handoff_from_subgraph() -> None:
+    """A message a subgraph hands to its parent with `Command.PARENT` is not
+    emitted by a later parent node that returns the history."""
+
+    def handoff(state):
+        return Command(
+            graph=Command.PARENT,
+            goto="echo",
+            update={"messages": [AIMessage("handoff", id="handoff")]},
+        )
+
+    subgraph = (
+        StateGraph(MessagesState)
+        .add_node("handoff", handoff)
+        .add_edge(START, "handoff")
+        .compile()
+    )
+    graph = (
+        StateGraph(MessagesState)
+        .add_node("noop", lambda state: {})
+        .add_node("sub", subgraph, destinations=("echo",))
+        .add_node("echo", lambda state: {"messages": state["messages"]})
+        .add_edge(START, "noop")
+        .add_edge("noop", "sub")
+        .compile()
+    )
+
+    chunks = [
+        msg.id
+        for msg, _ in graph.stream(
+            {"messages": [HumanMessage("hi", id="hi")]}, stream_mode="messages"
+        )
+    ]
+
+    assert chunks == []
+
+
 def test_stream_messages_dedupe_in_place_output_mutation() -> None:
     """In-place mutations to the input list before returning `state` must still
     be emitted by `on_chain_end`."""
@@ -7602,102 +7682,77 @@ def test_stream_messages_dedupe_in_place_output_mutation() -> None:
     assert chunks == [("swapped", "swap_and_return"), ("appended", "append_and_return")]
 
 
-def test_stream_messages_dedupe_send_without_id() -> None:
-    """A `Send` input message without an id gets an id assigned inside the
-    subgraph and must not be re-emitted when the subgraph completes."""
-
-    subgraph = (
-        StateGraph(MessagesState)
-        .add_node("reply", lambda state: {"messages": [AIMessage("ok", id="r1")]})
-        .add_edge(START, "reply")
-        .compile()
-    )
-    graph = (
-        StateGraph(MessagesState)
-        .add_node("sub", subgraph)
-        .add_conditional_edges(
-            START,
-            lambda state: [Send("sub", {"messages": [HumanMessage("task one")]})],
-        )
-        .compile()
-    )
-
-    chunks = [
-        (msg.content, meta["langgraph_node"])
-        for _, (msg, meta) in graph.stream(
-            {"messages": []}, stream_mode="messages", subgraphs=True
-        )
-    ]
-
-    assert chunks == [("ok", "reply")]
-
-
-def test_stream_messages_dedupe_subgraph_parent_command_handoff() -> None:
-    """A message added via `Command(graph=Command.PARENT)` is scanned on the
-    next parent node's input tail so echoing state does not stream it."""
-
-    def handoff(state):
-        return Command(
-            graph=Command.PARENT,
-            goto="after",
-            update={"messages": [AIMessage("handoff", id="handoff")]},
-        )
-
-    subgraph = (
-        StateGraph(MessagesState)
-        .add_node("handoff", handoff)
-        .add_edge(START, "handoff")
-        .compile()
-    )
-    graph = (
-        StateGraph(MessagesState)
-        .add_node("noop", lambda state: {})
-        .add_node("sub", subgraph, destinations=("after",))
-        .add_node("after", lambda state: state)
-        .add_edge(START, "noop")
-        .add_edge("noop", "sub")
-        .compile()
-    )
-
-    chunks = [
-        msg.id
-        for msg, _ in graph.stream(
-            {"messages": [HumanMessage("hi", id="hi")]},
-            stream_mode="messages",
-            subgraphs=False,
-        )
-    ]
-
-    assert chunks == []
-
-
-def test_stream_messages_handler_namespace_isolation_and_thread_safety() -> None:
-    """Subgraph namespaces do not evict parent `_scanned` caches, concurrent
-    `_see_list` calls do not lose message ids, and `str`/`bytes` outputs are
-    ignored without scanning."""
+def test_stream_messages_handler_namespace_isolation_and_eviction() -> None:
+    """Subgraph namespaces share parent prefixes without copying, keep separate
+    lists isolated from the parent cache, evict on subgraph completion, stay
+    bounded under fan-out, and ignore `str`/`bytes` outputs."""
 
     emitted: list[Any] = []
     handler = StreamMessagesHandler(emitted.append, subgraphs=True)
     parent_msgs = [HumanMessage(f"p{i}", id=f"p{i}") for i in range(10)]
     sub_msgs = [HumanMessage("s0", id="s0")]
     parent_meta = {"langgraph_node": "p", "langgraph_checkpoint_ns": "p:1"}
-    sub_meta = {"langgraph_node": "s", "langgraph_checkpoint_ns": "sub:1|s:2"}
+    sub_root_meta = {"langgraph_node": "sub", "langgraph_checkpoint_ns": "sub:1"}
+    sub_inner_meta = {"langgraph_node": "s", "langgraph_checkpoint_ns": "sub:1|s:2"}
 
-    r1, r2 = uuid.uuid4(), uuid.uuid4()
+    r_parent = uuid.uuid4()
     handler.on_chain_start(
-        {}, {"messages": parent_msgs}, run_id=r1, name="p", metadata=parent_meta
+        {}, {"messages": parent_msgs}, run_id=r_parent, name="p", metadata=parent_meta
+    )
+    assert len(handler._scanned["messages"]) == 10
+
+    # Child receiving the parent's exact prefix reuses it without copying.
+    r_sub_same = uuid.uuid4()
+    handler.on_chain_start(
+        {},
+        {"messages": parent_msgs},
+        run_id=r_sub_same,
+        name="s",
+        metadata={"langgraph_node": "s", "langgraph_checkpoint_ns": "same:1|s:2"},
+    )
+    assert handler._sub_scanned == {}
+    handler.on_chain_end({"messages": parent_msgs}, run_id=r_sub_same)
+    assert emitted == []
+
+    # Child with its own list stays isolated from the parent cache and is evicted
+    # when the parent's subgraph node finishes.
+    r_sub_root, r_sub_inner = uuid.uuid4(), uuid.uuid4()
+    handler.on_chain_start(
+        {},
+        {"messages": parent_msgs},
+        run_id=r_sub_root,
+        name="sub",
+        metadata=sub_root_meta,
     )
     handler.on_chain_start(
-        {}, {"messages": sub_msgs}, run_id=r2, name="s", metadata=sub_meta
+        {},
+        {"messages": sub_msgs},
+        run_id=r_sub_inner,
+        name="s",
+        metadata=sub_inner_meta,
     )
-    assert len(handler._scanned[((), "messages")]) == 10
-    assert len(handler._scanned[(("sub:1",), "messages")]) == 1
+    assert len(handler._scanned["messages"]) == 10
+    assert len(handler._sub_scanned[("sub:1",)]["messages"]) == 1
+    handler.on_chain_end("plain string", run_id=r_sub_inner)
+    handler.on_chain_end({}, run_id=r_sub_root)
+    assert ("sub:1",) not in handler._sub_scanned
 
     handler.on_chain_end(
-        {"text": "hello", "raw": b"bytes", "buf": bytearray(b"buf")}, run_id=r1
+        {"text": "hello", "raw": b"bytes", "buf": bytearray(b"buf")}, run_id=r_parent
     )
-    handler.on_chain_end("plain string", run_id=r2)
     assert emitted == []
+
+    # Concurrent fan-out to many distinct subgraph namespaces stays bounded.
+    for i in range(64):
+        rid = uuid.uuid4()
+        handler.on_chain_start(
+            {},
+            {"messages": [HumanMessage(f"f{i}", id=f"f{i}")]},
+            run_id=rid,
+            name="s",
+            metadata={"langgraph_node": "s", "langgraph_checkpoint_ns": f"fan:{i}|s:1"},
+        )
+    assert len(handler._sub_scanned) <= 32
 
     base = [HumanMessage(f"m{i}", id=f"m{i}") for i in range(500)]
     prev_interval = sys.getswitchinterval()
@@ -7705,14 +7760,14 @@ def test_stream_messages_handler_namespace_isolation_and_thread_safety() -> None
     try:
         for _ in range(25):
             h = StreamMessagesHandler(lambda _: None, subgraphs=False)
-            h._see_list(((), "messages"), base)
+            h._see_list((), "messages", base)
             a = [*base, AIMessage("a", id="a")]
             b = [*base, AIMessage("b", id="b")]
             barrier = threading.Barrier(2)
 
             def scan(items: list[Any]) -> None:
                 barrier.wait()
-                h._see_list(((), "messages"), items)
+                h._see_list((), "messages", items)
 
             with ThreadPoolExecutor(max_workers=2) as pool:
                 f1 = pool.submit(scan, a)

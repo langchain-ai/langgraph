@@ -5,6 +5,7 @@ import logging
 import operator
 import threading
 import uuid
+from collections import OrderedDict
 from collections.abc import (
     AsyncIterator,
     Callable,
@@ -53,6 +54,7 @@ except ImportError:
 
 T = TypeVar("T")
 Meta = tuple[tuple[str, ...], dict[str, Any]]
+_MAX_SUBGRAPH_SCANNED = 32
 
 
 def _state_items(obj: object) -> Iterable[tuple[str, object]]:
@@ -131,9 +133,14 @@ class StreamMessagesHandler(BaseCallbackHandler, _StreamingCallbackHandler):
         self.subgraphs = subgraphs
         self.metadata: dict[UUID, Meta] = {}
         self.seen: set[int | str] = set()
-        self._scanned: dict[tuple[tuple[str, ...], str], list[Any]] = {}
-        """Per `(namespace, state key)`, a copy of the last input list prefix scanned into `seen`."""
-        self._lock = threading.Lock()
+        self._scanned: dict[str, list[Any]] = {}
+        """Per root state key, a copy of the last input list prefix scanned into `seen`."""
+        self._sub_scanned: OrderedDict[tuple[str, ...], dict[str, list[Any]]] = (
+            OrderedDict()
+        )
+        """Bounded per-subgraph-namespace scanned prefixes, evicted when the subgraph finishes."""
+        self._scanned_lock = threading.Lock()
+        """Guards `_scanned` and `_sub_scanned`, which parallel tasks of a sync graph update from executor threads."""
         self.parent_ns = parent_ns
 
     def _emit(self, meta: Meta, message: BaseMessage, *, dedupe: bool = False) -> None:
@@ -155,12 +162,72 @@ class StreamMessagesHandler(BaseCallbackHandler, _StreamingCallbackHandler):
             if isinstance(item, BaseMessage) and item.id not in seen:
                 self._emit(meta, item, dedupe=True)
 
+    def _lookup_scanned(
+        self, ns: tuple[str, ...], key: str
+    ) -> tuple[list[Any] | None, bool]:
+        """Look up the cached prefix for `(ns, key)`, falling back to ancestor namespaces."""
+        if not ns:
+            return self._scanned.get(key), False
+        if (sub := self._sub_scanned.get(ns)) is not None:
+            self._sub_scanned.move_to_end(ns)
+            if (scanned := sub.get(key)) is not None:
+                return scanned, False
+        parent = ns[:-1]
+        while parent:
+            if (sub := self._sub_scanned.get(parent)) is not None and (
+                scanned := sub.get(key)
+            ) is not None:
+                return scanned, True
+            parent = parent[:-1]
+        if (scanned := self._scanned.get(key)) is not None:
+            return scanned, True
+        return None, False
+
+    def _store_sub_scanned(
+        self, ns: tuple[str, ...], key: str, value: list[Any]
+    ) -> None:
+        sub = self._sub_scanned.get(ns)
+        if sub is None:
+            if len(self._sub_scanned) >= _MAX_SUBGRAPH_SCANNED:
+                self._sub_scanned.popitem(last=False)
+            self._sub_scanned[ns] = {key: value}
+        else:
+            sub[key] = value
+            self._sub_scanned.move_to_end(ns)
+
+    def _delete_scanned(self, ns: tuple[str, ...], key: str) -> None:
+        if not ns:
+            self._scanned.pop(key, None)
+        elif (sub := self._sub_scanned.get(ns)) is not None:
+            sub.pop(key, None)
+            if not sub:
+                del self._sub_scanned[ns]
+
+    def _evict_sub_scanned(self, meta: Meta) -> None:
+        if not self._sub_scanned:
+            return
+        checkpoint_ns = meta[1].get("langgraph_checkpoint_ns")
+        if not isinstance(checkpoint_ns, str):
+            return
+        task_ns = tuple(checkpoint_ns.split(NS_SEP))
+        prefix_len = len(task_ns)
+        with self._scanned_lock:
+            self._sub_scanned.pop(task_ns, None)
+            if self._sub_scanned:
+                stale = [
+                    sub_ns
+                    for sub_ns in self._sub_scanned
+                    if len(sub_ns) > prefix_len and sub_ns[:prefix_len] == task_ns
+                ]
+                for sub_ns in stale:
+                    del self._sub_scanned[sub_ns]
+
     def _unseen_tail(
-        self, cache_key: tuple[tuple[str, ...], str], items: list[Any]
+        self, ns: tuple[str, ...], key: str, items: list[Any]
     ) -> Sequence[Any]:
         """Return the slice of `items` after any already-scanned identity prefix."""
-        with self._lock:
-            scanned = self._scanned.get(cache_key)
+        with self._scanned_lock:
+            scanned, _ = self._lookup_scanned(ns, key)
             if (
                 scanned is not None
                 and len(items) >= len(scanned)
@@ -190,7 +257,7 @@ class StreamMessagesHandler(BaseCallbackHandler, _StreamingCallbackHandler):
         for key, value in items_iter:
             if isinstance(value, list):
                 if value:
-                    tail = self._unseen_tail((ns, key), value)
+                    tail = self._unseen_tail(ns, key, value)
                     if tail:
                         self._emit_messages(meta, tail)
             elif isinstance(value, BaseMessage):
@@ -289,7 +356,7 @@ class StreamMessagesHandler(BaseCallbackHandler, _StreamingCallbackHandler):
             self.metadata[run_id] = (ns, metadata)
             for key, value in _state_items(inputs):
                 if isinstance(value, list):
-                    self._see_list((ns, key), value)
+                    self._see_list(ns, key, value)
                 elif isinstance(value, BaseMessage):
                     if value.id is not None:
                         self.seen.add(value.id)
@@ -320,32 +387,29 @@ class StreamMessagesHandler(BaseCallbackHandler, _StreamingCallbackHandler):
                         prefix_end = i
         return prefix_end
 
-    def _see_list(
-        self, cache_key: tuple[tuple[str, ...], str], items: list[Any]
-    ) -> None:
+    def _see_list(self, ns: tuple[str, ...], key: str, items: list[Any]) -> None:
         """Add the ids of the messages in a node's input list to `seen`.
 
         Successive nodes usually get the same list, or a new list that starts
         with the same objects plus a few appended messages. When `items`
-        starts with the objects of the last list scanned for `cache_key`, only
-        the items after them are scanned; otherwise all of `items` is. The
-        comparison is by identity against a copy taken at scan time, so a list
-        changed in place is scanned again. Items starting from a message with
-        a missing or empty id are not cached so later in-place id assignment is
-        still observed.
+        starts with the objects of the last list scanned for `(ns, key)` (or an
+        ancestor namespace), only the items after them are scanned; otherwise
+        all of `items` is. The comparison is by identity against a copy taken at
+        scan time, so a list changed in place is scanned again.
+
+        The copy stops before the first message with a missing or empty id: a
+        reducer may give that same object an id later (a message sent into a
+        subgraph, say), so it and everything after it are scanned again next
+        time. Child namespaces that match an ancestor's exact prefix reuse it
+        without copying.
         """
         if not items:
-            if cache_key in self._scanned:
-                with self._lock:
-                    self._scanned.pop(cache_key, None)
+            if (not ns and key in self._scanned) or (ns and ns in self._sub_scanned):
+                with self._scanned_lock:
+                    self._delete_scanned(ns, key)
             return
-        ns, key = cache_key
-        with self._lock:
-            scanned = self._scanned.get(cache_key)
-            from_parent = False
-            if scanned is None and ns:
-                scanned = self._scanned.get((ns[:-1], key))
-                from_parent = scanned is not None
+        with self._scanned_lock:
+            scanned, from_parent = self._lookup_scanned(ns, key)
             if (
                 scanned is not None
                 and len(items) >= len(scanned)
@@ -353,27 +417,28 @@ class StreamMessagesHandler(BaseCallbackHandler, _StreamingCallbackHandler):
             ):
                 n = len(scanned)
                 if len(items) == n:
-                    if from_parent:
-                        self._scanned[cache_key] = list(scanned)
                     return
                 new = items[n:]
                 cacheable = self._see_prefix(new)
+                if not cacheable:
+                    return
+                tail = new if cacheable == len(new) else new[:cacheable]
                 if from_parent:
-                    self._scanned[cache_key] = (
-                        scanned + new
-                        if cacheable == len(new)
-                        else scanned + new[:cacheable]
-                    )
-                elif cacheable:
-                    scanned.extend(new if cacheable == len(new) else new[:cacheable])
+                    self._store_sub_scanned(ns, key, scanned + tail)
+                else:
+                    scanned.extend(tail)
             else:
                 cacheable = self._see_prefix(items)
                 if cacheable:
-                    self._scanned[cache_key] = (
+                    copied = (
                         list(items) if cacheable == len(items) else items[:cacheable]
                     )
+                    if not ns:
+                        self._scanned[key] = copied
+                    else:
+                        self._store_sub_scanned(ns, key, copied)
                 else:
-                    self._scanned.pop(cache_key, None)
+                    self._delete_scanned(ns, key)
 
     def on_chain_end(
         self,
@@ -384,26 +449,29 @@ class StreamMessagesHandler(BaseCallbackHandler, _StreamingCallbackHandler):
         **kwargs: Any,
     ) -> Any:
         if meta := self.metadata.pop(run_id, None):
-            if isinstance(response, dict):
-                if response:
+            try:
+                if isinstance(response, dict):
+                    if response:
+                        self._find_and_emit_messages(meta, response)
+                # Handle Command node updates
+                elif isinstance(response, Command):
+                    self._find_and_emit_messages(meta, response.update)
+                elif isinstance(response, (str, bytes, bytearray)):
+                    return
+                # Handle list of Command updates
+                elif isinstance(response, Sequence) and any(
+                    isinstance(value, Command) for value in response
+                ):
+                    for value in response:
+                        if isinstance(value, Command):
+                            self._find_and_emit_messages(meta, value.update)
+                        else:
+                            self._find_and_emit_messages(meta, value)
+                # Handle basic updates / streaming
+                else:
                     self._find_and_emit_messages(meta, response)
-            # Handle Command node updates
-            elif isinstance(response, Command):
-                self._find_and_emit_messages(meta, response.update)
-            elif isinstance(response, (str, bytes, bytearray)):
-                return
-            # Handle list of Command updates
-            elif isinstance(response, Sequence) and any(
-                isinstance(value, Command) for value in response
-            ):
-                for value in response:
-                    if isinstance(value, Command):
-                        self._find_and_emit_messages(meta, value.update)
-                    else:
-                        self._find_and_emit_messages(meta, value)
-            # Handle basic updates / streaming
-            else:
-                self._find_and_emit_messages(meta, response)
+            finally:
+                self._evict_sub_scanned(meta)
 
     def on_chain_error(
         self,
@@ -413,7 +481,8 @@ class StreamMessagesHandler(BaseCallbackHandler, _StreamingCallbackHandler):
         parent_run_id: UUID | None = None,
         **kwargs: Any,
     ) -> Any:
-        self.metadata.pop(run_id, None)
+        if meta := self.metadata.pop(run_id, None):
+            self._evict_sub_scanned(meta)
 
 
 class StreamMessagesHandlerV2(StreamMessagesHandler, _V2StreamingCallbackHandler):
