@@ -67,7 +67,7 @@ class DeltaChannel(Generic[Value], BaseChannel[Any, Any, Any]):
             blob (default `100`). Must be a positive int.
     """
 
-    __slots__ = ("value", "reducer", "snapshot_frequency", "_indexed_ops", "_idx")
+    __slots__ = ("value", "reducer", "snapshot_frequency", "_indexed_reducer", "_idx")
     value: Value | Any
 
     def __init__(
@@ -86,11 +86,11 @@ class DeltaChannel(Generic[Value], BaseChannel[Any, Any, Any]):
         super().__init__(typ)
         self.reducer = reducer
         self.snapshot_frequency = snapshot_frequency
-        self._indexed_ops: Any = getattr(
+        self._indexed_reducer: Any = getattr(
             reducer, "_langgraph_indexed_delta_reducer", None
         )
         self._idx: _IndexedMessageCache | None = (
-            _IndexedMessageCache() if self._indexed_ops is not None else None
+            _IndexedMessageCache() if self._indexed_reducer is not None else None
         )
         typ = _strip_extras(typ)
         if typ in (collections.abc.Sequence, collections.abc.MutableSequence):
@@ -171,9 +171,8 @@ class DeltaChannel(Generic[Value], BaseChannel[Any, Any, Any]):
                 self.value = base
                 self._idx.invalidate()
                 return
-            cold_step = self._indexed_ops[0]
             try:
-                result, index = cold_step(base, remaining)
+                result, index = self._indexed_reducer(base, remaining, None)
             except Exception:
                 self._idx.invalidate()
                 raise
@@ -208,36 +207,18 @@ class DeltaChannel(Generic[Value], BaseChannel[Any, Any, Any]):
             return True
         base = self.typ() if self.value is MISSING else self.value
         if self._idx is not None:
-            self.value = self._update_indexed(base, values)
+            try:
+                result, new_index = self._indexed_reducer(
+                    base, values, self._idx.take_working(base)
+                )
+            except Exception:
+                self._idx.invalidate()
+                raise
+            self.value = result
+            self._idx.store(result, new_index)
         else:
             self.value = self.reducer(base, list(values))
         return True
-
-    def _update_indexed(self, base: Any, values: Sequence[Any]) -> Any:
-        cache = self._idx
-        assert cache is not None
-        cold_step, warm_step, readonly_step = self._indexed_ops
-        try:
-            if cache.is_valid(base):
-                if cache.is_copy:
-                    readonly_res = readonly_step(base, values, cache.index)
-                    if readonly_res is not None:
-                        cache.invalidate()
-                        return readonly_res
-                working = list(base) if cache.snapshot_shared else cache.snapshot
-                assert cache.index is not None
-                index = cache.index.copy() if cache.index_shared else cache.index
-                warm_res = warm_step(working, values, index)
-                if warm_res is not None:
-                    result, new_index = warm_res
-                    cache.store(result, new_index)
-                    return result
-            result, new_index = cold_step(base, values)
-            cache.store(result, new_index)
-            return result
-        except Exception:
-            cache.invalidate()
-            raise
 
     def get(self) -> Any:
         if self.value is MISSING:

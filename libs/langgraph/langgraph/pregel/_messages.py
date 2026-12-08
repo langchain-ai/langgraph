@@ -504,44 +504,19 @@ def _messages_delta_reducer(
             break
 
     if len(msgs) * 4 < len(state_msgs):
+        right_ids = {m.id for m in msgs if m.id is not None}
         index: dict[str, int] = {}
-        if len(msgs) == 1:
-            target = msgs[0].id
-            if target is not None:
-                for i, m in enumerate(state_msgs):
-                    if m.id == target:
-                        index[target] = i
-        else:
-            right_ids = {m.id for m in msgs if m.id is not None}
-            if right_ids:
-                for i, m in enumerate(state_msgs):
-                    if m.id in right_ids:
-                        index[m.id] = i
+        if right_ids:
+            for i, m in enumerate(state_msgs):
+                if m.id in right_ids:
+                    index[m.id] = i
     else:
         index = {m.id: i for i, m in enumerate(state_msgs) if m.id is not None}
 
-    result: list[AnyMessage | None] = list(state_msgs)
-    removed = False
-    for msg in msgs:
-        mid = msg.id
-        if mid is None:
-            result.append(msg)
-        elif isinstance(msg, RemoveMessage):
-            if mid in index:
-                result[index[mid]] = None
-                del index[mid]
-                removed = True
-        elif mid in index:
-            result[index[mid]] = msg
-        else:
-            index[mid] = len(result)
-            result.append(msg)
-    if removed:
-        return [m for m in result if m is not None]
-    return cast("list[AnyMessage]", result)
+    return _apply_delta_msgs(list(state_msgs), msgs, index, update_index=False)
 
 
-def _apply_delta_msgs_indexed(
+def _apply_delta_msgs(
     result: list[AnyMessage | None],
     msgs: list[AnyMessage],
     index: dict[str, int],
@@ -581,16 +556,53 @@ def _apply_delta_msgs_indexed(
     return final
 
 
-def _messages_delta_cold(
-    state: list[AnyMessage], writes: Sequence[Any]
+def _delta_writes_match_index(
+    result: list[Any], msgs: list[AnyMessage], index: dict[str, int]
+) -> bool:
+    pending_new: set[str] | None = None
+    for msg in msgs:
+        mid = msg.id
+        if mid is None:
+            continue
+        existing_idx = index.get(mid)
+        if existing_idx is not None:
+            if result[existing_idx].id != mid:
+                return False
+        elif isinstance(msg, RemoveMessage):
+            if pending_new is None or mid not in pending_new:
+                return False
+        else:
+            if pending_new is None:
+                pending_new = set()
+            pending_new.add(mid)
+    return True
+
+
+def _messages_delta_indexed(
+    state: list[AnyMessage],
+    writes: Sequence[Any],
+    cached: tuple[list[Any], dict[str, int]] | None = None,
 ) -> tuple[list[AnyMessage], dict[str, int] | None]:
-    """Full delta-message merge returning `(result, index)` for channel caching."""
+    """Batch delta-message merge reusing a cached `(result, index)` when valid."""
+    msgs = _flatten_and_coerce_delta_writes(writes)
+    if cached is not None:
+        if not msgs:
+            return cast("list[AnyMessage]", cached[0]), cached[1]
+        for idx in range(len(msgs) - 1, -1, -1):
+            m = msgs[idx]
+            if isinstance(m, RemoveMessage) and m.id == REMOVE_ALL_MESSAGES:
+                fresh_index: dict[str, int] = {}
+                return _apply_delta_msgs(
+                    [], msgs[idx + 1 :], fresh_index, update_index=True
+                ), fresh_index
+        result, index = cached
+        if _delta_writes_match_index(result, msgs, index):
+            return _apply_delta_msgs(result, msgs, index, update_index=True), index
+
     if state and isinstance(state[0], BaseMessage):
         state_msgs = state
     else:
         state_msgs = cast("list[AnyMessage]", convert_to_messages(state))
-    msgs = _flatten_and_coerce_delta_writes(writes)
-
     for idx in range(len(msgs) - 1, -1, -1):
         m = msgs[idx]
         if isinstance(m, RemoveMessage) and m.id == REMOVE_ALL_MESSAGES:
@@ -598,7 +610,7 @@ def _messages_delta_cold(
             msgs = msgs[idx + 1 :]
             break
 
-    index: dict[str, int] = {}
+    index = {}
     non_none_count = 0
     for i, m in enumerate(state_msgs):
         mid = m.id
@@ -606,99 +618,11 @@ def _messages_delta_cold(
             non_none_count += 1
             index[mid] = i
     has_dups = len(index) < non_none_count
-
-    final = _apply_delta_msgs_indexed(
-        list(state_msgs), msgs, index, update_index=not has_dups
-    )
+    final = _apply_delta_msgs(list(state_msgs), msgs, index, update_index=not has_dups)
     return final, None if has_dups else index
 
 
-def _messages_delta_warm(
-    result: list[Any], writes: Sequence[Any], index: dict[str, int]
-) -> tuple[list[AnyMessage], dict[str, int] | None] | None:
-    """Apply `writes` onto an owned `(result, index)` pair in O(len(writes)) time."""
-    msgs = _flatten_and_coerce_delta_writes(writes)
-    if not msgs:
-        return cast("list[AnyMessage]", result), index
-
-    for idx in range(len(msgs) - 1, -1, -1):
-        m = msgs[idx]
-        if isinstance(m, RemoveMessage) and m.id == REMOVE_ALL_MESSAGES:
-            result = []
-            index = {}
-            msgs = msgs[idx + 1 :]
-            break
-    else:
-        pending_new: set[str] | None = None
-        for msg in msgs:
-            mid = msg.id
-            if mid is None:
-                continue
-            existing_idx = index.get(mid)
-            if existing_idx is not None:
-                if result[existing_idx].id != mid:
-                    return None
-            elif isinstance(msg, RemoveMessage):
-                if pending_new is None or mid not in pending_new:
-                    return None
-            else:
-                if pending_new is None:
-                    pending_new = set()
-                pending_new.add(mid)
-
-    final = _apply_delta_msgs_indexed(result, msgs, index, update_index=True)
-    return final, index
-
-
-def _messages_delta_readonly(
-    base: list[Any], writes: Sequence[Any], base_index: dict[str, int]
-) -> list[AnyMessage] | None:
-    """Apply `writes` against a shared read-only `base_index` without copying it."""
-    msgs = _flatten_and_coerce_delta_writes(writes)
-    if not msgs:
-        return list(base)
-
-    for msg in msgs:
-        if isinstance(msg, RemoveMessage):
-            return None
-        mid = msg.id
-        if mid is not None:
-            existing_idx = base_index.get(mid)
-            if existing_idx is not None and base[existing_idx].id != mid:
-                return None
-
-    result = list(base)
-    if len(msgs) == 1:
-        msg = msgs[0]
-        mid = msg.id
-        if mid is not None and (existing_idx := base_index.get(mid)) is not None:
-            result[existing_idx] = msg
-        else:
-            result.append(msg)
-        return result
-
-    overlay: dict[str, int] = {}
-    for msg in msgs:
-        mid = msg.id
-        if mid is None:
-            result.append(msg)
-            continue
-        existing_idx = overlay.get(mid)
-        if existing_idx is None:
-            existing_idx = base_index.get(mid)
-        if existing_idx is not None:
-            result[existing_idx] = msg
-        else:
-            overlay[mid] = len(result)
-            result.append(msg)
-    return result
-
-
-_messages_delta_reducer._langgraph_indexed_delta_reducer = (  # type: ignore[attr-defined]
-    _messages_delta_cold,
-    _messages_delta_warm,
-    _messages_delta_readonly,
-)
+_messages_delta_reducer._langgraph_indexed_delta_reducer = _messages_delta_indexed  # type: ignore[attr-defined]
 
 
 # Known role values (OpenAI-style) and type values (LangChain serialisation)

@@ -221,26 +221,16 @@ def add_messages(
             if m.id is None:
                 m.id = str(uuid.uuid4())
     elif len(right) * 4 < len(merged):
+        right_ids = {m.id for m in right}
         merged_by_id: dict[str, int] = {}
-        if len(right) == 1:
-            target = right[0].id
-            for i, m in enumerate(merged):
-                mid = m.id
-                if mid is None:
-                    mid = str(uuid.uuid4())
-                    m.id = mid
-                if mid == target:
-                    merged_by_id[mid] = i
-        else:
-            right_ids = {m.id for m in right}
-            for i, m in enumerate(merged):
-                mid = m.id
-                if mid is None:
-                    mid = str(uuid.uuid4())
-                    m.id = mid
-                if mid in right_ids:
-                    merged_by_id[mid] = i
-        merged = _apply_right_messages(merged, right, merged_by_id)
+        for i, m in enumerate(merged):
+            mid = m.id
+            if mid is None:
+                mid = str(uuid.uuid4())
+                m.id = mid
+            if mid in right_ids:
+                merged_by_id[mid] = i
+        merged = _apply_right_indexed(merged, right, merged_by_id, update_index=False)
     else:
         merged_by_id = {}
         for i, m in enumerate(merged):
@@ -249,7 +239,7 @@ def add_messages(
                 mid = str(uuid.uuid4())
                 m.id = mid
             merged_by_id[mid] = i
-        merged = _apply_right_messages(merged, right, merged_by_id)
+        merged = _apply_right_indexed(merged, right, merged_by_id, update_index=False)
 
     if format == "langchain-openai":
         merged = _format_messages(merged)
@@ -259,30 +249,6 @@ def add_messages(
     else:
         pass
 
-    return merged
-
-
-def _apply_right_messages(
-    merged: list[Any], right: list[Any], merged_by_id: dict[str, int]
-) -> list[Any]:
-    ids_to_remove: set[str] = set()
-    for m in right:
-        if (existing_idx := merged_by_id.get(m.id)) is not None:
-            if isinstance(m, RemoveMessage):
-                ids_to_remove.add(m.id)
-            else:
-                ids_to_remove.discard(m.id)
-                merged[existing_idx] = m
-        else:
-            if isinstance(m, RemoveMessage):
-                raise ValueError(
-                    f"Attempting to delete a message with an ID that doesn't exist ('{m.id}')"
-                )
-
-            merged_by_id[m.id] = len(merged)
-            merged.append(m)
-    if ids_to_remove:
-        merged = [m for m in merged if m.id not in ids_to_remove]
     return merged
 
 
@@ -330,15 +296,36 @@ def _apply_right_indexed(
     return merged
 
 
-def _add_messages_cold(
-    left: Messages, right: Messages
+def _right_matches_index(
+    merged: list[Any], right: list[Any], index: dict[str, int]
+) -> bool:
+    pending_new: set[str] | None = None
+    for m in right:
+        mid = m.id
+        if mid is None:
+            continue
+        existing_idx = index.get(mid)
+        if existing_idx is not None:
+            if merged[existing_idx].id != mid:
+                return False
+        elif isinstance(m, RemoveMessage):
+            if pending_new is None or mid not in pending_new:
+                return False
+        else:
+            if pending_new is None:
+                pending_new = set()
+            pending_new.add(mid)
+    return True
+
+
+def _add_messages_indexed(
+    left: Messages,
+    right: Messages,
+    cached: tuple[list[Any], dict[str, int]] | None = None,
 ) -> tuple[list[Any], dict[str, int] | None]:
-    """Full `add_messages` merge returning `(merged, index)` for channel caching."""
-    if not isinstance(left, list):
-        left = [left]  # type: ignore[assignment]
+    """Merge `right` into `left`, reusing a cached `(merged, index)` when valid."""
     if not isinstance(right, list):
         right = [right]  # type: ignore[assignment]
-    left = _coerce_to_messages(left)
     right = _coerce_to_messages(right)
 
     remove_all_idx = None
@@ -348,6 +335,19 @@ def _add_messages_cold(
         if isinstance(m, RemoveMessage) and m.id == REMOVE_ALL_MESSAGES:
             remove_all_idx = idx
 
+    if cached is not None:
+        if remove_all_idx is not None:
+            return right[remove_all_idx + 1 :], None
+        if not right:
+            return cached
+        merged, index = cached
+        if _right_matches_index(merged, right, index):
+            merged = _apply_right_indexed(merged, right, index, update_index=True)
+            return merged, index
+
+    if not isinstance(left, list):
+        left = [left]  # type: ignore[assignment]
+    left = _coerce_to_messages(left)
     if remove_all_idx is not None:
         for m in left:
             if m.id is None:
@@ -355,150 +355,21 @@ def _add_messages_cold(
         return right[remove_all_idx + 1 :], None
 
     merged = left.copy()
-    merged_by_id: dict[str, int] = {}
+    index = {}
     for i, m in enumerate(merged):
         mid = m.id
         if mid is None:
             mid = str(uuid.uuid4())
             m.id = mid
-        merged_by_id[mid] = i
-    has_dups = len(merged_by_id) < len(merged)
-    merged = _apply_right_indexed(
-        merged, right, merged_by_id, update_index=not has_dups
-    )
-    return merged, None if has_dups else merged_by_id
+        index[mid] = i
+    has_dups = len(index) < len(merged)
+    merged = _apply_right_indexed(merged, right, index, update_index=not has_dups)
+    return merged, None if has_dups else index
 
 
-def _add_messages_warm(
-    merged: list[Any], right: Messages, index: dict[str, int]
-) -> tuple[list[Any], dict[str, int] | None] | None:
-    """Apply `right` onto an owned `(merged, index)` pair in O(len(right)) time."""
-    if not isinstance(right, list):
-        right = [right]  # type: ignore[assignment]
-    right = _coerce_to_messages(right)
-
-    remove_all_idx = None
-    for idx, m in enumerate(right):
-        if m.id is None:
-            m.id = str(uuid.uuid4())
-        if isinstance(m, RemoveMessage) and m.id == REMOVE_ALL_MESSAGES:
-            remove_all_idx = idx
-
-    if remove_all_idx is not None:
-        return right[remove_all_idx + 1 :], None
-    if not right:
-        return merged, index
-
-    if len(right) == 1:
-        m = right[0]
-        mid = m.id
-        existing_idx = index.get(mid)
-        if existing_idx is None:
-            if isinstance(m, RemoveMessage):
-                return None
-            index[mid] = len(merged)
-            merged.append(m)
-            return merged, index
-        if merged[existing_idx].id != mid:
-            return None
-        if isinstance(m, RemoveMessage):
-            if existing_idx == len(merged) - 1:
-                merged.pop()
-                del index[mid]
-            else:
-                del merged[existing_idx]
-                del index[mid]
-                for j in range(existing_idx, len(merged)):
-                    index[merged[j].id] = j
-            return merged, index
-        merged[existing_idx] = m
-        return merged, index
-
-    pending_new: set[str] | None = None
-    for m in right:
-        mid = m.id
-        existing_idx = index.get(mid)
-        if existing_idx is not None:
-            if merged[existing_idx].id != mid:
-                return None
-        elif isinstance(m, RemoveMessage):
-            if pending_new is None or mid not in pending_new:
-                return None
-        else:
-            if pending_new is None:
-                pending_new = set()
-            pending_new.add(mid)
-
-    merged = _apply_right_indexed(merged, right, index, update_index=True)
-    return merged, index
-
-
-def _add_messages_readonly(
-    left: list[Any], right: Messages, base_index: dict[str, int]
-) -> list[Any] | None:
-    """Apply `right` against a shared read-only `base_index` without copying it."""
-    if not isinstance(right, list):
-        right = [right]  # type: ignore[assignment]
-    right = _coerce_to_messages(right)
-
-    remove_all_idx = None
-    for idx, m in enumerate(right):
-        if m.id is None:
-            m.id = str(uuid.uuid4())
-        if isinstance(m, RemoveMessage) and m.id == REMOVE_ALL_MESSAGES:
-            remove_all_idx = idx
-
-    if remove_all_idx is not None:
-        return right[remove_all_idx + 1 :]
-    if not right:
-        return left.copy()
-
-    if len(right) == 1:
-        m = right[0]
-        if isinstance(m, RemoveMessage):
-            return None
-        mid = m.id
-        existing_idx = base_index.get(mid)
-        if existing_idx is not None:
-            if left[existing_idx].id != mid:
-                return None
-            merged = left.copy()
-            merged[existing_idx] = m
-            return merged
-        merged = left.copy()
-        merged.append(m)
-        return merged
-
-    for m in right:
-        if isinstance(m, RemoveMessage):
-            return None
-        existing_idx = base_index.get(m.id)
-        if existing_idx is not None and left[existing_idx].id != m.id:
-            return None
-
-    merged = left.copy()
-    overlay: dict[str, int] = {}
-    for m in right:
-        mid = m.id
-        existing_idx = overlay.get(mid)
-        if existing_idx is None:
-            existing_idx = base_index.get(mid)
-        if existing_idx is not None:
-            merged[existing_idx] = m
-        else:
-            overlay[mid] = len(merged)
-            merged.append(m)
-    return merged
-
-
-_ADD_MESSAGES_INDEXED_OPS = (
-    _add_messages_cold,
-    _add_messages_warm,
-    _add_messages_readonly,
-)
-add_messages._langgraph_indexed_reducer = _ADD_MESSAGES_INDEXED_OPS  # type: ignore[attr-defined]
+add_messages._langgraph_indexed_reducer = _add_messages_indexed  # type: ignore[attr-defined]
 cast(Callable[[], partial], add_messages)().func._langgraph_indexed_reducer = (  # type: ignore[attr-defined]
-    _ADD_MESSAGES_INDEXED_OPS
+    _add_messages_indexed
 )
 
 

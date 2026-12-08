@@ -28,7 +28,6 @@ class _IndexedMessageCache:
         "snapshot_shared",
         "index",
         "index_shared",
-        "is_copy",
     )
 
     def __init__(self) -> None:
@@ -37,7 +36,6 @@ class _IndexedMessageCache:
         self.snapshot_shared: bool = False
         self.index: dict[str, int] | None = None
         self.index_shared: bool = False
-        self.is_copy: bool = False
 
     def invalidate(self) -> None:
         self.tracked_list = None
@@ -45,15 +43,19 @@ class _IndexedMessageCache:
         self.snapshot_shared = False
         self.index = None
         self.index_shared = False
-        self.is_copy = False
 
-    def is_valid(self, current: Any) -> bool:
+    def take_working(self, current: Any) -> tuple[list[Any], dict[str, int]] | None:
         if self.index is None or current is not self.tracked_list:
-            return False
+            return None
         try:
-            return bool(current == self.snapshot)
+            if not (current == self.snapshot):
+                return None
         except Exception:
-            return False
+            return None
+        working = current.copy() if self.snapshot_shared else self.snapshot
+        index = self.index.copy() if self.index_shared else self.index
+        assert working is not None
+        return working, index
 
     def store(self, result: list[Any], index: dict[str, int] | None) -> None:
         if index is None:
@@ -64,7 +66,6 @@ class _IndexedMessageCache:
         self.snapshot_shared = False
         self.index = index
         self.index_shared = False
-        self.is_copy = False
 
     def fork(self, new_tracked_list: Any) -> "_IndexedMessageCache":
         forked = _IndexedMessageCache()
@@ -76,7 +77,6 @@ class _IndexedMessageCache:
             forked.snapshot_shared = True
             forked.index = self.index
             forked.index_shared = True
-            forked.is_copy = True
         return forked
 
 
@@ -149,14 +149,14 @@ class BinaryOperatorAggregate(Generic[Value], BaseChannel[Value, Value, Value]):
     ```
     """
 
-    __slots__ = ("value", "operator", "_indexed_ops", "_idx")
+    __slots__ = ("value", "operator", "_indexed_reducer", "_idx")
 
     def __init__(self, typ: type[Value], operator: Callable[[Value, Value], Value]):
         super().__init__(typ)
         self.operator = operator
-        self._indexed_ops: Any = _get_indexed_reducer(operator)
+        self._indexed_reducer: Any = _get_indexed_reducer(operator)
         self._idx: _IndexedMessageCache | None = (
-            _IndexedMessageCache() if self._indexed_ops is not None else None
+            _IndexedMessageCache() if self._indexed_reducer is not None else None
         )
         # special forms from typing or collections.abc are not instantiable
         # so we need to replace them with their concrete counterparts
@@ -234,26 +234,15 @@ class BinaryOperatorAggregate(Generic[Value], BaseChannel[Value, Value, Value]):
     def _update_indexed(self, values: Sequence[Value]) -> bool:
         cache = self._idx
         assert cache is not None
-        cold_step, warm_step, readonly_step = self._indexed_ops
         if self.value is MISSING:
             self.value = values[0]
             values = values[1:]
             cache.invalidate()
             if not values:
                 return True
-        if cache.is_copy and len(values) == 1 and cache.is_valid(self.value):
-            is_overwrite, overwrite_value = _get_overwrite(values[0])
-            if is_overwrite:
-                self.value = overwrite_value
-                cache.invalidate()
-                return True
-            readonly_res = readonly_step(self.value, values[0], cache.index)
-            if readonly_res is not None:
-                self.value = readonly_res
-                cache.invalidate()
-                return True
         seen_overwrite = False
         prepared = False
+        cached: tuple[list[Any], dict[str, int]] | None = None
         merged: list[Any] | None = None
         index: dict[str, int] | None = None
         try:
@@ -268,6 +257,7 @@ class BinaryOperatorAggregate(Generic[Value], BaseChannel[Value, Value, Value]):
                         raise InvalidUpdateError(msg)
                     self.value = overwrite_value
                     seen_overwrite = True
+                    cached = None
                     merged = None
                     index = None
                     continue
@@ -275,24 +265,10 @@ class BinaryOperatorAggregate(Generic[Value], BaseChannel[Value, Value, Value]):
                     continue
                 if not prepared:
                     prepared = True
-                    if cache.is_valid(self.value):
-                        merged = (
-                            self.value.copy()
-                            if cache.snapshot_shared
-                            else cache.snapshot
-                        )
-                        assert cache.index is not None
-                        index = (
-                            cache.index.copy() if cache.index_shared else cache.index
-                        )
-                if index is not None and merged is not None:
-                    warm_res = warm_step(merged, value, index)
-                    if warm_res is not None:
-                        merged, index = warm_res
-                        self.value = merged  # type: ignore[assignment]
-                        continue
-                merged, index = cold_step(self.value, value)
+                    cached = cache.take_working(self.value)
+                merged, index = self._indexed_reducer(self.value, value, cached)
                 self.value = merged  # type: ignore[assignment]
+                cached = (merged, index) if index is not None else None
         except Exception:
             cache.invalidate()
             raise
