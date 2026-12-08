@@ -8,6 +8,7 @@ from typing import Any, Protocol, TypeVar, cast
 import click.exceptions
 
 _T = TypeVar("_T")
+_TERMINATE_TIMEOUT = 5.0
 
 
 class CommandRunner(Protocol):
@@ -116,6 +117,17 @@ async def subp_exec(
                     proc.terminate()
                 except (ProcessLookupError, KeyboardInterrupt):
                     pass
+                try:
+                    await asyncio.wait_for(
+                        asyncio.shield(proc.wait()), timeout=_TERMINATE_TIMEOUT
+                    )
+                except (TimeoutError, asyncio.CancelledError):
+                    if proc.returncode is None:
+                        try:
+                            proc.kill()
+                        except ProcessLookupError:
+                            pass
+                        await proc.wait()
 
             if sys.platform == "win32":
                 signal.signal(signal.SIGINT, original_sigint_handler)
