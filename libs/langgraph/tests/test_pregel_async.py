@@ -78,6 +78,7 @@ from langgraph.types import (
     Command,
     Durability,
     Interrupt,
+    Overwrite,
     PregelTask,
     RetryPolicy,
     Send,
@@ -7922,6 +7923,68 @@ async def test_stream_messages_dedupe_inputs() -> None:
     assert len(chunks) == 1
     assert chunks[0][0] == AIMessage("hi", id="1")
     assert chunks[0][1]["langgraph_node"] == "call_model"
+
+
+async def test_stream_messages_dedupe_growing_history() -> None:
+    """Each message is emitted once, by the node that adds it, as the history
+    grows, is handed to a subgraph, and is replaced by a shorter list."""
+
+    async def model(state):
+        return Command(update={"messages": [AIMessage("a1", id="a1")]})
+
+    async def inner_model(state):
+        return {"messages": [*state["messages"], AIMessage("a2", id="a2")]}
+
+    subgraph = (
+        StateGraph(MessagesState)
+        .add_sequence(
+            [
+                ("inner_noop", lambda state: {}),
+                ("inner_model", inner_model),
+                ("inner_echo", lambda state: state),
+            ]
+        )
+        .add_edge(START, "inner_noop")
+        .compile()
+    )
+
+    async def trim(state):
+        return {"messages": Overwrite(state["messages"][-2:])}
+
+    async def after_trim(state):
+        return {"messages": [*state["messages"], AIMessage("a3", id="a3")]}
+
+    graph = (
+        StateGraph(MessagesState)
+        .add_sequence(
+            [
+                ("noop", lambda state: {}),
+                ("model", model),
+                ("echo", lambda state: state),
+                ("sub", subgraph),
+                ("trim", trim),
+                ("after_trim", after_trim),
+                ("final_echo", lambda state: state),
+            ]
+        )
+        .add_edge(START, "noop")
+        .compile()
+    )
+
+    history = [
+        HumanMessage(f"h{i}", id=f"h{i}")
+        if i % 2 == 0
+        else AIMessage(f"h{i}", id=f"h{i}")
+        for i in range(20)
+    ]
+    chunks = [
+        (msg.id, meta["langgraph_node"])
+        async for _, (msg, meta) in graph.astream(
+            {"messages": history}, stream_mode="messages", subgraphs=True
+        )
+    ]
+
+    assert chunks == [("a1", "model"), ("a2", "inner_model"), ("a3", "after_trim")]
 
 
 async def test_stream_messages_dedupe_state(

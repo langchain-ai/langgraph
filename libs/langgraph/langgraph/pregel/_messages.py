@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import copy
 import logging
+import operator
 import uuid
 from collections.abc import (
     AsyncIterator,
     Callable,
+    Iterable,
     Iterator,
     Mapping,
     MutableSequence,
@@ -130,6 +132,8 @@ class StreamMessagesHandler(BaseCallbackHandler, _StreamingCallbackHandler):
         self.subgraphs = subgraphs
         self.metadata: dict[UUID, Meta] = {}
         self.seen: set[int | str] = set()
+        self._scanned: dict[str, list[Any]] = {}
+        """Per state key, a copy of the last input list scanned into `seen`."""
         self.parent_ns = parent_ns
 
     def _emit(self, meta: Meta, message: BaseMessage, *, dedupe: bool = False) -> None:
@@ -244,15 +248,42 @@ class StreamMessagesHandler(BaseCallbackHandler, _StreamingCallbackHandler):
             if not self.subgraphs and len(ns) > 0 and ns != self.parent_ns:
                 return
             self.metadata[run_id] = (ns, metadata)
-            for value in _state_values(inputs):
+            for key, value in _state_items(inputs):
                 if isinstance(value, BaseMessage):
                     if value.id is not None:
                         self.seen.add(value.id)
+                elif isinstance(value, list):
+                    self._see_list(key, value)
                 elif isinstance(value, Sequence) and not isinstance(value, str):
-                    for item in value:
-                        if isinstance(item, BaseMessage):
-                            if item.id is not None:
-                                self.seen.add(item.id)
+                    self._see(value)
+
+    def _see(self, items: Iterable[Any]) -> None:
+        for item in items:
+            if isinstance(item, BaseMessage) and item.id is not None:
+                self.seen.add(item.id)
+
+    def _see_list(self, key: str, items: list[Any]) -> None:
+        """Add the ids of the messages in a node's input list to `seen`.
+
+        Successive nodes usually get the same list, or a new list that starts
+        with the same objects plus a few appended messages. When `items`
+        starts with the objects of the last list scanned for `key`, only the
+        items after them are scanned; otherwise all of `items` is. The
+        comparison is by identity against a copy taken at scan time, so a list
+        changed in place is scanned again.
+        """
+        scanned = self._scanned.get(key)
+        if (
+            scanned is not None
+            and len(items) >= len(scanned)
+            and all(map(operator.is_, items, scanned))
+        ):
+            new = items[len(scanned) :]
+            scanned.extend(new)
+        else:
+            new = items
+            self._scanned[key] = list(items)
+        self._see(new)
 
     def on_chain_end(
         self,
