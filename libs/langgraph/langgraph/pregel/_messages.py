@@ -52,9 +52,17 @@ T = TypeVar("T")
 Meta = tuple[tuple[str, ...], dict[str, Any]]
 
 
-def _state_values(obj: Any) -> Sequence[Any]:
-    """Extract top-level field values from a state object (dict, BaseModel, or dataclass)."""
-    return [v for _, v in _state_items(obj)]
+def _state_values(obj: Any, keys: Sequence[str] | None = None) -> Sequence[Any]:
+    """Extract top-level field values from a state object (dict, BaseModel, or dataclass).
+
+    If `keys` is provided, only those fields are returned. This lets
+    `stream_mode="messages"` be restricted to specific state keys, so internal
+    message fields are not leaked to the client (#6798).
+    """
+    items = _state_items(obj)
+    if keys is None:
+        return [v for _, v in items]
+    return [v for k, v in items if k in keys]
 
 
 def _state_items(obj: object) -> Sequence[tuple[str, object]]:
@@ -101,6 +109,7 @@ class StreamMessagesHandler(BaseCallbackHandler, _StreamingCallbackHandler):
         subgraphs: bool,
         *,
         parent_ns: tuple[str, ...] | None = None,
+        state_keys: Sequence[str] | None = None,
     ) -> None:
         """Configure the handler to stream messages from LLMs and nodes.
 
@@ -131,6 +140,7 @@ class StreamMessagesHandler(BaseCallbackHandler, _StreamingCallbackHandler):
         self.metadata: dict[UUID, Meta] = {}
         self.seen: set[int | str] = set()
         self.parent_ns = parent_ns
+        self.state_keys = state_keys
 
     def _emit(self, meta: Meta, message: BaseMessage, *, dedupe: bool = False) -> None:
         if dedupe and message.id in self.seen:
@@ -149,7 +159,7 @@ class StreamMessagesHandler(BaseCallbackHandler, _StreamingCallbackHandler):
                 if isinstance(value, BaseMessage):
                     self._emit(meta, value, dedupe=True)
         else:
-            for value in _state_values(response):
+            for value in _state_values(response, self.state_keys):
                 if isinstance(value, BaseMessage):
                     self._emit(meta, value, dedupe=True)
                 elif isinstance(value, Sequence):
@@ -334,8 +344,9 @@ class StreamMessagesHandlerV2(StreamMessagesHandler, _V2StreamingCallbackHandler
         subgraphs: bool,
         *,
         parent_ns: tuple[str, ...] | None = None,
+        state_keys: Sequence[str] | None = None,
     ) -> None:
-        super().__init__(stream, subgraphs, parent_ns=parent_ns)
+        super().__init__(stream, subgraphs, parent_ns=parent_ns, state_keys=state_keys)
         self._streamed_run_ids: set[UUID] = set()
 
     def _find_and_emit_messages(self, meta: Meta, response: Any) -> None:
@@ -355,7 +366,7 @@ class StreamMessagesHandlerV2(StreamMessagesHandler, _V2StreamingCallbackHandler
                 ):
                     self._emit(meta, value, dedupe=True)
         else:
-            for value in _state_values(response):
+            for value in _state_values(response, self.state_keys):
                 if isinstance(value, BaseMessage) and not isinstance(
                     value, ToolMessage
                 ):
