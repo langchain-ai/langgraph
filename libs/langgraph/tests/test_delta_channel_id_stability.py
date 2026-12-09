@@ -26,6 +26,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from pydantic import BaseModel
 from typing_extensions import TypedDict
 
+from langgraph.channels.binop import BinaryOperatorAggregate
 from langgraph.channels.delta import DeltaChannel
 from langgraph.channels.last_value import LastValue
 from langgraph.graph import END, START, StateGraph
@@ -34,7 +35,7 @@ from langgraph.graph.message import (
     add_messages,
     input_message_id,
 )
-from langgraph.pregel import NodeBuilder, Pregel
+from langgraph.pregel import NodeBuilder, Pregel, _messages
 from langgraph.types import Command, Durability, Overwrite, interrupt
 
 pytestmark = pytest.mark.anyio
@@ -1121,3 +1122,56 @@ def test_an_auto_id_names_its_message_after_a_subgraph(
 
     saved = [(m.content, m.id) for m in graph.get_state(config).values["messages"]]
     assert saved == ([("edited", AUTO_ID)] if edit else []) + [("sub", "sub")]
+
+
+def test_stamped_writes_keep_their_containers_and_skip_saved_ids(mocker: Any) -> None:
+    spec = BinaryOperatorAggregate(list, add_messages)
+    saved = spec.from_checkpoint([HumanMessage("saved", id=AUTO_ID)])
+    lookup = mocker.spy(_messages, "_saved_message_ids")
+    stamped = HumanMessage("stamped", id="lc_run-1")
+    auto = HumanMessage("auto", id=AUTO_ID)
+    removal = RemoveMessage(id=AUTO_ID)
+    messages = [stamped, auto, removal]
+    opaque = {"nested": [[{"role": "user", "content": "not a message write"}]]}
+    writes: list[tuple[str, object]] = [
+        ("messages", messages),
+        ("other", opaque),
+        ("other", "text"),
+    ]
+    original_writes = writes.copy()
+
+    _messages.ensure_message_ids(
+        {"messages": spec}, writes, input_run_id=RUN_ID, saved={"messages": saved}
+    )
+
+    assert all(new is original for new, original in zip(writes, original_writes))
+    assert stamped.id == "lc_run-1"
+    assert auto.id == AUTO_ID
+    assert removal.id == AUTO_ID
+    lookup.assert_not_called()
+
+
+def test_mixed_overwrite_copies_only_the_changed_containers() -> None:
+    spec = BinaryOperatorAggregate(list, add_messages)
+    existing = HumanMessage("kept", id=AUTO_ID)
+    missing = HumanMessage("missing", id=None)
+    removal = RemoveMessage(id=AUTO_ID)
+    wire = {"role": "user", "content": "wire"}
+    opaque = {"nested": [{"text": "unchanged"}]}
+    pair = ["user", "pair"]
+    value = Overwrite((existing, missing, wire, opaque, pair, removal))
+    writes: list[tuple[str, object]] = [("messages", value)]
+
+    _messages.ensure_message_ids({"messages": spec}, writes)
+
+    assert isinstance(writes[0][1], Overwrite)
+    (kept, stamped, stamped_wire, unchanged, converted, removed) = writes[0][1].value
+    assert isinstance(writes[0][1].value, tuple)
+    assert kept is existing and kept.id == AUTO_ID
+    assert stamped is missing and uuid.UUID(stamped.id).version == 4
+    assert stamped_wire is not wire and uuid.UUID(stamped_wire["id"]).version == 4
+    assert unchanged is opaque
+    assert isinstance(converted, HumanMessage) and converted.content == "pair"
+    assert removed is removal and removed.id == AUTO_ID
+    assert value.value[2] is wire and "id" not in wire
+    assert value.value[4] is pair and pair == ["user", "pair"]
