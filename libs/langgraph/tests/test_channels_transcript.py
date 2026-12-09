@@ -1,4 +1,4 @@
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Annotated, Any
 
 import pytest
@@ -419,6 +419,26 @@ def test_message_edited_in_place_and_written_back_forks() -> None:
     write = thread.put(ch, changed=True)
     assert (write.parent_transcript_id, write.fork_seq) == (original.transcript_id, 1)
     assert [e.message_id for e in write.entries] == ["a0", "t0"]
+    assert [c["id"] for c in write.entries[0].value.tool_calls] == ["c1"]
+
+
+@pytest.mark.parametrize(
+    "write_back",
+    [lambda m: m, lambda m: m.model_copy(deep=True)],
+    ids=["itself", "copy"],
+)
+def test_message_changed_inside_a_field_and_written_back_forks(
+    write_back: Callable[[AIMessage], AIMessage],
+) -> None:
+    thread = Thread()
+    original = thread.step([[h("h0"), a("a0", tool_calls=CALLS)]])
+
+    ch = thread.load()
+    last = ch.get()[-1]
+    last.tool_calls.pop()
+    assert ch.update([[write_back(last)]]) is True
+    write = thread.put(ch, changed=True)
+    assert (write.parent_transcript_id, write.fork_seq) == (original.transcript_id, 1)
     assert [c["id"] for c in write.entries[0].value.tool_calls] == ["c1"]
 
 

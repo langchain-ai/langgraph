@@ -3,6 +3,7 @@ from __future__ import annotations
 import operator
 import uuid
 from collections.abc import Sequence
+from copy import deepcopy
 from typing import Any, Self
 
 from langgraph.checkpoint.serde.types import (
@@ -65,9 +66,10 @@ class TranscriptChannel(BaseChannel[list, Any, Any]):
       too, at the stored head.
 
     Only writes reach the transcript. A list or message changed in place must be
-    written back, and a message written back counts as changed when one of its
-    fields was assigned. A change made inside a field's value, such as appending
-    to `tool_calls`, is not seen: assign the field, or write a copy.
+    written back, as itself or as a copy. The channel keeps a deep copy of each
+    message as it was last written or loaded, and a message written back counts
+    as changed when it differs from that copy, including inside a field's value
+    such as `tool_calls`.
 
     A thread whose checkpoint holds a plain list, or a `DeltaChannel` snapshot,
     keeps behaving like `add_messages` for its whole life and never writes a
@@ -77,7 +79,7 @@ class TranscriptChannel(BaseChannel[list, Any, Any]):
     __slots__ = (
         "_value",
         "_log",
-        "_fields",
+        "_copies",
         "_plain",
         "_transcript_id",
         "_saved_id",
@@ -87,7 +89,7 @@ class TranscriptChannel(BaseChannel[list, Any, Any]):
 
     _value: list[Any]
     _log: list[Any]
-    _fields: dict[int, tuple[Any, tuple[Any, ...] | None]]
+    _copies: dict[int, tuple[Any, Any]]
     _plain: bool
     _transcript_id: str | None
     _saved_id: str | None
@@ -100,9 +102,11 @@ class TranscriptChannel(BaseChannel[list, Any, Any]):
         # Nodes get `_value` and may change it in place; `_log` is the list as
         # last written, which is what the transcript stores.
         self._log = []
-        # Keyed by `id(message)`; holding the message keeps that id from being
-        # reused while its field values are kept.
-        self._fields = {}
+        # Keyed by `id(message)` for each message in `_log`: the message, which
+        # keeps that id from being reused, and a deep copy of it as last written
+        # or loaded. Nodes may change the message itself in place, so a written
+        # message is compared with the copy.
+        self._copies = {}
         self._plain = False
         self._transcript_id = None
         self._saved_id = None
@@ -127,7 +131,7 @@ class TranscriptChannel(BaseChannel[list, Any, Any]):
         new.key = self.key
         new._value = self._value
         new._log = self._log
-        new._fields = self._fields.copy()
+        new._copies = self._copies.copy()
         new._plain = self._plain
         new._transcript_id = self._transcript_id
         new._saved_id = self._saved_id
@@ -161,7 +165,7 @@ class TranscriptChannel(BaseChannel[list, Any, Any]):
             )
         new._value = [e.value for e in checkpoint.entries]
         new._log = list(new._value)
-        new._fields = {id(m): (m, _field_values(m)) for m in new._log}
+        new._copies = {id(m): (m, deepcopy(m)) for m in new._log}
         new._transcript_id = new._saved_id = checkpoint.transcript_id
         new._base = len(checkpoint.entries)
         new._has_later_entries = checkpoint.has_later_entries
@@ -180,7 +184,7 @@ class TranscriptChannel(BaseChannel[list, Any, Any]):
                 f"{type(new).__name__}"
             )
         old = self._log
-        k = _first_change(old, new)
+        k = self._first_change(new)
         edited = self._first_changed_in_place(values)
         if edited is not None and (k is None or edited < k):
             k = edited
@@ -201,9 +205,9 @@ class TranscriptChannel(BaseChannel[list, Any, Any]):
         elif self._transcript_id is None:
             self._transcript_id = str(uuid.uuid4())
         for m in old[k:]:
-            self._fields.pop(id(m), None)
+            self._copies.pop(id(m), None)
         for m in new[k:]:
-            self._fields[id(m)] = (m, _field_values(m))
+            self._copies[id(m)] = (m, deepcopy(m))
         self._log = old[:k] + new[k:]
         self._value = new
         return True
@@ -256,9 +260,22 @@ class TranscriptChannel(BaseChannel[list, Any, Any]):
         self._saved_id = ref.transcript_id
         self._base = ref.head
 
+    def _first_change(self, new: list[Any]) -> int | None:
+        """Index of the first position where `new` differs from `_log`, or `None`."""
+        old = self._log
+        # `add_messages` keeps the old message objects it does not replace, so an
+        # identity check settles the common append case without comparing content.
+        if not all(map(operator.is_, old, new)):
+            for i, (a, b) in enumerate(zip(old, new)):
+                if a is not b and self._differs(a, b):
+                    return i
+        if len(old) == len(new):
+            return None
+        return min(len(old), len(new))
+
     def _first_changed_in_place(self, values: Sequence[Any]) -> int | None:
-        """Position of the first entry whose message was written back with a
-        field assigned since it was recorded, or `None`.
+        """Position of the first entry whose message was written back changed
+        since it was last written or loaded, or `None`.
         """
         changed = set()
         for value in values:
@@ -266,12 +283,18 @@ class TranscriptChannel(BaseChannel[list, Any, Any]):
             if is_overwrite:
                 value = overwrite
             for m in value if isinstance(value, list) else (value,):
-                recorded = self._fields.get(id(m))
-                if recorded is not None and recorded[1] != _field_values(m):
+                if id(m) in self._copies and self._differs(m, m):
                     changed.add(id(m))
         if not changed:
             return None
         return next((i for i, m in enumerate(self._log) if id(m) in changed), None)
+
+    def _differs(self, old: Any, new: Any) -> bool:
+        """Whether `new` differs from `old` as it was last written or loaded."""
+        recorded = self._copies.get(id(old))
+        # Missing only for a message listed twice whose later position was dropped.
+        before = old if recorded is None else recorded[1]
+        return before.id != getattr(new, "id", None) or before != new
 
 
 def _reduce(value: Any, values: Sequence[Any]) -> Any:
@@ -295,21 +318,3 @@ def _reduce(value: Any, values: Sequence[Any]) -> Any:
         elif not seen_overwrite:
             value = add_messages(value, v)
     return value
-
-
-def _first_change(old: list[Any], new: list[Any]) -> int | None:
-    """Index of the first position where `new` differs from `old`, or `None`."""
-    # `add_messages` keeps the old message objects it does not replace, so an
-    # identity check settles the common append case without comparing content.
-    if not all(map(operator.is_, old, new)):
-        for i, (a, b) in enumerate(zip(old, new)):
-            if a is not b and (a.id != getattr(b, "id", None) or a != b):
-                return i
-    if len(old) == len(new):
-        return None
-    return min(len(old), len(new))
-
-
-def _field_values(message: Any) -> tuple[Any, ...] | None:
-    attrs = getattr(message, "__dict__", None)
-    return None if attrs is None else tuple(attrs.values())
