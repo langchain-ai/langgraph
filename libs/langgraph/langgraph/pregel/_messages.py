@@ -789,9 +789,9 @@ def ensure_message_ids(
         if ch == START:
             new_value = _input_with_message_ids(channels, value, run_id, saved)
         else:
-            known = _known_ids(saved.get(ch))
+            saved_ids = _lazy_saved_ids(saved.get(ch))
             new_value = _channel_value_with_message_ids(
-                channels.get(ch), value, _input_ids(run_id, ch, known), known
+                channels.get(ch), value, _input_ids(run_id, ch, saved_ids), saved_ids
             )
         if new_value is not value:
             cast(MutableSequence[tuple[str, object]], writes)[i] = (ch, new_value)
@@ -800,7 +800,7 @@ def ensure_message_ids(
 InputIds = Callable[[int], str]
 """The id of the input message at an index, for one channel."""
 
-KnownIds = Callable[[], frozenset[str]]
+SavedIds = Callable[[], frozenset[str]]
 """The message ids saved in one channel, read on first call."""
 
 
@@ -823,16 +823,16 @@ def auto_id_uuid(id: str) -> str:
     return id[len(LC_AUTO_PREFIX) :]
 
 
-def _known_ids(channel: BaseChannel | None) -> KnownIds:
+def _lazy_saved_ids(channel: BaseChannel | None) -> SavedIds:
     ids: frozenset[str] | None = None
 
-    def known() -> frozenset[str]:
+    def saved_ids() -> frozenset[str]:
         nonlocal ids
         if ids is None:
             ids = _saved_message_ids(channel)
         return ids
 
-    return known
+    return saved_ids
 
 
 def _as_uuid(run_id: str | UUID | None) -> UUID | None:
@@ -846,13 +846,13 @@ def _as_uuid(run_id: str | UUID | None) -> UUID | None:
     return None
 
 
-def _input_ids(run_id: UUID | None, key: str, known: KnownIds) -> InputIds | None:
+def _input_ids(run_id: UUID | None, key: str, saved_ids: SavedIds) -> InputIds | None:
     if run_id is None:
         return None
 
     def input_id(index: int) -> str:
         id = input_message_id(run_id, key, index)
-        if id not in known():
+        if id not in saved_ids():
             return id
         logger.warning(
             "Run %s reuses an earlier run's id: the input message at %s[%d] "
@@ -889,14 +889,14 @@ def _channel_value_with_message_ids(
     spec: object,
     value: object,
     input_ids: InputIds | None = None,
-    known: KnownIds | None = None,
+    saved_ids: SavedIds | None = None,
 ) -> object:
     if isinstance(spec, DeltaChannel):
         if spec.reducer is _messages_delta_reducer:
-            return _delta_messages_ids(value, input_ids, known)
-        return _delta_ids(value, input_ids, known)
+            return _delta_messages_ids(value, input_ids, saved_ids)
+        return _delta_ids(value, input_ids, saved_ids)
     if isinstance(spec, BinaryOperatorAggregate) and _is_add_messages(spec.operator):
-        return _add_messages_ids(value, input_ids, known)
+        return _add_messages_ids(value, input_ids, saved_ids)
     return value
 
 
@@ -907,15 +907,15 @@ def _input_with_message_ids(
     saved: Mapping[str, BaseChannel],
 ) -> object:
     if ROOT in channels:
-        known = _known_ids(saved.get(ROOT))
+        saved_ids = _lazy_saved_ids(saved.get(ROOT))
         return _channel_value_with_message_ids(
-            channels[ROOT], value, _input_ids(run_id, ROOT, known), known
+            channels[ROOT], value, _input_ids(run_id, ROOT, saved_ids), saved_ids
         )
     changed = {}
     for name, old in _state_items(value):
-        known = _known_ids(saved.get(name))
+        saved_ids = _lazy_saved_ids(saved.get(name))
         new = _channel_value_with_message_ids(
-            channels.get(name), old, _input_ids(run_id, name, known), known
+            channels.get(name), old, _input_ids(run_id, name, saved_ids), saved_ids
         )
         if new is not old:
             changed[name] = new
@@ -948,11 +948,13 @@ def _is_add_messages(operator: object) -> bool:
 
 
 def _add_messages_ids(
-    value: object, input_ids: InputIds | None, known: KnownIds | None = None
+    value: object, input_ids: InputIds | None, saved_ids: SavedIds | None = None
 ) -> object:
     is_overwrite, items = _unwrap(value)
     # The reducer keys an empty id like any other; an input id replaces it.
-    step = partial(_add_messages_item, keep_empty=input_ids is None, known=known)
+    step = partial(
+        _add_messages_item, keep_empty=input_ids is None, saved_ids=saved_ids
+    )
     if _is_many(items, is_overwrite):
         new = _map_messages(items, step, input_ids)
     else:
@@ -961,36 +963,40 @@ def _add_messages_ids(
 
 
 def _delta_messages_ids(
-    value: object, input_ids: InputIds | None, known: KnownIds | None = None
+    value: object, input_ids: InputIds | None, saved_ids: SavedIds | None = None
 ) -> object:
     is_overwrite, items = _unwrap(value)
     if not _is_many(items, is_overwrite):
-        new = _message(items, _id_at(input_ids, 0), known=known)
+        new = _message(items, _id_at(input_ids, 0), saved_ids=saved_ids)
         if is_overwrite and isinstance(new, BaseMessage):
             new = [new]
     elif is_overwrite:
-        new = _map_messages(items, partial(_message, known=known), input_ids)
+        new = _map_messages(items, partial(_message, saved_ids=saved_ids), input_ids)
     else:
         new = _map_messages(
-            items, partial(_delta_messages_list_item, known=known), input_ids
+            items, partial(_delta_messages_list_item, saved_ids=saved_ids), input_ids
         )
     return _rewrap(value, is_overwrite, items, new)
 
 
 def _delta_ids(
-    value: object, input_ids: InputIds | None, known: KnownIds | None = None
+    value: object, input_ids: InputIds | None, saved_ids: SavedIds | None = None
 ) -> object:
     """Other DeltaChannels may hold other data, so less is converted."""
     is_overwrite, items = _unwrap(value)
     if is_overwrite:
         if _is_many(items, is_overwrite):
-            new = _map_messages(items, partial(_stamped, known=known), input_ids)
+            new = _map_messages(
+                items, partial(_stamped, saved_ids=saved_ids), input_ids
+            )
         else:
-            new = _stamped(items, _id_at(input_ids, 0), known=known)
+            new = _stamped(items, _id_at(input_ids, 0), saved_ids=saved_ids)
     elif isinstance(items, list):
-        new = _map_messages(items, partial(_delta_list_item, known=known), input_ids)
+        new = _map_messages(
+            items, partial(_delta_list_item, saved_ids=saved_ids), input_ids
+        )
     else:
-        new = _dict_with_id(items, _id_at(input_ids, 0), known=known)
+        new = _dict_with_id(items, _id_at(input_ids, 0), saved_ids=saved_ids)
     return _rewrap(value, is_overwrite, items, new)
 
 
@@ -1058,13 +1064,17 @@ def _needs_id(
     id: object,
     *,
     keep_empty: bool,
-    known: KnownIds | None = None,
+    saved_ids: SavedIds | None = None,
     is_target: bool = False,
 ) -> bool:
     if id is None or (not keep_empty and not id):
         return True
     # A removal's id names its target, and so does an auto id already saved.
-    return not is_target and is_auto_id(id) and (known is None or id not in known())
+    return (
+        not is_target
+        and is_auto_id(id)
+        and (saved_ids is None or id not in saved_ids())
+    )
 
 
 def _stamped(
@@ -1072,12 +1082,12 @@ def _stamped(
     new_id: Callable[[], str] = _new_id,
     *,
     keep_empty: bool = False,
-    known: KnownIds | None = None,
+    saved_ids: SavedIds | None = None,
 ) -> T:
     if isinstance(item, BaseMessage) and _needs_id(
         item.id,
         keep_empty=keep_empty,
-        known=known,
+        saved_ids=saved_ids,
         is_target=isinstance(item, RemoveMessage),
     ):
         item.id = _replacement_id(item.id, new_id)
@@ -1090,14 +1100,14 @@ def _dict_with_id(
     *,
     keep_empty: bool = False,
     messages_channel: bool = False,
-    known: KnownIds | None = None,
+    saved_ids: SavedIds | None = None,
 ) -> object:
     if not isinstance(item, dict):
-        return _stamped(item, new_id, keep_empty=keep_empty, known=known)
+        return _stamped(item, new_id, keep_empty=keep_empty, saved_ids=saved_ids)
     if _is_message_dict(item, messages_channel=messages_channel) and _needs_id(
         item.get("id"),
         keep_empty=keep_empty,
-        known=known,
+        saved_ids=saved_ids,
         is_target=item.get("type") == "remove",
     ):
         return {**item, "id": _replacement_id(item.get("id"), new_id)}
@@ -1110,7 +1120,7 @@ def _message(
     *,
     strict: bool = False,
     keep_empty: bool = False,
-    known: KnownIds | None = None,
+    saved_ids: SavedIds | None = None,
 ) -> object:
     if not isinstance(item, BaseMessage):
         try:
@@ -1119,7 +1129,7 @@ def _message(
             if strict:
                 raise
             return item
-    return _stamped(item, new_id, keep_empty=keep_empty, known=known)
+    return _stamped(item, new_id, keep_empty=keep_empty, saved_ids=saved_ids)
 
 
 def _is_list_message_dict(
@@ -1132,18 +1142,18 @@ def _is_list_message_dict(
 
 
 def _delta_messages_list_item(
-    item: object, new_id: Callable[[], str], *, known: KnownIds | None = None
+    item: object, new_id: Callable[[], str], *, saved_ids: SavedIds | None = None
 ) -> object:
     strict = _is_list_message_dict(item, messages_channel=True)
-    return _message(item, new_id, strict=strict, known=known)
+    return _message(item, new_id, strict=strict, saved_ids=saved_ids)
 
 
 def _delta_list_item(
-    item: object, new_id: Callable[[], str], *, known: KnownIds | None = None
+    item: object, new_id: Callable[[], str], *, saved_ids: SavedIds | None = None
 ) -> object:
     if _is_list_message_dict(item):
-        return _message(item, new_id, strict=True, known=known)
-    return _dict_with_id(item, new_id, known=known)
+        return _message(item, new_id, strict=True, saved_ids=saved_ids)
+    return _dict_with_id(item, new_id, saved_ids=saved_ids)
 
 
 def _add_messages_item(
@@ -1151,10 +1161,14 @@ def _add_messages_item(
     new_id: Callable[[], str],
     *,
     keep_empty: bool,
-    known: KnownIds | None = None,
+    saved_ids: SavedIds | None = None,
 ) -> object:
     if isinstance(item, dict):
         return _dict_with_id(
-            item, new_id, keep_empty=keep_empty, messages_channel=True, known=known
+            item,
+            new_id,
+            keep_empty=keep_empty,
+            messages_channel=True,
+            saved_ids=saved_ids,
         )
-    return _message(item, new_id, keep_empty=keep_empty, known=known)
+    return _message(item, new_id, keep_empty=keep_empty, saved_ids=saved_ids)
