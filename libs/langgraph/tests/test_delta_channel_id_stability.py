@@ -1089,3 +1089,29 @@ def test_a_saved_auto_id_still_names_its_message(
     assert [(m.content, m.id) for m in graph.get_state(config).values["messages"]] == [
         ("edited", kept.id)
     ]
+
+
+@pytest.mark.parametrize("channel", MESSAGES_CHANNELS)
+def test_a_replayed_node_saves_a_copied_auto_id_message_with_the_same_id(
+    channel: Any,
+) -> None:
+    template = AIMessage("reply", id=AUTO_ID)
+    runs: list[AIMessage] = []
+
+    def write() -> list[AIMessage]:
+        runs.append(template.model_copy())
+        return runs[-1:]
+
+    graph = _build_graph(InMemorySaver(), channel=channel(), write=write)
+    config = {"configurable": {"thread_id": "t"}}
+    graph.invoke({"messages": []}, config)
+    (first,) = graph.get_state(config).values["messages"]
+    before_agent = next(
+        s.config for s in graph.get_state_history(config) if s.next == ("agent",)
+    )
+
+    graph.invoke(None, before_agent)
+
+    (replayed,) = graph.get_state(config).values["messages"]
+    assert len(runs) == 2
+    assert replayed.id == first.id == AUTO_ID.removeprefix("lc_")
