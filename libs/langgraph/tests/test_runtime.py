@@ -248,6 +248,62 @@ def test_drain_from_subgraph_can_resume_parent() -> None:
     }
 
 
+@pytest.mark.parametrize(
+    ("child_checkpointer", "durability"),
+    [(False, "async"), (None, "exit")],
+    ids=["checkpointer=False", "durability=exit"],
+)
+def test_subgraph_that_cannot_resume_finishes_before_draining(
+    child_checkpointer: bool | None, durability: Any
+) -> None:
+    """A subgraph that saves no checkpoint of its own would lose its finished
+    steps if it drained, so it finishes and the parent drains instead."""
+
+    class State(TypedDict, total=False):
+        a: str
+        b: str
+        c: str
+        after: str
+
+    control = RunControl()
+    runs: dict[str, int] = {}
+
+    def step(name: str) -> Any:
+        def node(state: State) -> dict[str, str]:
+            runs[name] = runs.get(name, 0) + 1
+            if name == "a":
+                control.request_drain("sigterm")
+            return {name: "done"}
+
+        return node
+
+    child_builder = StateGraph(State)
+    for name in ("a", "b", "c"):
+        child_builder.add_node(name, step(name))
+    child_builder.add_edge(START, "a")
+    child_builder.add_edge("a", "b")
+    child_builder.add_edge("b", "c")
+    child_builder.add_edge("c", END)
+
+    parent_builder = StateGraph(State)
+    parent_builder.add_node(
+        "child", child_builder.compile(checkpointer=child_checkpointer)
+    )
+    parent_builder.add_node("after", step("after"))
+    parent_builder.add_edge(START, "child")
+    parent_builder.add_edge("child", "after")
+    parent_builder.add_edge("after", END)
+    compiled = parent_builder.compile(checkpointer=MemorySaver())
+    config = {"configurable": {"thread_id": "drain-unresumable-subgraph"}}
+
+    with pytest.raises(GraphDrained, match="sigterm"):
+        compiled.invoke({}, config, control=control, durability=durability)
+    assert runs == {"a": 1, "b": 1, "c": 1}
+
+    compiled.invoke(None, config, durability=durability)
+    assert runs == {"a": 1, "b": 1, "c": 1, "after": 1}
+
+
 class _BreakpointState(TypedDict, total=False):
     first: str
     second: str
