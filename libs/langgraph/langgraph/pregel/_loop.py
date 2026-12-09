@@ -703,13 +703,18 @@ class PregelLoop:
 
         # stop before running the next tasks if a drain was requested. after
         # the breakpoint check: a resume passes the next step's breakpoints,
-        # so draining in front of one would skip it. a subgraph with
-        # checkpointer=False can't save its progress, so it finishes and its
-        # parent drains instead
+        # so draining in front of one would skip it. a subgraph that doesn't
+        # save as it goes (checkpointer=False, or durability="exit") finishes
+        # and its parent drains instead: a resume reruns the parent's node,
+        # which would repeat that subgraph's steps, and those of any subgraph
+        # the node called before it
         if (
             self.control is not None
             and self.control.drain_requested
-            and not (self.is_nested and self.checkpointer is None)
+            and not (
+                self.is_nested
+                and (self.checkpointer is None or self.durability == "exit")
+            )
         ):
             self.status = "draining"
             return False
@@ -1572,8 +1577,6 @@ class PregelLoop:
             not self.is_nested
             # or a nested graph with error or interrupt
             or exc_value is not None
-            # or a nested graph that drained
-            or self.status == "draining"
             # or a nested graph with checkpointer=True
             or all(NS_END not in part for part in self.checkpoint_ns)
         ):

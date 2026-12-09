@@ -1,8 +1,9 @@
 import asyncio
+import operator
 import threading
 import time
 from dataclasses import dataclass
-from typing import Any
+from typing import Annotated, Any
 
 import pytest
 from langgraph.checkpoint.memory import MemorySaver
@@ -253,9 +254,8 @@ def test_drain_from_subgraph_can_resume_parent() -> None:
     [
         # saves as it goes: drains after a, resumes at b
         (None, "async", ["a"]),
-        # saves when it drains: drains after a, resumes at b
-        (None, "exit", ["a"]),
-        # saves nothing: finishes, and its parent drains instead
+        # doesn't save as it goes: finishes, and its parent drains instead
+        (None, "exit", ["a", "b", "c"]),
         (False, "async", ["a", "b", "c"]),
     ],
     ids=["durability=async", "durability=exit", "checkpointer=False"],
@@ -267,8 +267,8 @@ def test_subgraph_drain_never_reruns_a_step(
     ran_before_drain: list[str],
     is_async: bool,
 ) -> None:
-    """A drained subgraph resumes where it stopped. One that can't save its
-    progress doesn't drain: it finishes and its parent drains."""
+    """A drained subgraph resumes where it stopped. One that doesn't save as it
+    goes doesn't drain: it finishes and its parent drains."""
 
     class State(TypedDict, total=False):
         a: str
@@ -320,6 +320,58 @@ def test_subgraph_drain_never_reruns_a_step(
 
     invoke(None)
     assert runs == {"a": 1, "b": 1, "c": 1, "after": 1}
+
+
+@pytest.mark.parametrize("durability", ["async", "exit"])
+def test_drain_never_reruns_an_earlier_subgraph_in_the_same_node(
+    durability: Any,
+) -> None:
+    """A node calls x, then y. A drain during y must not make the resume run
+    x again: under exit x saved nothing, so y finishes before the drain."""
+
+    class State(TypedDict, total=False):
+        log: Annotated[list[str], operator.add]
+
+    control = RunControl()
+    runs: dict[str, int] = {}
+
+    def subgraph(prefix: str) -> Any:
+        def step(name: str) -> Any:
+            def node(state: State) -> dict[str, list[str]]:
+                runs[name] = runs.get(name, 0) + 1
+                if name == "y1":
+                    control.request_drain("sigterm")
+                return {"log": [name]}
+
+            return node
+
+        builder = StateGraph(State)
+        builder.add_node(f"{prefix}1", step(f"{prefix}1"))
+        builder.add_node(f"{prefix}2", step(f"{prefix}2"))
+        builder.add_edge(START, f"{prefix}1")
+        builder.add_edge(f"{prefix}1", f"{prefix}2")
+        builder.add_edge(f"{prefix}2", END)
+        return builder.compile()
+
+    x, y = subgraph("x"), subgraph("y")
+
+    def both(state: State) -> dict[str, list[str]]:
+        return {"log": x.invoke({})["log"] + y.invoke({})["log"]}
+
+    builder = StateGraph(State)
+    builder.add_node("both", both)
+    builder.add_node("after", lambda state: {"log": ["after"]})
+    builder.add_edge(START, "both")
+    builder.add_edge("both", "after")
+    builder.add_edge("after", END)
+    graph = builder.compile(checkpointer=MemorySaver())
+    config = {"configurable": {"thread_id": "drain-two-subgraphs"}}
+
+    with pytest.raises(GraphDrained, match="sigterm"):
+        graph.invoke({}, config, control=control, durability=durability)
+    graph.invoke(None, config, durability=durability)
+
+    assert runs == {"x1": 1, "x2": 1, "y1": 1, "y2": 1}
 
 
 class _BreakpointState(TypedDict, total=False):
