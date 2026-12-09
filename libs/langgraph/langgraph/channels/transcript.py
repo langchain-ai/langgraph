@@ -1,0 +1,324 @@
+from __future__ import annotations
+
+import operator
+import uuid
+from collections.abc import Sequence
+from typing import Any, Self
+
+from langgraph.checkpoint.serde.types import (
+    _DeltaSnapshot,
+    _Transcript,
+    _TranscriptEntry,
+    _TranscriptRef,
+    _TranscriptWrite,
+)
+
+from langgraph._internal._typing import MISSING
+from langgraph.channels.base import BaseChannel
+from langgraph.channels.binop import _get_overwrite
+from langgraph.errors import (
+    ErrorCode,
+    InvalidUpdateError,
+    create_error_message,
+)
+
+__all__ = ("TranscriptChannel",)
+
+
+class TranscriptChannel(BaseChannel[list, Any, Any]):
+    """Message list stored as an append-only transcript.
+
+    !!! warning "Beta"
+
+        `TranscriptChannel` is in beta. It needs a checkpointer that implements
+        `get_transcript`, and its API may change in future releases.
+
+    Nodes see the same list as with `add_messages`: updates go through the
+    `add_messages` reducer, and `Overwrite` replaces the list. The checkpoint
+    keeps only a pointer `(transcript_id, head)`, and each message is written
+    once, as one entry of the transcript:
+
+        _TranscriptEntry(seq, message_id, value)
+
+    - `seq` is the message's 1-based position in the list, so entries `1..head`
+      are the list at that checkpoint.
+    - `message_id` is the message's `id`. `add_messages` gives an id to a message
+      written without one. A message that reaches the list without a non-empty
+      string id, which only `Overwrite` allows, raises `InvalidUpdateError`.
+    - `value` is the message object as the list holds it.
+
+    Entries up to the head of the checkpoint the channel was loaded from, or last
+    handed to `put` (see `after_put`), are stored. After each update the channel
+    compares the new list with its entries by position, and at the first
+    difference, index `k`:
+
+    - No difference: no new version.
+    - `k` at or past the stored head: nothing stored changes, so the next
+      checkpoint appends the entries past the stored head to the same
+      transcript. Appends, and edits of messages added since the last save,
+      land here.
+    - `k` below the stored head: a new transcript forks off the stored one,
+      sharing its first `k` entries, and the rest of the list is copied into it
+      with the same `message_id`s. An edit, a `RemoveMessage`,
+      `REMOVE_ALL_MESSAGES` or an `Overwrite` that changes stored messages forks.
+    - The stored head has later entries (`has_later_entries`): an append forks
+      too, at the stored head.
+
+    Only writes reach the transcript. A list or message changed in place must be
+    written back, and a message written back counts as changed when one of its
+    fields was assigned. A change made inside a field's value, such as appending
+    to `tool_calls`, is not seen: assign the field, or write a copy.
+
+    A thread whose checkpoint holds a plain list, or a `DeltaChannel` snapshot,
+    keeps behaving like `add_messages` for its whole life and never writes a
+    transcript.
+    """
+
+    __slots__ = (
+        "_value",
+        "_log",
+        "_fields",
+        "_plain",
+        "_transcript_id",
+        "_saved_id",
+        "_base",
+        "_has_later_entries",
+    )
+
+    _value: list[Any]
+    _log: list[Any]
+    _fields: dict[int, tuple[Any, tuple[Any, ...] | None]]
+    _plain: bool
+    _transcript_id: str | None
+    _saved_id: str | None
+    _base: int
+    _has_later_entries: bool
+
+    def __init__(self, typ: Any) -> None:
+        super().__init__(typ)
+        self._value = []
+        # Nodes get `_value` and may change it in place; `_log` is the list as
+        # last written, which is what the transcript stores.
+        self._log = []
+        # Keyed by `id(message)`; holding the message keeps that id from being
+        # reused while its field values are kept.
+        self._fields = {}
+        self._plain = False
+        self._transcript_id = None
+        self._saved_id = None
+        # Entries `1.._base` of `_log` are stored: in `_transcript_id`, or in
+        # `_saved_id` when the channel has forked since the last save.
+        self._base = 0
+        self._has_later_entries = False
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, TranscriptChannel)
+
+    @property
+    def ValueType(self) -> Any:
+        return self.typ
+
+    @property
+    def UpdateType(self) -> Any:
+        return self.typ
+
+    def copy(self) -> Self:
+        new = self.__class__(self.typ)
+        new.key = self.key
+        new._value = self._value
+        new._log = self._log
+        new._fields = self._fields.copy()
+        new._plain = self._plain
+        new._transcript_id = self._transcript_id
+        new._saved_id = self._saved_id
+        new._base = self._base
+        new._has_later_entries = self._has_later_entries
+        return new
+
+    def from_checkpoint(self, checkpoint: Any) -> Self:
+        """Restore from `MISSING`, a plain list, a `DeltaChannel` snapshot, or a
+        `(_TranscriptRef, _Transcript)` pair: the checkpoint's pointer and what
+        the saver's `get_transcript` returned for it.
+        """
+        new = self.__class__(self.typ)
+        new.key = self.key
+        if isinstance(checkpoint, _DeltaSnapshot):
+            checkpoint = checkpoint.value
+        if checkpoint is MISSING:
+            return new
+        if isinstance(checkpoint, list):
+            new._plain = True
+            new._value = checkpoint
+            return new
+        if isinstance(checkpoint, _TranscriptRef):
+            raise TypeError(
+                f"Channel '{self.key}' holds a transcript pointer; restore it from "
+                "the pointer and the saver's get_transcript result"
+            )
+        match checkpoint:
+            case (_TranscriptRef() as ref, _Transcript() as transcript):
+                pass
+            case _:
+                raise TypeError(
+                    f"Channel '{self.key}' cannot restore from "
+                    f"{type(checkpoint).__name__}"
+                )
+        if len(transcript.entries) != ref.head:
+            raise ValueError(
+                f"transcript {ref.transcript_id}: {len(transcript.entries)} entries "
+                f"for head {ref.head}"
+            )
+        new._value = [e.value for e in transcript.entries]
+        new._log = list(new._value)
+        new._fields = {id(m): (m, _field_values(m)) for m in new._log}
+        new._transcript_id = new._saved_id = ref.transcript_id
+        new._base = ref.head
+        new._has_later_entries = transcript.has_later_entries
+        return new
+
+    def update(self, values: Sequence[Any]) -> bool:
+        if not values:
+            return False
+        new = _reduce(self._value, values)
+        if self._plain:
+            self._value = new
+            return True
+        if not isinstance(new, list):
+            raise InvalidUpdateError(
+                f"Channel '{self.key}' needs a list of messages, got "
+                f"{type(new).__name__}"
+            )
+        old = self._log
+        k = _first_change(old, new)
+        edited = self._first_changed_in_place(values)
+        if edited is not None and (k is None or edited < k):
+            k = edited
+        if k is None:
+            self._value = new
+            return False
+        for m in new[k:]:
+            if not (isinstance(mid := getattr(m, "id", None), str) and mid):
+                raise InvalidUpdateError(
+                    f"Channel '{self.key}' needs a non-empty string id on every "
+                    f"message, got {m!r}"
+                )
+        if k < self._base or (
+            self._has_later_entries and self._transcript_id == self._saved_id
+        ):
+            self._transcript_id = str(uuid.uuid4())
+            self._base = min(k, self._base)
+        elif self._transcript_id is None:
+            self._transcript_id = str(uuid.uuid4())
+        for m in old[k:]:
+            self._fields.pop(id(m), None)
+        for m in new[k:]:
+            self._fields[id(m)] = (m, _field_values(m))
+        self._log = old[:k] + new[k:]
+        self._value = new
+        return True
+
+    def get(self) -> list[Any]:
+        return self._value
+
+    def is_available(self) -> bool:
+        return True
+
+    def checkpoint(self) -> Any:
+        """The plain list for a plain thread, else the `_TranscriptWrite` adding
+        every entry its transcript does not hold yet.
+        """
+        if self._plain:
+            return self._value
+        if self._transcript_id is None:
+            return MISSING
+        forked = self._saved_id is not None and self._transcript_id != self._saved_id
+        return _TranscriptWrite(
+            transcript_id=self._transcript_id,
+            base=self._base,
+            head=len(self._log),
+            entries=[
+                _TranscriptEntry(seq, m.id, m)
+                for seq, m in enumerate(self._log[self._base :], self._base + 1)
+            ],
+            parent_transcript_id=self._saved_id if forked else None,
+            fork_seq=self._base if forked else None,
+        )
+
+    def after_put(self, ref: _TranscriptRef) -> None:
+        """Record that the checkpoint holding `ref` was handed to the saver's `put`.
+
+        Entries up to `ref.head` then count as stored: later checkpoints carry
+        only the entries added after them, and a change to a stored entry forks.
+        Call it before the next `update`, without waiting for `put` to return;
+        the next checkpoint's parent is this one either way.
+
+        Raises:
+            ValueError: If `ref` is not the pointer `checkpoint()` gives now.
+        """
+        if ref != (self._transcript_id, len(self._log)):
+            raise ValueError(
+                f"Channel '{self.key}' points at {self._transcript_id!r} through "
+                f"{len(self._log)}, not at {ref}"
+            )
+        if ref.transcript_id != self._saved_id:
+            self._has_later_entries = False
+        self._saved_id = ref.transcript_id
+        self._base = ref.head
+
+    def _first_changed_in_place(self, values: Sequence[Any]) -> int | None:
+        """Position of the first entry whose message was written back with a
+        field assigned since it was recorded, or `None`.
+        """
+        changed = set()
+        for value in values:
+            is_overwrite, overwrite = _get_overwrite(value)
+            if is_overwrite:
+                value = overwrite
+            for m in value if isinstance(value, list) else (value,):
+                recorded = self._fields.get(id(m))
+                if recorded is not None and recorded[1] != _field_values(m):
+                    changed.add(id(m))
+        if not changed:
+            return None
+        return next((i for i, m in enumerate(self._log) if id(m) in changed), None)
+
+
+def _reduce(value: Any, values: Sequence[Any]) -> Any:
+    """Apply one step's writes the way `BinaryOperatorAggregate(add_messages)` does."""
+    # Imported here so this module does not import the graph and Pregel
+    # modules, which import channels.
+    from langgraph.graph.message import add_messages
+
+    seen_overwrite = False
+    for v in values:
+        is_overwrite, overwrite = _get_overwrite(v)
+        if is_overwrite:
+            if seen_overwrite:
+                msg = create_error_message(
+                    message="Can receive only one Overwrite value per super-step.",
+                    error_code=ErrorCode.INVALID_CONCURRENT_GRAPH_UPDATE,
+                )
+                raise InvalidUpdateError(msg)
+            value = overwrite
+            seen_overwrite = True
+        elif not seen_overwrite:
+            value = add_messages(value, v)
+    return value
+
+
+def _first_change(old: list[Any], new: list[Any]) -> int | None:
+    """Index of the first position where `new` differs from `old`, or `None`."""
+    # `add_messages` keeps the old message objects it does not replace, so an
+    # identity check settles the common append case without comparing content.
+    if not all(map(operator.is_, old, new)):
+        for i, (a, b) in enumerate(zip(old, new)):
+            if a is not b and (a.id != getattr(b, "id", None) or a != b):
+                return i
+    if len(old) == len(new):
+        return None
+    return min(len(old), len(new))
+
+
+def _field_values(message: Any) -> tuple[Any, ...] | None:
+    attrs = getattr(message, "__dict__", None)
+    return None if attrs is None else tuple(attrs.values())
