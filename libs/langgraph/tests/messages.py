@@ -27,8 +27,9 @@ M = TypeVar("M", bound=BaseMessage)
 @cache
 def _any_id_class(cls: type[M]) -> type[M]:
     # langchain-core >= 1.9 compares messages without their auto ids, which
-    # leaves an `AnyStr` id nothing to match. A subclass's `__eq__` runs first
-    # on either side of `==`, so this one matches any string id itself.
+    # leaves an `AnyStr` id nothing to match, and can't change that before 2.0.
+    # A subclass's `__eq__` runs first on either side of `==`, so this one
+    # matches any string id itself.
     def __eq__(self: M, other: object) -> bool:
         if not isinstance(other, BaseMessage) or not isinstance(other.id, str):
             return False
