@@ -32,8 +32,6 @@ def test(config: pathlib.Path, port: int, tag: str, verbose: bool):
             docker_compose=None,
             port=port,
             watch=False,
-            debugger_port=None,
-            debugger_base_url=f"http://127.0.0.1:{port}",
             postgres_uri=None,
             api_version=None,
             image=tag,
@@ -41,7 +39,7 @@ def test(config: pathlib.Path, port: int, tag: str, verbose: bool):
         )
 
         # Compose up with wait (implies detach), similar to `langgraph up --wait`
-        args_up = [*args, "up", "--remove-orphans", "--wait"]
+        args_up = [*args, "up", "--remove-orphans", "--wait", "--wait-timeout", "180"]
 
         compose_cmd = ["docker", "compose"]
         if capabilities.compose_type == "standalone":
@@ -173,5 +171,5 @@ if __name__ == "__main__":
     except BaseException:
         logger.exception("Test failed")
         raise
-    
+
     logger.info("Test execution finished")

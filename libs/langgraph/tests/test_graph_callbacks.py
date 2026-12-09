@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import sys
 from typing import Any
 
 import pytest
@@ -13,14 +12,10 @@ from langgraph.callbacks import (
     GraphCallbackHandler,
     GraphInterruptEvent,
     GraphResumeEvent,
+    _GraphCallbackManager,
 )
 from langgraph.graph import START, StateGraph
 from langgraph.types import Command, Interrupt, interrupt
-
-NEEDS_CONTEXTVARS = pytest.mark.skipif(
-    sys.version_info < (3, 11),
-    reason="Python 3.11+ is required for async contextvars support",
-)
 
 
 class _GraphEventHandler(GraphCallbackHandler):
@@ -130,7 +125,6 @@ def test_graph_callbacks_interrupt_and_resume_sync() -> None:
 
 
 @pytest.mark.anyio
-@NEEDS_CONTEXTVARS
 async def test_graph_callbacks_interrupt_and_resume_async() -> None:
     graph = _build_interrupt_graph()
     handler = _GraphEventHandler()
@@ -210,7 +204,6 @@ def test_graph_callbacks_raise_error_propagates_sync() -> None:
 
 
 @pytest.mark.anyio
-@NEEDS_CONTEXTVARS
 async def test_graph_callbacks_continue_when_handler_raises_async() -> None:
     graph = _build_interrupt_graph()
     raising_interrupt_handler = _AsyncRaisingGraphEventHandler(raise_on_interrupt=True)
@@ -240,7 +233,6 @@ async def test_graph_callbacks_continue_when_handler_raises_async() -> None:
 
 
 @pytest.mark.anyio
-@NEEDS_CONTEXTVARS
 async def test_graph_callbacks_raise_error_propagates_async() -> None:
     graph = _build_interrupt_graph()
     raising_handler = _AsyncRaisingGraphEventHandler(
@@ -286,7 +278,6 @@ def test_non_graph_handler_via_add_handler_does_not_crash() -> None:
     GraphCallbackHandler. They must be silently accepted — graph lifecycle
     events will simply not be dispatched to them.
     """
-    from langgraph.callbacks import _GraphCallbackManager
 
     manager = _GraphCallbackManager()
     plain_handler = _LangChainCustomEventHandler()
@@ -320,7 +311,6 @@ def test_non_graph_handler_does_not_receive_lifecycle_events() -> None:
 
 
 @pytest.mark.anyio
-@NEEDS_CONTEXTVARS
 async def test_non_graph_handler_does_not_receive_lifecycle_events_async() -> None:
     """Async variant: non-GraphCallbackHandler should not interfere."""
     graph = _build_interrupt_graph()

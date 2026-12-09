@@ -16,6 +16,9 @@ from typing import (
     Any,
     Generic,
     Literal,
+    NotRequired,
+    Required,
+    Self,
     TypeVar,
     Union,
     cast,
@@ -30,13 +33,14 @@ from langgraph.cache.base import BaseCache
 from langgraph.checkpoint.base import Checkpoint
 from langgraph.store.base import BaseStore
 from pydantic import BaseModel, TypeAdapter
-from typing_extensions import NotRequired, Required, Self, Unpack, is_typeddict
+from typing_extensions import Unpack, is_typeddict
 
 from langgraph._internal import _serde
 from langgraph._internal._constants import (
     INTERRUPT,
     NS_END,
     NS_SEP,
+    ROOT,
     TASKS,
 )
 from langgraph._internal._fields import (
@@ -85,6 +89,7 @@ from langgraph.types import (
     RetryPolicy,
     Send,
     TimeoutPolicy,
+    TracePolicy,
     ensure_valid_checkpointer,
 )
 from langgraph.typing import ContextT, InputT, NodeInputT, OutputT, StateT
@@ -384,6 +389,7 @@ class StateGraph(Generic[StateT, ContextT, InputT, OutputT]):
         error_handler: StateNode[Any, ContextT] | None = None,
         destinations: dict[str, str] | tuple[str, ...] | None = None,
         timeout: float | timedelta | TimeoutPolicy | None = None,
+        trace_policy: TracePolicy | None = None,
         **kwargs: Unpack[DeprecatedKwargs],
     ) -> Self:
         """Add a new node to the `StateGraph`, input schema is inferred as the state schema.
@@ -453,6 +459,7 @@ class StateGraph(Generic[StateT, ContextT, InputT, OutputT]):
         error_handler: StateNode[Any, ContextT] | None = None,
         destinations: dict[str, str] | tuple[str, ...] | None = None,
         timeout: float | timedelta | TimeoutPolicy | None = None,
+        trace_policy: TracePolicy | None = None,
         **kwargs: Unpack[DeprecatedKwargs],
     ) -> Self:
         """Add a new node to the `StateGraph` where input schema is specified.
@@ -527,6 +534,7 @@ class StateGraph(Generic[StateT, ContextT, InputT, OutputT]):
         error_handler: StateNode[Any, ContextT] | None = None,
         destinations: dict[str, str] | tuple[str, ...] | None = None,
         timeout: float | timedelta | TimeoutPolicy | None = None,
+        trace_policy: TracePolicy | None = None,
         **kwargs: Unpack[DeprecatedKwargs],
     ) -> Self:
         """Add a new node to the `StateGraph`, input schema is inferred as the state schema.
@@ -596,6 +604,7 @@ class StateGraph(Generic[StateT, ContextT, InputT, OutputT]):
         error_handler: StateNode[Any, ContextT] | None = None,
         destinations: dict[str, str] | tuple[str, ...] | None = None,
         timeout: float | timedelta | TimeoutPolicy | None = None,
+        trace_policy: TracePolicy | None = None,
         **kwargs: Unpack[DeprecatedKwargs],
     ) -> Self:
         """Add a new node to the `StateGraph`, input schema is specified.
@@ -672,6 +681,7 @@ class StateGraph(Generic[StateT, ContextT, InputT, OutputT]):
         error_handler: StateNode[Any, ContextT] | None = None,
         destinations: dict[str, str] | tuple[str, ...] | None = None,
         timeout: float | timedelta | TimeoutPolicy | None = None,
+        trace_policy: TracePolicy | None = None,
         **kwargs: Unpack[DeprecatedKwargs],
     ) -> Self:
         """Add a new node to the `StateGraph`.
@@ -691,6 +701,10 @@ class StateGraph(Generic[StateT, ContextT, InputT, OutputT]):
                 If a sequence is provided, the first matching policy will be applied.
             cache_policy: The cache policy for the node.
             error_handler: Optional node-level error handler callable for this node.
+            trace_policy: Optional policy controlling how this node's run is traced. Its
+                `process_inputs` callable transforms the node's input before it is
+                recorded (e.g. to omit or summarize large message history) without
+                changing the value passed to the node. Does not affect execution.
             destinations: Destinations that indicate where a node can route to.
 
                 Useful for edgeless graphs with nodes that return `Command` objects.
@@ -880,6 +894,7 @@ class StateGraph(Generic[StateT, ContextT, InputT, OutputT]):
                 ends=ends,
                 defer=defer,
                 timeout=timeout,
+                trace_policy=trace_policy,
             )
         elif inferred_input_schema is not None:
             self.nodes[node] = StateNodeSpec(
@@ -892,6 +907,7 @@ class StateGraph(Generic[StateT, ContextT, InputT, OutputT]):
                 ends=ends,
                 defer=defer,
                 timeout=timeout,
+                trace_policy=trace_policy,
             )
         else:
             self.nodes[node] = StateNodeSpec[StateT, ContextT](
@@ -904,6 +920,7 @@ class StateGraph(Generic[StateT, ContextT, InputT, OutputT]):
                 ends=ends,
                 defer=defer,
                 timeout=timeout,
+                trace_policy=trace_policy,
             )
 
         input_schema = input_schema or inferred_input_schema
@@ -995,7 +1012,7 @@ class StateGraph(Generic[StateT, ContextT, InputT, OutputT]):
             Without type hints on the `path` function's return value (e.g., `-> Literal["foo", "__end__"]:`)
             or a path_map, the graph visualization assumes the edge could transition to any node in the graph.
 
-        """  # noqa: E501
+        """
         if self.compiled:
             logger.warning(
                 "Adding an edge to a graph that has already been compiled. This will "
@@ -1255,9 +1272,9 @@ class StateGraph(Generic[StateT, ContextT, InputT, OutputT]):
 
         # prepare output channels
         output_channels = (
-            "__root__"
+            ROOT
             if len(self.schemas[self.output_schema]) == 1
-            and "__root__" in self.schemas[self.output_schema]
+            and ROOT in self.schemas[self.output_schema]
             else [
                 key
                 for key, val in self.schemas[self.output_schema].items()
@@ -1265,8 +1282,8 @@ class StateGraph(Generic[StateT, ContextT, InputT, OutputT]):
             ]
         )
         stream_channels = (
-            "__root__"
-            if len(self.channels) == 1 and "__root__" in self.channels
+            ROOT
+            if len(self.channels) == 1 and ROOT in self.channels
             else [
                 key for key, val in self.channels.items() if not is_managed_value(val)
             ]
@@ -1439,6 +1456,8 @@ class CompiledStateGraph(
             output_keys = list(self.builder.channels) + [
                 k for k, v in self.builder.managed.items()
             ]
+        # for membership checks, which run on every key of every node update
+        output_key_set = frozenset(output_keys)
 
         def _get_updates(
             input: None | dict | Any,
@@ -1446,12 +1465,12 @@ class CompiledStateGraph(
             if input is None:
                 return None
             elif isinstance(input, dict):
-                return [(k, v) for k, v in input.items() if k in output_keys]
+                return [(k, v) for k, v in input.items() if k in output_key_set]
             elif isinstance(input, Command):
                 if input.graph == Command.PARENT:
                     return None
                 return [
-                    (k, v) for k, v in input._update_as_tuples() if k in output_keys
+                    (k, v) for k, v in input._update_as_tuples() if k in output_key_set
                 ]
             elif (
                 isinstance(input, (list, tuple))
@@ -1464,7 +1483,9 @@ class CompiledStateGraph(
                         if i.graph == Command.PARENT:
                             continue
                         updates.extend(
-                            (k, v) for k, v in i._update_as_tuples() if k in output_keys
+                            (k, v)
+                            for k, v in i._update_as_tuples()
+                            if k in output_key_set
                         )
                     else:
                         updates.extend(_get_updates(i) or ())
@@ -1481,7 +1502,7 @@ class CompiledStateGraph(
         # state updaters
         write_entries: tuple[ChannelWriteEntry | ChannelWriteTupleEntry, ...] = (
             ChannelWriteTupleEntry(
-                mapper=_get_root if output_keys == ["__root__"] else _get_updates
+                mapper=_get_root if output_keys == [ROOT] else _get_updates
             ),
             ChannelWriteTupleEntry(
                 mapper=_control_branch,
@@ -1502,7 +1523,7 @@ class CompiledStateGraph(
         elif node is not None:
             input_schema = node.input_schema if node else self.builder.state_schema
             input_channels = list(self.builder.schemas[input_schema])
-            is_single_input = len(input_channels) == 1 and "__root__" in input_channels
+            is_single_input = len(input_channels) == 1 and ROOT in input_channels
             if input_schema in self.schema_to_mapper:
                 mapper = self.schema_to_mapper[input_schema]
             else:
@@ -1518,7 +1539,7 @@ class CompiledStateGraph(
             self.nodes[key] = PregelNode(
                 triggers=[branch_channel],
                 # read state keys and managed values
-                channels=("__root__" if is_single_input else input_channels),
+                channels=(ROOT if is_single_input else input_channels),
                 # coerce state dict to schema class (eg. pydantic model)
                 mapper=mapper,
                 # publish to state keys
@@ -1530,6 +1551,7 @@ class CompiledStateGraph(
                 error_handler_node=node.error_handler_node,
                 bound=node.runnable,  # type: ignore[arg-type]
                 timeout=node.timeout,
+                trace_policy=node.trace_policy,
             )
         else:
             raise RuntimeError
@@ -1598,7 +1620,7 @@ class CompiledStateGraph(
             # create reader
             reader: Callable[[RunnableConfig], Any] | None = partial(
                 ChannelRead.do_read,
-                select=channels[0] if channels == ["__root__"] else channels,
+                select=channels[0] if channels == [ROOT] else channels,
                 fresh=True,
                 # coerce state dict to schema class (eg. pydantic model)
                 mapper=mapper,
@@ -1718,7 +1740,7 @@ class CompiledStateGraph(
 def _pick_mapper(
     state_keys: Sequence[str], schema: type[Any]
 ) -> Callable[[Any], Any] | None:
-    if state_keys == ["__root__"]:
+    if state_keys == [ROOT]:
         return None
     if isclass(schema) and (issubclass(schema, BaseModel) or is_dataclass(schema)):
         return partial(_coerce_state, schema)
@@ -1792,10 +1814,10 @@ def _get_root(input: Any) -> Sequence[tuple[str, Any]] | None:
                     continue
                 updates.extend(i._update_as_tuples())
             else:
-                updates.append(("__root__", i))
+                updates.append((ROOT, i))
         return updates
     elif input is not None:
-        return [("__root__", input)]
+        return [(ROOT, input)]
 
 
 def _get_channels(
@@ -1803,7 +1825,7 @@ def _get_channels(
 ) -> tuple[dict[str, BaseChannel], dict[str, ManagedValueSpec], dict[str, Any]]:
     if not hasattr(schema, "__annotations__"):
         return (
-            {"__root__": _get_channel("__root__", schema, allow_managed=False)},
+            {ROOT: _get_channel(ROOT, schema, allow_managed=False)},
             {},
             {},
         )
@@ -1939,7 +1961,7 @@ def _get_json_schema(
         return TypeAdapter(typ).json_schema()
     else:
         keys = list(schemas[typ].keys())
-        if len(keys) == 1 and keys[0] == "__root__":
+        if len(keys) == 1 and keys[0] == ROOT:
             return create_model(
                 name,
                 root=(channels[keys[0]].UpdateType, None),

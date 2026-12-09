@@ -1,7 +1,6 @@
 import asyncio
 import contextlib
 import operator
-import sys
 import threading
 import time
 from collections import deque
@@ -11,7 +10,9 @@ from typing import Annotated, Any
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
+import httpx
 import pytest
+import requests
 from langchain_core.callbacks import AsyncCallbackManagerForLLMRun, BaseCallbackHandler
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage, HumanMessage
@@ -63,23 +64,7 @@ from langgraph.types import (
     RetryPolicy,
     Send,
     TimeoutPolicy,
-)
-
-NEEDS_CONTEXTVARS = pytest.mark.skipif(
-    sys.version_info < (3, 11),
-    reason="Python 3.11+ is required for async contextvars support",
-)
-
-# `asyncio.Task.cancelling()` is Python 3.11+. The LSD-1507 fix in
-# `langgraph/pregel/_retry.py` falls back to a no-op on 3.10 (preserves the
-# existing CancelledError-as-silent-tear-down behaviour) because there is no
-# reliable way to distinguish user-raised from framework-initiated
-# cancellation without that API. Tests for the converted behaviour gate on
-# the same Python version boundary.
-NEEDS_TASK_CANCELLING = pytest.mark.skipif(
-    sys.version_info < (3, 11),
-    reason="LSD-1507 user-cancellation conversion requires Python 3.11+ "
-    "(asyncio.Task.cancelling)",
+    interrupt,
 )
 
 
@@ -171,8 +156,6 @@ def test_checkpoint_ns_for_parent_command() -> None:
 
 def test_should_retry_default_retry_on():
     """Test the default retry_on function."""
-    import httpx
-    import requests
 
     # Create a RetryPolicy with default_retry_on
     policy = RetryPolicy()
@@ -898,7 +881,7 @@ async def test_arun_with_retry_does_not_swallow_proc_asyncio_timeout():
         async def ainvoke(self, input, config):
             nonlocal calls
             calls += 1
-            raise asyncio.TimeoutError("inner")
+            raise TimeoutError("inner")
 
     # `retry_on=NodeTimeoutError` + `calls == 1` is the load-bearing assertion:
     # if the proc's TimeoutError were misclassified as NodeTimeoutError it
@@ -1507,7 +1490,6 @@ async def test_state_graph_add_node_timeout_composes_with_retry():
     assert len(attempts) == 2
 
 
-@NEEDS_CONTEXTVARS
 @pytest.mark.anyio
 async def test_task_decorator_timeout_e2e():
     @task(timeout=TimeoutPolicy(idle_timeout=0.05))
@@ -1523,7 +1505,6 @@ async def test_task_decorator_timeout_e2e():
         await workflow.ainvoke(1)
 
 
-@NEEDS_CONTEXTVARS
 @pytest.mark.anyio
 async def test_task_decorator_preserves_user_idle_timeout_kwarg():
     @task(timeout=TimeoutPolicy(idle_timeout=1.0))
@@ -1538,7 +1519,6 @@ async def test_task_decorator_preserves_user_idle_timeout_kwarg():
     assert await workflow.ainvoke(5) == 5
 
 
-@NEEDS_CONTEXTVARS
 @pytest.mark.anyio
 async def test_task_decorator_preserves_user_timeout_kwarg():
     @task(timeout=1.0)
@@ -2096,6 +2076,47 @@ def test_graph_error_handler_can_route_with_command():
     assert result["foo"] == "handled_next"
 
 
+# Each case runs the failing node on the executor path instead of the
+# single-task fast path.
+@pytest.mark.parametrize(
+    ("parallel", "stream_mode", "subgraphs"),
+    [
+        (False, "custom", False),
+        (False, "messages", False),
+        (False, "values", True),
+        (True, "values", False),
+    ],
+)
+def test_graph_error_handler_recovers_on_the_executor_path(
+    parallel: bool, stream_mode: str, subgraphs: bool
+) -> None:
+    class State(TypedDict):
+        x: str
+
+    def failing(state: State) -> State:
+        raise ValueError("boom")
+
+    def handler(state: State) -> Command:
+        return Command(update={"x": "handled"}, goto=END)
+
+    builder = (
+        StateGraph(State)
+        .add_node("failing", failing, error_handler=handler)
+        .add_edge(START, "failing")
+    )
+    if parallel:
+        builder.add_node("sibling", lambda state: {}).add_edge(START, "sibling")
+    graph = builder.compile()
+
+    chunks = list(
+        graph.stream(
+            {"x": ""}, stream_mode=[stream_mode, "values"], subgraphs=subgraphs
+        )
+    )
+
+    assert [c[-1] for c in chunks if c[-2] == "values"][-1] == {"x": "handled"}
+
+
 def test_graph_error_handler_failure_fails_run():
     class State(TypedDict):
         foo: str
@@ -2198,7 +2219,6 @@ def test_graph_error_handler_does_not_swallow_interrupt_concurrent():
     """When a graph error handler is configured and a node calls interrupt()
     concurrently with other nodes, the interrupt must still be raised — not
     silently swallowed."""
-    from langgraph.types import interrupt
 
     class State(TypedDict):
         foo: str
@@ -2587,8 +2607,6 @@ async def test_set_node_defaults_timeout():
         .compile()
     )
 
-    from langgraph.errors import NodeTimeoutError
-
     with pytest.raises(NodeTimeoutError):
         await graph.ainvoke({"foo": ""})
 
@@ -2757,6 +2775,7 @@ def test_error_handler_resumes_after_crash_multiple_nodes():
 
     call_count = {"a": 0, "b": 0, "handler_a": 0, "handler_b": 0}
     handler_a_started = threading.Event()
+    handler_b_started = threading.Event()
 
     def node_a(state: State) -> State:
         call_count["a"] += 1
@@ -2777,6 +2796,7 @@ def test_error_handler_resumes_after_crash_multiple_nodes():
         assert "a failed" in str(error.error)
         handler_a_started.set()
         if handler_should_fail[0]:
+            assert handler_b_started.wait(timeout=5), "handler_b never started"
             raise RuntimeError("handler_a crash")
         return {"results": [f"recovered_a:{error.node}"]}
 
@@ -2784,6 +2804,7 @@ def test_error_handler_resumes_after_crash_multiple_nodes():
         call_count["handler_b"] += 1
         assert error.node == "b"
         assert "b failed" in str(error.error)
+        handler_b_started.set()
         if handler_should_fail[0]:
             raise RuntimeError("handler_b crash")
         return {"results": [f"recovered_b:{error.node}"]}
@@ -2823,7 +2844,6 @@ def test_error_handler_resumes_after_crash_multiple_nodes():
     assert "recovered_b:b" in result["results"]
 
 
-@NEEDS_TASK_CANCELLING
 @pytest.mark.anyio
 async def test_arun_with_retry_user_raised_cancelled_becomes_node_cancelled():
     class UserCancelsProc:
@@ -2839,7 +2859,6 @@ async def test_arun_with_retry_user_raised_cancelled_becomes_node_cancelled():
     assert isinstance(excinfo.value.__cause__, asyncio.CancelledError)
 
 
-@NEEDS_TASK_CANCELLING
 @pytest.mark.anyio
 async def test_arun_with_retry_user_raised_cancelled_with_timeout_policy():
     """The timeout path runs the node in a child task; the conversion must
@@ -2871,7 +2890,6 @@ def test_run_with_retry_sync_node_raising_cancelled_becomes_node_cancelled():
     assert isinstance(excinfo.value.__cause__, asyncio.CancelledError)
 
 
-@NEEDS_TASK_CANCELLING
 @pytest.mark.anyio
 async def test_arun_with_retry_external_cancel_propagates_as_cancelled():
     """When the asyncio task running ``arun_with_retry`` is cancelled from the
@@ -2911,7 +2929,6 @@ async def test_arun_with_retry_external_cancel_propagates_as_cancelled():
     assert not isinstance(observed[0], NodeCancelledError)
 
 
-@NEEDS_TASK_CANCELLING
 @pytest.mark.anyio
 async def test_pregel_user_raised_cancellederror_fails_run():
     """End-to-end: a two-branch graph where one branch raises

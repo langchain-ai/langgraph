@@ -8,18 +8,32 @@ through `Pregel.stream(stream_mode=["tools", ...])` and inspect the raw
 
 from __future__ import annotations
 
-from typing import Annotated, Any
+import asyncio
+import contextlib
+import threading
+from typing import Annotated, Any, get_args, get_type_hints
 
 import pytest
 from langchain_core.messages import AIMessage
 from langchain_core.tools import tool
+from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.prebuilt import ToolNode, ToolRuntime
 from typing_extensions import TypedDict
 
 from langgraph.constants import END, START
+from langgraph.errors import GraphDrained
 from langgraph.graph import StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.pregel._tools import _tool_call_writer
+from langgraph.runtime import RunControl
+from langgraph.types import (
+    Command,
+    StreamMode,
+    StreamPart,
+    ToolsPayload,
+    ToolsStreamPart,
+    interrupt,
+)
 
 
 class _State(TypedDict):
@@ -54,14 +68,14 @@ def _caller_async(tool_name: str, tool_args: dict[str, Any], tc_id: str = "tc1")
     return caller
 
 
-def _build_graph(caller, tools) -> Any:
+def _build_graph(caller, tools, checkpointer=None) -> Any:
     sg = StateGraph(_State)
     sg.add_node("caller", caller)
     sg.add_node("tools", ToolNode(tools))
     sg.add_edge(START, "caller")
     sg.add_edge("caller", "tools")
     sg.add_edge("tools", END)
-    return sg.compile()
+    return sg.compile(checkpointer=checkpointer)
 
 
 def _tool_events(stream) -> list[tuple[tuple[str, ...], dict]]:
@@ -146,6 +160,144 @@ class TestSyncGraphSyncTool:
         assert kinds == ["tool-started", "tool-error"]
         assert events[1][1]["message"] == "nope"
 
+    def test_v2_parts_have_the_declared_keys(self) -> None:
+        @tool
+        def flaky(text: str, runtime: ToolRuntime) -> str:
+            """stream a chunk, then fail on "bad"."""
+            runtime.emit_output_delta(text)
+            if text == "bad":
+                raise ValueError("nope")
+            return text
+
+        parts: list[StreamPart] = []
+        for text in ("ok", "bad"):
+            graph = _build_graph(_caller_sync("flaky", {"text": text}), [flaky])
+            with contextlib.suppress(ValueError):
+                parts.extend(
+                    graph.stream({"messages": []}, stream_mode="tools", version="v2")
+                )
+
+        assert [part["data"]["event"] for part in parts] == [
+            "tool-started",
+            "tool-output-delta",
+            "tool-finished",
+            "tool-started",
+            "tool-output-delta",
+            "tool-error",
+        ]
+        assert "tools" in get_args(StreamMode)
+        assert ToolsStreamPart in get_args(StreamPart.__value__)
+        declared = {
+            get_args(get_type_hints(payload)["event"])[0]: payload
+            for payload in get_args(ToolsPayload)
+        }
+        for part in parts:
+            assert part["type"] == "tools"
+            assert part.keys() == ToolsStreamPart.__annotations__.keys()
+            payload = part["data"]
+            assert (
+                payload.keys() == declared[payload["event"]].__annotations__.keys()
+            ), f"{payload['event']} payload keys differ from its declared type"
+
+    def test_interrupt_in_tool_is_not_a_tool_error(self) -> None:
+        @tool
+        def ask() -> str:
+            """asks."""
+            return interrupt("ok?")
+
+        graph = _build_graph(_caller_sync("ask", {}), [ask], InMemorySaver())
+        config = {"configurable": {"thread_id": "1"}}
+        paused = _tool_events(
+            graph.stream(
+                {"messages": []}, config, stream_mode=["tools"], subgraphs=True
+            )
+        )
+        resumed = _tool_events(
+            graph.stream(
+                Command(resume="yes"), config, stream_mode=["tools"], subgraphs=True
+            )
+        )
+
+        assert [p["event"] for _, p in paused] == ["tool-started"]
+        assert [(p["event"], p["tool_call_id"]) for _, p in resumed] == [
+            ("tool-started", "tc1"),
+            ("tool-finished", "tc1"),
+        ]
+
+    def test_tool_handing_off_to_the_parent_still_ends_its_call(self) -> None:
+        class State(TypedDict):
+            messages: Annotated[list, add_messages]
+            done: bool
+
+        def hand_off(state: State) -> Command:
+            return Command(graph=Command.PARENT, goto="finish", update={"done": True})
+
+        inner = StateGraph(State).add_node("hand_off", hand_off)
+        inner = inner.add_edge(START, "hand_off").compile()
+
+        @tool
+        def handoff() -> str:
+            """hands off."""
+            inner.invoke({"messages": [], "done": False})
+            return "unreachable"
+
+        graph = (
+            StateGraph(State)
+            .add_node("caller", _caller_sync("handoff", {}))
+            .add_node("tools", ToolNode([handoff]))
+            .add_node("finish", lambda state: {"done": True})
+            .add_edge(START, "caller")
+            .add_edge("caller", "tools")
+            .add_edge("tools", END)
+            .add_edge("finish", END)
+            .compile()
+        )
+        events = [
+            payload["event"]
+            for _, payload in _tool_events(
+                graph.stream(
+                    {"messages": [], "done": False},
+                    stream_mode=["tools"],
+                    subgraphs=True,
+                )
+            )
+        ]
+
+        assert events[0] == "tool-started"
+        assert events[-1] == "tool-error", events
+
+    def test_drained_tool_is_not_a_tool_error(self) -> None:
+        control = RunControl()
+
+        def request_drain(state: _State) -> dict:
+            control.request_drain()
+            return {}
+
+        inner = (
+            StateGraph(_State)
+            .add_node("request_drain", request_drain)
+            .add_node("after", lambda state: {})
+            .add_edge(START, "request_drain")
+            .add_edge("request_drain", "after")
+            .compile()
+        )
+
+        @tool
+        def drained() -> str:
+            """drains."""
+            inner.invoke({"messages": []}, control=control)
+            return "unreachable"
+
+        graph = _build_graph(_caller_sync("drained", {}), [drained])
+        chunks: list = []
+        with pytest.raises(GraphDrained):
+            for chunk in graph.stream(
+                {"messages": []}, stream_mode=["tools"], subgraphs=True
+            ):
+                chunks.append(chunk)
+
+        assert [p["event"] for _, p in _tool_events(chunks)] == ["tool-started"]
+
     def test_writer_unset_outside_tool(self) -> None:
         # Outside any tool body the ContextVar that ToolRuntime reads
         # is unset — emitting from there would be a no-op.
@@ -195,6 +347,73 @@ class TestAsyncGraphAsyncTool:
         kinds = [p["event"] for _, p in events]
         assert kinds == ["tool-started", "tool-output-delta", "tool-finished"]
         assert events[1][1]["delta"] == "hi"
+
+    @pytest.mark.anyio
+    async def test_interrupt_in_async_tool_is_not_a_tool_error(self) -> None:
+        @tool
+        async def aask() -> str:
+            """asks."""
+            return interrupt("ok?")
+
+        graph = _build_graph(_caller_async("aask", {}), [aask], InMemorySaver())
+        config = {"configurable": {"thread_id": "1"}}
+        events = []
+        for graph_input in ({"messages": []}, Command(resume="yes")):
+            async for ns, mode, payload in graph.astream(
+                graph_input, config, stream_mode=["tools"], subgraphs=True
+            ):
+                if mode == "tools":
+                    events.append(payload["event"])
+
+        assert events == ["tool-started", "tool-started", "tool-finished"]
+
+
+class TestToolsModeAloneStreamsLive:
+    def test_sync_delta_arrives_before_tool_returns(self) -> None:
+        delta_received = threading.Event()
+        order: list[str] = []
+
+        @tool
+        def slow(runtime: ToolRuntime) -> str:
+            """emits, then waits for the consumer."""
+            runtime.emit_output_delta("partial")
+            delta_received.wait(timeout=5)
+            order.append("tool returned")
+            return "done"
+
+        graph = _build_graph(_caller_sync("slow", {}), [slow])
+        for payload in graph.stream({"messages": []}, stream_mode="tools"):
+            if payload["event"] == "tool-output-delta":
+                order.append("delta received")
+                delta_received.set()
+
+        assert order == ["delta received", "tool returned"], (
+            "the delta reached the consumer only after the tool returned"
+        )
+
+    @pytest.mark.anyio
+    async def test_async_delta_arrives_before_tool_returns(self) -> None:
+        delta_received = asyncio.Event()
+        order: list[str] = []
+
+        @tool
+        async def aslow(runtime: ToolRuntime) -> str:
+            """emits, then waits for the consumer."""
+            runtime.emit_output_delta("partial")
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(delta_received.wait(), timeout=5)
+            order.append("tool returned")
+            return "done"
+
+        graph = _build_graph(_caller_async("aslow", {}), [aslow])
+        async for payload in graph.astream({"messages": []}, stream_mode="tools"):
+            if payload["event"] == "tool-output-delta":
+                order.append("delta received")
+                delta_received.set()
+
+        assert order == ["delta received", "tool returned"], (
+            "the delta reached the consumer only after the tool returned"
+        )
 
 
 class TestConcurrentToolCalls:

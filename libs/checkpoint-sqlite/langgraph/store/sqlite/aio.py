@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import defaultdict
-from collections.abc import AsyncIterator, Callable, Iterable, Sequence
+from collections.abc import AsyncGenerator, Callable, Iterable, Sequence
 from contextlib import asynccontextmanager
 from types import TracebackType
 from typing import Any, cast
@@ -24,11 +24,13 @@ from langgraph.store.base.batch import AsyncBatchedBaseStore
 
 from langgraph.store.sqlite.base import (
     _PLACEHOLDER,
+    NS_MATCH_FUNCTION,
     BaseSqliteStore,
     SqliteIndexConfig,
     _decode_ns_text,
     _ensure_index_config,
     _group_ops,
+    _namespace_match,
     _row_to_item,
     _row_to_search_item,
 )
@@ -126,7 +128,7 @@ class AsyncSqliteStore(AsyncBatchedBaseStore, BaseSqliteStore):
         *,
         index: SqliteIndexConfig | None = None,
         ttl: TTLConfig | None = None,
-    ) -> AsyncIterator[AsyncSqliteStore]:
+    ) -> AsyncGenerator[AsyncSqliteStore, None]:
         """Create a new AsyncSqliteStore instance from a connection string.
 
         Args:
@@ -149,6 +151,13 @@ class AsyncSqliteStore(AsyncBatchedBaseStore, BaseSqliteStore):
         async with self.lock:
             if self.is_setup:
                 return
+
+            # list_namespaces needs segment-aware matching, which SQLite cannot
+            # express in LIKE or GLOB. Registered here rather than in __init__
+            # because aiosqlite's create_function is a coroutine.
+            await self.conn.create_function(
+                NS_MATCH_FUNCTION, 2, _namespace_match, deterministic=True
+            )
 
             # Create migrations table if it doesn't exist
             await self.conn.execute(
@@ -214,7 +223,7 @@ class AsyncSqliteStore(AsyncBatchedBaseStore, BaseSqliteStore):
     @asynccontextmanager
     async def _cursor(
         self, *, transaction: bool = True
-    ) -> AsyncIterator[aiosqlite.Cursor]:
+    ) -> AsyncGenerator[aiosqlite.Cursor, None]:
         """Get a cursor for the SQLite database.
 
         Args:
@@ -282,7 +291,7 @@ class AsyncSqliteStore(AsyncBatchedBaseStore, BaseSqliteStore):
                             timeout=interval * 60,
                         )
                         break
-                    except asyncio.TimeoutError:
+                    except TimeoutError:
                         pass
 
                     expired_items = await self.sweep_ttl()
@@ -319,7 +328,7 @@ class AsyncSqliteStore(AsyncBatchedBaseStore, BaseSqliteStore):
             try:
                 await asyncio.wait_for(self._ttl_sweeper_task, timeout=timeout)
                 success = True
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 success = False
         else:
             await self._ttl_sweeper_task
@@ -538,7 +547,7 @@ class AsyncSqliteStore(AsyncBatchedBaseStore, BaseSqliteStore):
             await cur.execute(query, params)
             rows = await cur.fetchall()
 
-            if needs_refresh and rows and self.ttl_config:
+            if needs_refresh and self.ttl_config:
                 keys_to_refresh = []
                 for row_data in rows:
                     # Assuming row_data[0] is prefix (text), row_data[1] is key (text)

@@ -17,18 +17,18 @@
     "lint": "eslint 'apps/**/*.ts' 'libs/**/*.ts'"
   },
   "devDependencies": {
-    "turbo": "^2.9.16",
-    "typescript": "^6.0.3",
-    "@tsconfig/recommended": "^1.0.13",
-    "@eslint/eslintrc": "^3.3.5",
+    "turbo": "^2.11.13",
+    "typescript": "^7.0.2",
+    "@tsconfig/recommended": "^1.0.14",
+    "@eslint/eslintrc": "^3.3.7",
     "@eslint/js": "^10.0.1",
-    "eslint": "^10.4.1",
-    "eslint-config-prettier": "^10.1.8",
+    "eslint": "^10.16.0",
+    "eslint-config-prettier": "^10.1.9",
     "eslint-plugin-import": "^2.27.5",
     "eslint-plugin-no-instanceof": "^1.0.1",
-    "eslint-plugin-prettier": "^5.5.6",
-    "@typescript-eslint/eslint-plugin": "^8.60.1",
-    "@typescript-eslint/parser": "^8.60.1",
-    "prettier": "^3.8.3"
+    "eslint-plugin-prettier": "^5.5.7",
+    "@typescript-eslint/eslint-plugin": "^8.74.0",
+    "@typescript-eslint/parser": "^8.74.0",
+    "prettier": "^3.10.2"
   }
 }

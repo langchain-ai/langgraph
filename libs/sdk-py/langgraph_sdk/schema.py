@@ -10,12 +10,13 @@ from typing import (
     ClassVar,
     Literal,
     NamedTuple,
+    NotRequired,
     Protocol,
     TypeAlias,
     Union,
 )
 
-from typing_extensions import NotRequired, TypedDict
+from typing_extensions import TypedDict
 
 Json = dict[str, Any] | None
 """Represents a JSON-like structure, which can be None or a dictionary with string keys and any values."""
@@ -58,6 +59,8 @@ StreamMode = Literal[
     "debug",
     "custom",
     "messages-tuple",
+    "tools",
+    "lifecycle",
 ]
 """
 Defines the mode of streaming:
@@ -69,6 +72,8 @@ Defines the mode of streaming:
 - "tasks": Stream task start and finish events.
 - "debug": Stream detailed debug information.
 - "custom": Stream custom events.
+- "tools": Stream tool events: `on_tool_start`, `on_tool_event`, `on_tool_end` and `on_tool_error`.
+- "lifecycle": Stream an event when each subgraph starts and ends, with the id of the tool call that started it.
 """
 
 DisconnectMode = Literal["cancel", "continue"]
@@ -301,6 +306,8 @@ class Interrupt(TypedDict):
     """The value associated with the interrupt."""
     id: str
     """The ID of the interrupt. Can be used to resume the interrupt."""
+    response_schema: NotRequired[dict[str, Any]]
+    """JSON Schema for the value expected when resuming this interrupt, if the graph provided one."""
 
 
 class Thread(TypedDict):
@@ -384,6 +391,8 @@ class Run(TypedDict):
     """The run metadata."""
     multitask_strategy: MultitaskStrategy
     """Strategy to handle concurrent runs on the same thread."""
+    cancel_reason: NotRequired[str | None]
+    """Why the run was cancelled, if it was. Omitted by older servers."""
 
 
 class Cron(TypedDict):
@@ -451,7 +460,12 @@ class CronUpdate(TypedDict, total=False):
     stream_subgraphs: bool
     """Whether to stream output from subgraphs."""
     stream_resumable: bool
-    """Whether to persist the stream chunks in order to resume the stream later."""
+    """Whether to keep the run's stream events so a client can rejoin the stream later.
+
+    Since Agent Server 0.19, the server keeps every run's events for a limited time
+    (2 minutes by default) regardless of this flag. It only takes effect on the
+    in-memory server used by `langgraph dev`.
+    """
     durability: Durability
     """Durability level for the run. Must be one of 'sync', 'async', or 'exit'."""
 
@@ -484,6 +498,21 @@ ThreadSelectField = Literal[
     "interrupts",
 ]
 
+ThreadStateSelectField = (
+    Literal[
+        "values",
+        "next",
+        "tasks",
+        "checkpoint",
+        "metadata",
+        "created_at",
+        "parent_checkpoint",
+        "interrupts",
+    ]
+    | str
+)
+"""Also accepts `values.<key>` for a single state key, e.g. `values.messages`."""
+
 RunSelectField = Literal[
     "run_id",
     "thread_id",
@@ -494,6 +523,7 @@ RunSelectField = Literal[
     "metadata",
     "kwargs",
     "multitask_strategy",
+    "cancel_reason",
 ]
 
 CronSelectField = Literal[
@@ -733,6 +763,21 @@ class RunMetadataPayload(TypedDict):
     """The unique identifier of the run."""
 
 
+class GapPayload(TypedDict):
+    """Payload for the `gap` control event."""
+
+    reason: Literal["expired", "unknown_id", "too_large"]
+    """Why events are missing.
+
+    - `"expired"`: the events after the stream's cursor are no longer kept.
+    - `"unknown_id"`: the server doesn't recognize the stream's cursor.
+    - `"too_large"`: the server dropped one event that was too large to send.
+    """
+    mode: NotRequired[str]
+    """Name of the event a `"too_large"` gap replaced, e.g. `"values"` or
+    `"messages|<namespace>"`."""
+
+
 # --- v2 stream part TypedDicts ---
 
 
@@ -848,6 +893,26 @@ class DebugStreamPart(TypedDict):
     """The debug event payload."""
 
 
+class GapStreamPart(TypedDict):
+    """Control event saying the stream may be missing events.
+
+    The server sends it first when a stream rejoins a run whose earlier events
+    may no longer be kept, and can send it mid-stream. A `"too_large"` gap
+    stands in for the one event it replaced.
+
+    On a gap, re-read the thread state once (e.g. `client.threads.get_state`)
+    and keep reading the stream; it carries on with the events that follow.
+    In `"v1"` streams it arrives as a `StreamPart` whose `event` is `"gap"`.
+    """
+
+    type: Literal["gap"]
+    """Stream part type discriminator."""
+    ns: list[str]
+    """Always empty: a gap is about the whole run."""
+    data: GapPayload
+    """Why events are missing."""
+
+
 class MetadataStreamPart(TypedDict):
     """Control event with `run_id` and other run metadata."""
 
@@ -871,6 +936,7 @@ StreamPartV2 = (
     | TasksStreamPart
     | DebugStreamPart
     | MetadataStreamPart
+    | GapStreamPart
 )
 """Discriminated union of all v2 stream part types.
 
@@ -969,7 +1035,7 @@ class _BaseModelLike(Protocol):
     ) -> dict[str, Any]: ...
 
 
-_JSONLike: TypeAlias = None | str | int | float | bool
+_JSONLike: TypeAlias = str | int | float | bool | None
 _JSONMap: TypeAlias = Mapping[
     str, Union[_JSONLike, list[_JSONLike], "_JSONMap", list["_JSONMap"]]
 ]

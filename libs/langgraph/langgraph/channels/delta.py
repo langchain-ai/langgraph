@@ -3,11 +3,10 @@ from __future__ import annotations
 import collections.abc
 import copy as _copy
 from collections.abc import Callable, Sequence
-from typing import Any, Generic
+from typing import Any, Generic, Self
 
 from langgraph.checkpoint.base import PendingWrite
 from langgraph.checkpoint.serde.types import _DeltaSnapshot
-from typing_extensions import Self
 
 from langgraph._internal._typing import MISSING
 from langgraph.channels.base import BaseChannel, Value
@@ -60,7 +59,7 @@ class DeltaChannel(Generic[Value], BaseChannel[Any, Any, Any]):
         typ: The value type (e.g. `list`, `dict`). Inferred automatically
             from the outer type when used inside `Annotated[T, DeltaChannel(...)]`.
         snapshot_frequency: Every Nth update to this channel writes a snapshot
-            blob (default `1000`). Must be a positive int.
+            blob (default `100`). Must be a positive int.
     """
 
     __slots__ = ("value", "reducer", "snapshot_frequency")
@@ -71,7 +70,7 @@ class DeltaChannel(Generic[Value], BaseChannel[Any, Any, Any]):
         reducer: Callable[[Any, Sequence[Any]], Any],
         typ: type[Value] | None = None,
         *,
-        snapshot_frequency: int = 1000,
+        snapshot_frequency: int = 100,
     ) -> None:
         if snapshot_frequency <= 0:
             raise ValueError(
@@ -119,7 +118,7 @@ class DeltaChannel(Generic[Value], BaseChannel[Any, Any, Any]):
         """Initialize from a stored blob.
 
         Blob types:
-          * `MISSING`: start empty; caller replays writes.
+          * `MISSING` or `None`: start empty; caller replays writes.
           * `_DeltaSnapshot(value)`: restore value directly from snapshot.
           * plain value (migration from old `BinaryOperatorAggregate` blobs):
             use directly.
@@ -128,7 +127,7 @@ class DeltaChannel(Generic[Value], BaseChannel[Any, Any, Any]):
             self.reducer, self.typ, snapshot_frequency=self.snapshot_frequency
         )
         new.key = self.key
-        if checkpoint is MISSING:
+        if checkpoint is MISSING or checkpoint is None:
             new.value = self.typ()
         elif isinstance(checkpoint, _DeltaSnapshot):
             new.value = checkpoint.value
@@ -172,13 +171,11 @@ class DeltaChannel(Generic[Value], BaseChannel[Any, Any, Any]):
                 overwrite_idx = i
         if overwrite_idx is not None:
             _, overwrite_value = _get_overwrite(values[overwrite_idx])
-            base = (
+            self.value = (
                 _copy.copy(overwrite_value)
                 if overwrite_value is not None
                 else self.typ()
             )
-            remaining = [v for i, v in enumerate(values) if i != overwrite_idx]
-            self.value = self.reducer(base, remaining) if remaining else base
             return True
         base = self.typ() if self.value is MISSING else self.value
         self.value = self.reducer(base, list(values))

@@ -2,11 +2,11 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import queue
 import threading
 import types
 from collections import deque
-from time import monotonic
 
 
 class AsyncQueue(asyncio.Queue):
@@ -41,40 +41,16 @@ class AsyncQueue(asyncio.Queue):
                 raise
 
 
-class Semaphore(threading.Semaphore):
-    """Semaphore subclass with a wait() method."""
-
-    def wait(self, blocking: bool = True, timeout: float | None = None):
-        """Block until the semaphore can be acquired, but don't acquire it."""
-        if not blocking and timeout is not None:
-            raise ValueError("can't specify timeout for non-blocking acquire")
-        rc = False
-        endtime = None
-        with self._cond:
-            while self._value == 0:
-                if not blocking:
-                    break
-                if timeout is not None:
-                    if endtime is None:
-                        endtime = monotonic() + timeout
-                    else:
-                        timeout = endtime - monotonic()
-                        if timeout <= 0:
-                            break
-                self._cond.wait(timeout)
-            else:
-                rc = True
-        return rc
-
-
 class SyncQueue:
-    """Unbounded FIFO queue with a wait() method.
+    """Unbounded FIFO queue with a waiter() method.
     Adapted from pure Python implementation of queue.SimpleQueue.
     """
 
     def __init__(self):
         self._queue = deque()
-        self._count = Semaphore(0)
+        self._count = threading.Semaphore(0)
+        self._lock = threading.Lock()
+        self._waiters: list[concurrent.futures.Future[None]] = []
 
     def put(self, item, block=True, timeout=None):
         """Put the item on the queue.
@@ -84,6 +60,11 @@ class SyncQueue:
         """
         self._queue.append(item)
         self._count.release()
+        with self._lock:
+            waiters, self._waiters = self._waiters, []
+        for waiter in waiters:
+            if not waiter.done():
+                waiter.set_result(None)
 
     def get(self, block=False, timeout=None):
         """Remove and return an item from the queue.
@@ -105,13 +86,17 @@ class SyncQueue:
         except IndexError:
             raise queue.Empty
 
-    def wait(self, block=True, timeout=None):
-        """If queue is empty, wait until an item maybe is available,
-        but don't consume it.
+    def waiter(self) -> concurrent.futures.Future[None]:
+        """Return a future that resolves once an item maybe is available,
+        without consuming it or occupying a thread while waiting.
         """
-        if timeout is not None and timeout < 0:
-            raise ValueError("'timeout' must be a non-negative number")
-        self._count.wait(block, timeout)
+        waiter: concurrent.futures.Future[None] = concurrent.futures.Future()
+        with self._lock:
+            if self._queue:
+                waiter.set_result(None)
+            else:
+                self._waiters.append(waiter)
+        return waiter
 
     def empty(self):
         """Return True if the queue is empty, False otherwise (not reliable!)."""

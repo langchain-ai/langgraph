@@ -22,6 +22,9 @@ updates:
     schedule:
       interval: "monthly"
     groups:
+      ty:
+        patterns:
+          - "ty"
       minor-and-patch:
         patterns:
           - "*"
@@ -39,6 +42,9 @@ updates:
     schedule:
       interval: "monthly"
     groups:
+      ty:
+        patterns:
+          - "ty"
       minor-and-patch:
         patterns:
           - "*"
@@ -56,6 +62,9 @@ updates:
     schedule:
       interval: "monthly"
     groups:
+      ty:
+        patterns:
+          - "ty"
       minor-and-patch:
         patterns:
           - "*"
@@ -73,6 +82,9 @@ updates:
     schedule:
       interval: "monthly"
     groups:
+      ty:
+        patterns:
+          - "ty"
       minor-and-patch:
         patterns:
           - "*"
@@ -90,6 +102,9 @@ updates:
     schedule:
       interval: "monthly"
     groups:
+      ty:
+        patterns:
+          - "ty"
       minor-and-patch:
         patterns:
           - "*"
@@ -107,6 +122,9 @@ updates:
     schedule:
       interval: "monthly"
     groups:
+      ty:
+        patterns:
+          - "ty"
       minor-and-patch:
         patterns:
           - "*"
@@ -124,6 +142,9 @@ updates:
     schedule:
       interval: "monthly"
     groups:
+      ty:
+        patterns:
+          - "ty"
       minor-and-patch:
         patterns:
           - "*"
@@ -141,6 +162,9 @@ updates:
     schedule:
       interval: "monthly"
     groups:
+      ty:
+        patterns:
+          - "ty"
       minor-and-patch:
         patterns:
           - "*"

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import operator
-import sys
 import time
 from typing import Annotated, Any
 
@@ -14,6 +13,7 @@ from typing_extensions import TypedDict
 
 from langgraph.constants import END, START
 from langgraph.graph import StateGraph
+from langgraph.pregel._executor import AsyncBackgroundExecutor
 from langgraph.stream import (
     StreamChannel,
     StreamTransformer,
@@ -24,11 +24,6 @@ from langgraph.stream._types import ProtocolEvent
 from langgraph.stream.run_stream import AsyncGraphRunStream, GraphRunStream
 from langgraph.stream.transformers import MessagesTransformer, ValuesTransformer
 from langgraph.types import StreamWriter, interrupt
-
-NEEDS_CONTEXTVARS = pytest.mark.skipif(
-    sys.version_info < (3, 11),
-    reason="Python 3.11+ is required for async contextvars support",
-)
 
 TS = int(time.time() * 1000)
 
@@ -560,7 +555,6 @@ class TestStreamV2SyncInterrupt:
 
 
 @pytest.mark.anyio
-@NEEDS_CONTEXTVARS
 class TestStreamV2Async:
     async def test_values_projection(self) -> None:
         run = await _build_simple_graph().astream_events(
@@ -607,6 +601,244 @@ class TestStreamV2Async:
             _ = await anext(aiter(run.values))
         assert run._exhausted is True
 
+    @pytest.mark.parametrize("with_msg", [False, True])
+    async def test_external_cancel_forwards_message_to_node(
+        self, with_msg: bool
+    ) -> None:
+        class Marker:
+            pass
+
+        marker = Marker()
+        started = asyncio.Event()
+        seen: list[asyncio.CancelledError] = []
+
+        class S(TypedDict):
+            value: str
+
+        async def slow(state: S) -> dict:
+            started.set()
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError as e:
+                seen.append(e)
+                raise
+            return {"value": "done"}
+
+        graph = StateGraph(S).add_node("slow", slow).set_entry_point("slow").compile()
+        run = await graph.astream_events({"value": "x"}, version="v3")
+
+        async def consume() -> None:
+            async for _ in run.values:
+                pass
+
+        task = asyncio.ensure_future(consume())
+        await started.wait()
+        if with_msg:
+            task.cancel(msg=marker)
+        else:
+            task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert len(seen) == 1
+        if with_msg:
+            assert seen[0].args == (marker,)
+        else:
+            # A bare cancel carries no user message (the executor's own
+            # sentinel may be present instead).
+            assert not any(isinstance(a, Marker) for a in seen[0].args)
+
+    async def test_multi_argument_cancel_preserves_cleanup(self) -> None:
+        args = ("stop", "details")
+        started = asyncio.Event()
+        seen: list[tuple[Any, ...]] = []
+        tasks: list[asyncio.Future] = []
+
+        async def node() -> None:
+            started.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError as exc:
+                seen.append(exc.args)
+                raise
+
+        async def parts() -> Any:
+            async with AsyncBackgroundExecutor({}) as submit:
+                tasks.append(submit(node, __cancel_on_exit__=True))
+                await started.wait()
+                raise asyncio.CancelledError(*args)
+            yield {}
+
+        run = AsyncGraphRunStream(parts(), StreamMux(factories=[], is_async=True))
+        try:
+            with pytest.raises(asyncio.CancelledError) as exc:
+                await anext(aiter(run))
+            assert exc.value.args == args
+            assert seen == [(args[0],)]
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await task
+
+    async def test_abort_cancels_running_subgraph(self) -> None:
+        class CountState(TypedDict):
+            count: int
+
+        runs: list[int] = []
+
+        async def sub_node(state: CountState) -> dict:
+            runs.append(state["count"] + 1)
+            await asyncio.sleep(0.05)
+            return {"count": state["count"] + 1}
+
+        sub_graph = (
+            StateGraph(CountState)
+            .add_node("sub_node", sub_node)
+            .set_entry_point("sub_node")
+            .add_conditional_edges(
+                "sub_node",
+                lambda s: END if s["count"] >= 10 else "sub_node",
+            )
+            .compile()
+        )
+
+        async def main_node(state: CountState) -> None:
+            await sub_graph.ainvoke({"count": 0})
+
+        main_graph = (
+            StateGraph(CountState)
+            .add_node("main_node", main_node)
+            .set_entry_point("main_node")
+            .compile()
+        )
+
+        run = await main_graph.astream_events({"count": 0}, version="v3")
+        async for e in run:
+            if (
+                e["method"] == "values"
+                and e["params"]["namespace"]
+                and e["params"]["data"]["count"] >= 2
+            ):
+                break
+        await run.abort()
+        runs_at_abort = len(runs)
+        # Give the (now-cancelled) subgraph a chance to keep looping.
+        await asyncio.sleep(0.3)
+        assert len(runs) == runs_at_abort
+        assert len(runs) < 10
+
+    async def test_abort_cancels_deeply_nested_subgraph(self) -> None:
+        class CountState(TypedDict):
+            count: int
+
+        runs: list[int] = []
+
+        async def deep_node(state: CountState) -> dict:
+            runs.append(state["count"] + 1)
+            await asyncio.sleep(0.05)
+            return {"count": state["count"] + 1}
+
+        # Deepest graph loops until count >= 10.
+        graph = (
+            StateGraph(CountState)
+            .add_node("deep_node", deep_node)
+            .set_entry_point("deep_node")
+            .add_conditional_edges(
+                "deep_node",
+                lambda s: END if s["count"] >= 10 else "deep_node",
+            )
+            .compile()
+        )
+
+        # Wrap it three times: graph -> subgraph -> subgraph -> subgraph.
+        for _ in range(3):
+
+            async def caller(state: CountState, _child: Any = graph) -> dict:
+                return await _child.ainvoke({"count": 0})
+
+            graph = (
+                StateGraph(CountState)
+                .add_node("caller", caller)
+                .set_entry_point("caller")
+                .compile()
+            )
+
+        run = await graph.astream_events({"count": 0}, version="v3")
+        async for e in run:
+            if (
+                e["method"] == "values"
+                and e["params"]["namespace"]
+                and e["params"]["data"]["count"] >= 2
+            ):
+                break
+        await run.abort()
+        runs_at_abort = len(runs)
+        # Give the (now-cancelled) nested subgraph a chance to keep looping.
+        await asyncio.sleep(0.3)
+        assert len(runs) == runs_at_abort
+        assert len(runs) < 10
+
+    async def test_abort_cancels_subgraph_during_inflight_pump(self) -> None:
+        class CountState(TypedDict):
+            count: int
+
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        async def sub_node(state: CountState) -> dict:
+            started.set()
+            try:
+                # Long-running node: still in flight when abort fires.
+                await asyncio.sleep(5)
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+            return {"count": state["count"] + 1}
+
+        sub_graph = (
+            StateGraph(CountState)
+            .add_node("sub_node", sub_node)
+            .set_entry_point("sub_node")
+            .compile()
+        )
+
+        async def main_node(state: CountState) -> None:
+            await sub_graph.ainvoke({"count": 0})
+
+        main_graph = (
+            StateGraph(CountState)
+            .add_node("main_node", main_node)
+            .set_entry_point("main_node")
+            .compile()
+        )
+
+        run = await main_graph.astream_events({"count": 0}, version="v3")
+
+        # A consumer task drives the pump. Once the subgraph node is
+        # running, no further event is produced, so the consumer parks
+        # inside _apump_next awaiting graph_aiter.__anext__() — the
+        # generator is "running" and a plain aclose() would raise.
+        async def consume() -> None:
+            async for _e in run:
+                pass
+
+        consumer = asyncio.create_task(consume())
+        try:
+            await asyncio.wait_for(started.wait(), timeout=2.0)
+            # Let the consumer drain and park in __anext__.
+            await asyncio.sleep(0.05)
+            # Abort from a different task while the consumer is in __anext__.
+            await run.abort()
+            # The in-flight subgraph node must observe cancellation.
+            await asyncio.wait_for(cancelled.wait(), timeout=2.0)
+        finally:
+            consumer.cancel()
+            try:
+                await consumer
+            except asyncio.CancelledError:
+                pass
+
     async def test_extensions_has_native_keys(self) -> None:
         run = await _build_simple_graph().astream_events(
             {"value": "x", "items": []}, version="v3"
@@ -630,7 +862,6 @@ class TestStreamV2Async:
 
 
 @pytest.mark.anyio
-@NEEDS_CONTEXTVARS
 class TestStreamV2AsyncErrors:
     async def test_error_propagation_output(self) -> None:
         run = await _build_error_graph().astream_events(
@@ -671,7 +902,6 @@ class TestStreamV2AsyncErrors:
 
 
 @pytest.mark.anyio
-@NEEDS_CONTEXTVARS
 class TestStreamV2AsyncInterrupt:
     async def test_interrupted(self) -> None:
         run = await _build_interrupt_graph().astream_events(
@@ -1511,7 +1741,6 @@ class TestAsyncTransformerLane:
 # ---------------------------------------------------------------------------
 
 
-@NEEDS_CONTEXTVARS
 class TestMemoryBounds:
     def test_sync_subscribed_buffer_stays_at_most_one_between_yields(self) -> None:
         run = _build_simple_graph().stream_events(

@@ -12,7 +12,7 @@ import pathlib
 import re
 import uuid
 from collections import deque
-from datetime import date, datetime, time, timezone
+from datetime import UTC, date, datetime, time
 from decimal import Decimal
 from ipaddress import IPv4Address
 from typing import Literal, cast
@@ -119,7 +119,7 @@ class TestEncryptedSerializerMsgpackAllowlist:
             datetime.now(),
             date.today(),
             time(12, 30),
-            timezone.utc,
+            UTC,
             uuid.uuid4(),
             Decimal("123.45"),
             {1, 2, 3},
@@ -306,8 +306,6 @@ class TestWithMsgpackAllowlistEncrypted:
 
             def loads_typed(self, data: tuple[str, bytes]) -> None:
                 return None
-
-        from langgraph.checkpoint.serde.base import CipherProtocol
 
         class DummyCipher(CipherProtocol):
             def encrypt(self, plaintext: bytes) -> tuple[str, bytes]:

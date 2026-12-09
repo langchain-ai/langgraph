@@ -5,13 +5,6 @@ on:
     secrets:
       LANGSMITH_API_KEY:
         required: false
-      DOCKERHUB_USERNAME:
-        required: false
-      DOCKERHUB_RO_TOKEN:
-        required: false
-
-permissions:
-  contents: read
 
 jobs:
   build:
@@ -23,7 +16,7 @@ jobs:
     env:
       HAS_LANGSMITH_API_KEY: ${{ secrets.LANGSMITH_API_KEY != '' }}
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Python
         uses: ./.github/actions/uv_setup
@@ -32,12 +25,8 @@ jobs:
           cache-suffix: sdk-py-integration
           working-directory: libs/sdk-py
 
-      - name: Login to Docker Hub
-        uses: docker/login-action@650006c6eb7dba73a995cc03b0b2d7f5ca915bee # v4
-        if: ${{ !github.event.pull_request.head.repo.fork }}
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_RO_TOKEN }}
+      - name: Log in to Docker Hub
+        uses: ./.github/actions/dockerhub-login
 
       - name: Install dependencies
         shell: bash

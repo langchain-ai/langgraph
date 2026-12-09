@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import sys
 from collections import deque
 from collections.abc import Callable, Hashable, Sequence
 from dataclasses import asdict, dataclass
@@ -12,19 +11,28 @@ from typing import (
     Generic,
     Literal,
     NamedTuple,
-    TypeVar,
+    NotRequired,
     final,
+    overload,
 )
 from warnings import warn
 
 from langchain_core.messages import AnyMessage
 from langchain_core.runnables import Runnable, RunnableConfig
 from langgraph.checkpoint.base import BaseCheckpointSaver, CheckpointMetadata
-from typing_extensions import NotRequired, TypeAliasType, TypedDict, Unpack, deprecated
+from pydantic import TypeAdapter, ValidationError
+from typing_extensions import (
+    TypeAliasType,
+    TypedDict,
+    TypeVar,
+    Unpack,
+    deprecated,
+)
 from xxhash import xxh3_128_hexdigest
 
 from langgraph._internal._cache import default_cache_key
 from langgraph._internal._constants import INTERRUPT as _INTERRUPT_KEY
+from langgraph._internal._constants import NS_SEP, ROOT
 from langgraph._internal._fields import get_cached_annotated_keys, get_update_as_tuples
 from langgraph._internal._retry import default_retry_on
 from langgraph._internal._typing import MISSING, DeprecatedKwargs
@@ -36,6 +44,7 @@ from langgraph.warnings import LangGraphDeprecatedSinceV10, LangGraphDeprecatedS
 # when used in standalone type aliases.
 StateT = TypeVar("StateT")
 OutputT = TypeVar("OutputT")
+ResponseT = TypeVar("ResponseT", default=Any)
 
 if TYPE_CHECKING:
     from langgraph.pregel.protocol import PregelProtocol
@@ -62,14 +71,18 @@ __all__ = (
     "CheckpointStreamPart",
     "TasksStreamPart",
     "DebugStreamPart",
+    "ToolsStreamPart",
     "TaskPayload",
     "TaskResultPayload",
+    "ToolsPayload",
     "CheckpointTask",
     "CheckpointPayload",
     "DebugPayload",
     "RetryPolicy",
     "TimeoutPolicy",
     "CachePolicy",
+    "TracePolicy",
+    "omit_payload",
     "Interrupt",
     "StateUpdate",
     "PregelTask",
@@ -118,7 +131,7 @@ def ensure_valid_checkpointer(checkpointer: Checkpointer) -> Checkpointer:
 
 
 StreamMode = Literal[
-    "values", "updates", "checkpoints", "tasks", "debug", "messages", "custom"
+    "values", "updates", "checkpoints", "tasks", "debug", "messages", "custom", "tools"
 ]
 """How the stream method should emit outputs.
 
@@ -131,6 +144,7 @@ StreamMode = Literal[
 - `"checkpoints"`: Emit an event when a checkpoint is created, in the same format as returned by `get_state()`.
 - `"tasks"`: Emit events when tasks start and finish, including their results and errors.
 - `"debug"`: Emit `"checkpoints"` and `"tasks"` events for debugging purposes.
+- `"tools"`: Emit events when tool calls start, stream partial output, finish, and fail.
 """
 
 StreamWriter = Callable[[Any], None]
@@ -259,6 +273,59 @@ DebugPayload = TypeAliasType(
 """Wrapper payload for debug events. Discriminate on `type`."""
 
 
+class _ToolStartedPayload(TypedDict):
+    event: Literal["tool-started"]
+    """Event type discriminator, always `"tool-started"`."""
+    tool_call_id: str
+    """ID of the tool call, or the ID of the tool's run if it was not called with one."""
+    tool_name: str
+    """Name of the tool being called."""
+    input: NotRequired[dict[str, Any]]
+    """Arguments passed to the tool, without injected ones.
+
+    Absent when the tool was called with a plain string.
+    """
+
+
+class _ToolOutputDeltaPayload(TypedDict):
+    event: Literal["tool-output-delta"]
+    """Event type discriminator, always `"tool-output-delta"`."""
+    tool_call_id: str
+    """ID of the tool call that emitted this delta."""
+    delta: Any
+    """Partial output the tool passed to `ToolRuntime.emit_output_delta`."""
+
+
+class _ToolFinishedPayload(TypedDict):
+    event: Literal["tool-finished"]
+    """Event type discriminator, always `"tool-finished"`."""
+    tool_call_id: str
+    """ID of the tool call that finished."""
+    output: Any
+    """Output of the tool call.
+
+    In a `ToolNode`, a plain return value arrives wrapped in a `ToolMessage`.
+    """
+
+
+class _ToolErrorPayload(TypedDict):
+    event: Literal["tool-error"]
+    """Event type discriminator, always `"tool-error"`."""
+    tool_call_id: str
+    """ID of the tool call that failed."""
+    message: str
+    """Error message."""
+
+
+ToolsPayload = (
+    _ToolStartedPayload
+    | _ToolOutputDeltaPayload
+    | _ToolFinishedPayload
+    | _ToolErrorPayload
+)
+"""Payload for a tool call event. Discriminate on `event`."""
+
+
 class ValuesStreamPart(TypedDict, Generic[OutputT]):
     """Stream part emitted for `stream_mode="values"`.
 
@@ -338,6 +405,19 @@ class DebugStreamPart(TypedDict, Generic[StateT]):
     data: DebugPayload[StateT]
 
 
+class ToolsStreamPart(TypedDict):
+    """Stream part emitted for `stream_mode="tools"`.
+
+    `data` is a `ToolsPayload`: one of the `tool-started`,
+    `tool-output-delta`, `tool-finished` and `tool-error` events,
+    told apart by its `event` key.
+    """
+
+    type: Literal["tools"]
+    ns: tuple[str, ...]
+    data: ToolsPayload
+
+
 StreamPart = TypeAliasType(
     "StreamPart",
     ValuesStreamPart[OutputT]
@@ -346,7 +426,8 @@ StreamPart = TypeAliasType(
     | CustomStreamPart
     | CheckpointStreamPart[StateT]
     | TasksStreamPart
-    | DebugStreamPart[StateT],
+    | DebugStreamPart[StateT]
+    | ToolsStreamPart,
     type_params=(StateT, OutputT),
 )
 """A discriminated union of all v2 stream part types.
@@ -527,12 +608,59 @@ class CachePolicy(Generic[KeyFuncT]):
     """Time to live for the cache entry in seconds. If `None`, the entry never expires."""
 
 
+@dataclass(**_DC_KWARGS)
+class TracePolicy:
+    """Configuration for how a node's run is traced.
+
+    Scope: this only transforms what the node's *own* run records. Child runs created
+    by a traced `bound` runnable and the root graph run are not affected. Plain
+    function nodes are traced with `trace=False`, so they have no such child runs.
+
+    Not intended to redact secrets. To redact inputs/outputs across all runs
+    (children included), use the LangSmith client's
+    `hide_inputs`/`hide_outputs`/`anonymizer` instead.
+
+    Each processor receives the node's raw input/output value (not a normalized
+    kwargs dict) and returns the value to record.
+    """
+
+    process_inputs: Callable[[Any], Any] | None = None
+    """Optional callable to transform the node's input before it is recorded on the
+    node's trace run. Can be used to omit or summarize large payloads
+    (e.g. message history). Not intended to affect the value passed to the node; avoid
+    mutating arguments in place."""
+
+    process_outputs: Callable[[Any], Any] | None = None
+    """Optional callable to transform the node's output before it is recorded on the
+    node's trace run. Can be used to omit or summarize large payloads
+    (e.g. message history). Not intended to affect the value returned by the node; avoid
+    mutating arguments in place."""
+
+
+def omit_payload(_value: Any) -> dict[str, Any]:
+    """`TracePolicy` helper that records an empty payload, dropping the value entirely.
+
+    Use as `process_inputs` and/or `process_outputs` on a `TracePolicy` to keep a node's
+    span and its timing while omitting its inputs/outputs from the trace.
+    """
+    return {}
+
+
 _DEFAULT_INTERRUPT_ID = "placeholder-id"
+
+
+def _interrupt_id(ns: str, answered: int) -> str:
+    # Keyed by how many answers the task already has, the slot this interrupt's
+    # answer fills; call order isn't stable across parallel calls in one task.
+    # With none it's the bare namespace hash older versions gave every
+    # interrupt, so saved ids still match. The suffix can't form another task's
+    # namespace, whose segments all contain ":".
+    return xxh3_128_hexdigest((f"{ns}{NS_SEP}{answered}" if answered else ns).encode())
 
 
 @final
 @dataclass(init=False, slots=True)
-class Interrupt:
+class Interrupt(Generic[ResponseT]):
     """Information about an interrupt that occurred in a node.
 
     !!! version-added "Added in version 0.2.24"
@@ -556,13 +684,22 @@ class Interrupt:
     id: str
     """The ID of the interrupt. Can be used to resume the interrupt directly."""
 
+    response_schema: type[ResponseT] | dict[str, Any] | None = None
+    """Schema for the value expected when resuming this interrupt, if the graph provided one.
+
+    A surfaced interrupt carries JSON Schema (a `dict`); `type[ResponseT]` records the
+    Python type at construction so `Interrupt[Decision]` is meaningful to type checkers."""
+
     def __init__(
         self,
         value: Any,
         id: str = _DEFAULT_INTERRUPT_ID,
+        *,
+        response_schema: type[ResponseT] | dict[str, Any] | None = None,
         **deprecated_kwargs: Unpack[DeprecatedKwargs],
     ) -> None:
         self.value = value
+        self.response_schema = response_schema
 
         if (
             (ns := deprecated_kwargs.get("ns", MISSING)) is not MISSING
@@ -574,8 +711,18 @@ class Interrupt:
             self.id = id
 
     @classmethod
-    def from_ns(cls, value: Any, ns: str) -> Interrupt:
-        return cls(value=value, id=xxh3_128_hexdigest(ns.encode()))
+    def from_ns(
+        cls,
+        value: Any,
+        ns: str,
+        *,
+        response_schema: type[ResponseT] | dict[str, Any] | None = None,
+    ) -> Interrupt[ResponseT]:
+        return cls(
+            value=value,
+            id=_interrupt_id(ns, 0),
+            response_schema=response_schema,
+        )
 
     @property
     @deprecated("`interrupt_id` is deprecated. Use `id` instead.", category=None)
@@ -606,12 +753,6 @@ class PregelTask(NamedTuple):
     result: Any | None = None
 
 
-if sys.version_info > (3, 11):
-    _T_DC_KWARGS = {"weakref_slot": True, "slots": True, "frozen": True}
-else:
-    _T_DC_KWARGS = {"frozen": True}
-
-
 class CacheKey(NamedTuple):
     """Cache key for a task."""
 
@@ -623,7 +764,7 @@ class CacheKey(NamedTuple):
     """Time to live for the cache entry in seconds."""
 
 
-@dataclass(**_T_DC_KWARGS)
+@dataclass(weakref_slot=True, slots=True, frozen=True)
 class PregelExecutableTask:
     name: str
     input: Any
@@ -658,7 +799,13 @@ class StateSnapshot(NamedTuple):
     tasks: tuple[PregelTask, ...]
     """Tasks to execute in this step. If already attempted, may contain an error."""
     interrupts: tuple[Interrupt, ...]
-    """Interrupts that occurred in this step that are pending resolution."""
+    """Interrupts that occurred in this step.
+
+    When reading the latest state (`get_state` without a `checkpoint_id`), this
+    contains only interrupts still waiting for an answer. When reading a specific
+    checkpoint or state history, it contains the most recent interrupt each task
+    raised in that step, including ones answered later in the same step.
+    """
 
 
 class Send:
@@ -801,14 +948,34 @@ class Command(Generic[N], ToolOutputMixin):
         elif keys := get_cached_annotated_keys(type(self.update)):
             return get_update_as_tuples(self.update, keys)
         elif self.update is not None:
-            return [("__root__", self.update)]
+            return [(ROOT, self.update)]
         else:
             return []
 
     PARENT: ClassVar[Literal["__parent__"]] = "__parent__"
 
 
-def interrupt(value: Any) -> Any:
+def _validate_resume(adapter: TypeAdapter[Any], value: Any) -> Any:
+    from langgraph.errors import _mark_invalid_resume
+
+    try:
+        return adapter.validate_python(value)
+    except ValidationError as exc:
+        _mark_invalid_resume(exc)
+        raise
+
+
+@overload
+def interrupt(value: Any, *, response_schema: type[ResponseT]) -> ResponseT: ...
+
+
+@overload
+def interrupt(value: Any, *, response_schema: dict[str, Any] | None = None) -> Any: ...
+
+
+def interrupt(
+    value: Any, *, response_schema: dict[str, Any] | type | None = None
+) -> Any:
     """Interrupt the graph with a resumable exception from within a node.
 
     The `interrupt` function enables human-in-the-loop workflows by pausing graph
@@ -878,7 +1045,7 @@ def interrupt(value: Any) -> Any:
         for chunk in graph.stream({\"foo\": \"abc\"}, config):
             print(chunk)
 
-        # > {'__interrupt__': (Interrupt(value='what is your age?', id='45fda8478b2ef754419799e10992af06'),)}
+        # > {'__interrupt__': (Interrupt(value='what is your age?', id='45fda8478b2ef754419799e10992af06', response_schema=None),)}
 
         command = Command(resume=\"some input from a human!!!\")
 
@@ -891,12 +1058,21 @@ def interrupt(value: Any) -> Any:
 
     Args:
         value: The value to surface to the client when the graph is interrupted.
+        response_schema: Optional schema for the value expected on resume, surfaced
+            to clients so they can render a typed input form. Accepts a JSON Schema
+            `dict` (used as-is, resume values are not validated), or a Pydantic model
+            class, `TypedDict`, or dataclass, which are converted to JSON Schema for
+            clients and used to validate the resume value; the validated object is
+            what `interrupt` returns.
 
     Returns:
-        Any: On subsequent invocations within the same node (same task to be precise), returns the value provided during the first invocation
+        Any: On subsequent invocations within the same node (same task to be precise), returns the value provided during the first invocation,
+            validated against `response_schema` when one that supports validation was given.
 
     Raises:
         GraphInterrupt: On the first invocation within the node, halts execution and surfaces the provided value to the client.
+        pydantic.ValidationError: When a resume value does not match a Pydantic model, `TypedDict`, or dataclass `response_schema`.
+            Nothing is saved, so the interrupt can be answered again. `is_invalid_resume` identifies it.
     """
     from langgraph._internal._constants import (
         CONFIG_KEY_CHECKPOINT_NS,
@@ -908,27 +1084,38 @@ def interrupt(value: Any) -> Any:
     from langgraph.errors import GraphInterrupt
 
     conf = get_config()["configurable"]
+    adapter = (
+        None
+        if response_schema is None or isinstance(response_schema, dict)
+        else TypeAdapter(response_schema)
+    )
     # track interrupt index
     scratchpad = conf[CONFIG_KEY_SCRATCHPAD]
     idx = scratchpad.interrupt_counter()
     # find previous resume values
     if scratchpad.resume:
         if idx < len(scratchpad.resume):
-            conf[CONFIG_KEY_SEND]([(RESUME, scratchpad.resume)])
-            return scratchpad.resume[idx]
+            v = scratchpad.resume[idx]
+            validated = _validate_resume(adapter, v) if adapter else v
+            conf[CONFIG_KEY_SEND]([(RESUME, scratchpad.resume[: idx + 1])])
+            return validated
     # find current resume value
     v = scratchpad.get_null_resume(True)
     if v is not None:
         assert len(scratchpad.resume) == idx, (scratchpad.resume, idx)
+        validated = _validate_resume(adapter, v) if adapter else v
         scratchpad.resume.append(v)
         conf[CONFIG_KEY_SEND]([(RESUME, scratchpad.resume)])
-        return v
+        return validated
     # no resume value found
     raise GraphInterrupt(
         (
-            Interrupt.from_ns(
+            Interrupt(
                 value=value,
-                ns=conf[CONFIG_KEY_CHECKPOINT_NS],
+                id=_interrupt_id(
+                    conf[CONFIG_KEY_CHECKPOINT_NS], len(scratchpad.resume)
+                ),
+                response_schema=adapter.json_schema() if adapter else response_schema,
             ),
         )
     )
@@ -976,3 +1163,9 @@ class Overwrite:
 
     value: Any
     """The value to write directly to the channel, bypassing any reducer."""
+
+    type: Literal["__overwrite__"] = "__overwrite__"
+    """Discriminator field. Lets the channel reducer recognise an `Overwrite`
+    even after its dataclass form is JSON-serialised and the typed instance
+    is lost (e.g. an `orjson`-encoded state update routed through the
+    LangGraph API server)."""

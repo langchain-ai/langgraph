@@ -1,12 +1,16 @@
 import dataclasses
 import json
 import logging
+import os
 import pathlib
+import pickle
 import re
 import sys
+import tempfile
+import types
 import uuid
 from collections import deque
-from datetime import date, datetime, time, timezone
+from datetime import UTC, date, datetime, time, timezone
 from decimal import Decimal
 from enum import Enum
 from ipaddress import IPv4Address
@@ -18,7 +22,7 @@ import ormsgpack
 import pandas as pd
 import pytest
 from langchain_core.documents.base import Document
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage
 from pydantic import BaseModel, SecretStr
 from pydantic.v1 import BaseModel as BaseModelV1
 from pydantic.v1 import SecretStr as SecretStrV1
@@ -30,12 +34,16 @@ from langgraph.checkpoint.serde.event_hooks import (
     register_serde_event_listener,
 )
 from langgraph.checkpoint.serde.jsonplus import (
+    EXT_CONSTRUCTOR_KW_ARGS,
+    EXT_CONSTRUCTOR_POS_ARGS,
+    EXT_CONSTRUCTOR_SINGLE_ARG,
     EXT_METHOD_SINGLE_ARG,
     InvalidModuleError,
     JsonPlusSerializer,
     _msgpack_enc,
     _msgpack_ext_hook_to_json,
     _warned_blocked_types,
+    _warned_unreconstructable_types,
     _warned_unregistered_types,
 )
 from langgraph.store.base import Item
@@ -341,7 +349,6 @@ def test_lc2_json_safe_type_revives_without_allowlist() -> None:
     constructor dicts. Resuming those threads must reconstruct proper BaseMessage objects
     rather than returning raw dicts that cause MESSAGE_COERCION_FAILURE in add_messages.
     """
-    from langchain_core.messages import AIMessage
 
     serde = JsonPlusSerializer()  # default: _allowed_json_modules=None
 
@@ -410,7 +417,6 @@ def test_lc2_json_method_field_is_ignored() -> None:
     to that method: the result is whatever ``AIMessage(*args, **kwargs)`` would
     produce, which proves the default constructor ran instead of ``parse_raw``.
     """
-    from langchain_core.messages import AIMessage
 
     serde = JsonPlusSerializer()
     load = {
@@ -436,7 +442,6 @@ def test_lc2_json_method_field_is_ignored_for_allowlisted_types() -> None:
     method dispatch as a side effect. Revival is restricted to the default
     constructor regardless of how the class reached the revival path.
     """
-    from langchain_core.messages import AIMessage
 
     serde = JsonPlusSerializer(
         allowed_json_modules=[("langchain_core.messages.ai", "AIMessage")]
@@ -455,7 +460,6 @@ def test_lc2_json_method_field_is_ignored_for_allowlisted_types() -> None:
 
 def test_lc2_json_safe_type_init_still_works() -> None:
     """SAFE-type lc=2 revival without a `method` field still constructs the class."""
-    from langchain_core.messages import AIMessage
 
     serde = JsonPlusSerializer()
     load = {
@@ -479,7 +483,6 @@ def test_lc2_json_legacy_pydantic_method_list_falls_back_to_default() -> None:
     this shape continue to revive correctly as long as the default constructor
     accepts the serialized kwargs.
     """
-    from langchain_core.messages import AIMessage
 
     serde = JsonPlusSerializer()
     load = {
@@ -551,9 +554,6 @@ def test_lc2_json_safe_type_pickle_payload_does_not_execute() -> None:
     With method dispatch removed from `_revive_lc2`, the gadget bytes are never
     passed to `parse_raw` and therefore never reach `pickle.loads`.
     """
-    import os
-    import pickle
-    import tempfile
 
     marker = tempfile.NamedTemporaryFile(
         prefix="lc2_block_proof_", suffix=".out", delete=False
@@ -800,7 +800,7 @@ def test_msgpack_safe_types_no_warning(caplog: pytest.LogCaptureFixture) -> None
         datetime.now(),
         date.today(),
         time(12, 30),
-        timezone.utc,
+        UTC,
         uuid.uuid4(),
         Decimal("123.45"),
         {1, 2, 3},
@@ -826,6 +826,7 @@ def _reset_warned_types() -> None:
     # a fresh slate and assertions about warning emission are stable.
     _warned_unregistered_types.clear()
     _warned_blocked_types.clear()
+    _warned_unreconstructable_types.clear()
 
 
 def test_msgpack_pydantic_warns_by_default(caplog: pytest.LogCaptureFixture) -> None:
@@ -1235,3 +1236,58 @@ def test_msgpack_nested_pydantic_serializes_as_dict(
     # No blocking should occur - inner is serialized as dict, not ext
     assert "blocked" not in caplog.text.lower()
     assert result == obj
+
+
+def test_msgpack_dataclass_from_removed_module_restores_payload(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    @dataclasses.dataclass
+    class SavedObject:
+        value: int
+
+    SavedObject.__module__ = "removed_module"
+    module = types.ModuleType("removed_module")
+    module.SavedObject = SavedObject
+    monkeypatch.setitem(sys.modules, "removed_module", module)
+    serde = JsonPlusSerializer(
+        allowed_msgpack_modules=[("removed_module", "SavedObject")]
+    )
+    dumped = serde.dumps_typed({"state": SavedObject(123)})
+    assert serde.loads_typed(dumped) == {"state": SavedObject(123)}
+
+    monkeypatch.delitem(sys.modules, "removed_module")
+    caplog.set_level(logging.WARNING, logger="langgraph.checkpoint.serde.jsonplus")
+
+    assert serde.loads_typed(dumped) == {"state": {"value": 123}}
+    assert (
+        "could not reconstruct removed_module.savedobject from checkpoint "
+        "(modulenotfounderror)" in caplog.text.lower()
+    )
+
+
+@pytest.mark.parametrize(
+    ("code", "tup", "expected"),
+    [
+        (EXT_CONSTRUCTOR_SINGLE_ARG, ("missing_module", "Thing", "x"), "x"),
+        (EXT_CONSTRUCTOR_POS_ARGS, ("missing_module", "Thing", [1, 2]), [1, 2]),
+        (
+            EXT_CONSTRUCTOR_KW_ARGS,
+            ("missing_module", "Thing", {"value": 123}),
+            {"value": 123},
+        ),
+        (
+            EXT_METHOD_SINGLE_ARG,
+            ("datetime", "datetime", "not-a-date", "fromisoformat"),
+            "not-a-date",
+        ),
+    ],
+)
+def test_msgpack_failed_reconstruction_returns_payload(
+    code: int, tup: tuple, expected: object
+) -> None:
+    serde = JsonPlusSerializer(allowed_msgpack_modules=True)
+    payload = ormsgpack.packb(
+        ormsgpack.Ext(code, _msgpack_enc(tup)), option=ormsgpack.OPT_NON_STR_KEYS
+    )
+
+    assert serde.loads_typed(("msgpack", payload)) == expected

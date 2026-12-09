@@ -1,13 +1,9 @@
 from __future__ import annotations
 
-import logging
-import sys
-from typing import Any, Literal, cast
+from typing import Any, cast
 
 import httpx
 import orjson
-
-logger = logging.getLogger(__name__)
 
 
 class LangGraphError(Exception):
@@ -106,31 +102,31 @@ class APITimeoutError(APIConnectionError):
 
 
 class BadRequestError(APIStatusError):
-    status_code: Literal[400] = 400
+    status_code: int = 400
 
 
 class AuthenticationError(APIStatusError):
-    status_code: Literal[401] = 401
+    status_code: int = 401
 
 
 class PermissionDeniedError(APIStatusError):
-    status_code: Literal[403] = 403
+    status_code: int = 403
 
 
 class NotFoundError(APIStatusError):
-    status_code: Literal[404] = 404
+    status_code: int = 404
 
 
 class ConflictError(APIStatusError):
-    status_code: Literal[409] = 409
+    status_code: int = 409
 
 
 class UnprocessableEntityError(APIStatusError):
-    status_code: Literal[422] = 422
+    status_code: int = 422
 
 
 class RateLimitError(APIStatusError):
-    status_code: Literal[429] = 429
+    status_code: int = 429
 
 
 class InternalServerError(APIStatusError):
@@ -215,9 +211,6 @@ async def _araise_for_status_typed(r: httpx.Response) -> None:
         return
     body = await _adecode_error_body(r)
     err = _map_status_error(r, body)
-    # Log for older Python versions without Exception notes
-    if not (sys.version_info >= (3, 11)):
-        logger.error(f"Error from langgraph-api: {getattr(err, 'message', '')}")
     raise err
 
 
@@ -226,6 +219,4 @@ def _raise_for_status_typed(r: httpx.Response) -> None:
         return
     body = _decode_error_body(r)
     err = _map_status_error(r, body)
-    if not (sys.version_info >= (3, 11)):
-        logger.error(f"Error from langgraph-api: {getattr(err, 'message', '')}")
     raise err
