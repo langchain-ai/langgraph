@@ -71,15 +71,17 @@ def test_missing_ids():
 
 def test_auto_ids_get_uuids_unless_they_name_a_message():
     saved = HumanMessage("saved", id=f"lc_{uuid4()}")
-    new = AIMessage("new", id=f"lc_{uuid4()}")
+    auto_id = f"lc_{uuid4()}"
+    new = AIMessage("new", id=auto_id)
+    chosen = AIMessage("chosen", id="lc_tool_1")
 
-    result = add_messages([saved], [new, HumanMessage("edited", id=saved.id)])
+    result = add_messages([saved], [new, chosen, HumanMessage("edited", id=saved.id)])
 
     assert [(m.content, m.id) for m in result] == [
         ("edited", saved.id),
-        ("new", new.id),
+        ("new", auto_id.removeprefix("lc_")),
+        ("chosen", "lc_tool_1"),
     ]
-    assert UUID(new.id, version=4)
     assert add_messages([saved], [RemoveMessage(id=saved.id)]) == []
 
 

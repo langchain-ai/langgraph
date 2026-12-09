@@ -58,6 +58,7 @@ def _build_graph(
     reducer: Any = _append_reducer,
     write: Any = lambda: [AIMessage(content="reply", id="ai-1")],
     channel: Any = None,
+    input_schema: Any = None,
 ) -> Any:
     if channel is None:
         channel = DeltaChannel(reducer, snapshot_frequency=50)
@@ -71,7 +72,7 @@ def _build_graph(
 
     return (
         StateGraph(State)
-        .add_node("agent", agent)
+        .add_node("agent", agent, input_schema=input_schema)
         .add_edge(START, "agent")
         .add_edge("agent", END)
         .compile(checkpointer=checkpointer)
@@ -1055,8 +1056,15 @@ def test_a_node_message_with_an_auto_id_streams_and_saves_one_uuid(
     assert streamed == [saved.id]
 
 
+class _NoMessages(TypedDict):
+    pass
+
+
+@pytest.mark.parametrize("stream_mode", ["values", "messages"])
 @pytest.mark.parametrize("channel", MESSAGES_CHANNELS)
-def test_a_saved_auto_id_still_names_its_message(channel: Any) -> None:
+def test_a_saved_auto_id_still_names_its_message(
+    channel: Any, stream_mode: str
+) -> None:
     saver = InMemorySaver()
     config = {"configurable": {"thread_id": "t"}}
     kept = HumanMessage("keep", id=f"lc_{uuid.uuid4()}")
@@ -1073,8 +1081,10 @@ def test_a_saved_auto_id_still_names_its_message(channel: Any) -> None:
             HumanMessage("edited", id=kept.id),
             RemoveMessage(id=dropped.id),
         ],
+        # The messages stream can't tell which ids are saved from the node's input.
+        input_schema=_NoMessages,
     )
-    graph.invoke({"messages": []}, config)
+    list(graph.stream({"messages": []}, config, stream_mode=stream_mode))
 
     assert [(m.content, m.id) for m in graph.get_state(config).values["messages"]] == [
         ("edited", kept.id)

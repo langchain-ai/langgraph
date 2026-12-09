@@ -28,7 +28,6 @@ from uuid import UUID, uuid4
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.messages import (
     LC_AUTO_PREFIX,
-    LC_ID_PREFIX,
     AnyMessage,
     BaseMessage,
     RemoveMessage,
@@ -154,8 +153,13 @@ class StreamMessagesHandler(BaseCallbackHandler, _StreamingCallbackHandler):
         if dedupe and message.id in self.seen:
             return
         else:
-            if message.id is None or is_auto_id(message.id):
+            if message.id is None:
                 message.id = str(uuid4())
+            elif is_auto_id(message.id) and not isinstance(message, RemoveMessage):
+                # `ensure_message_ids` keeps an auto id that names a saved message
+                # and saves its uuid otherwise, so stream the uuid on a copy.
+                self.seen.add(message.id)
+                message = message.model_copy(update={"id": auto_id_uuid(message.id)})
             self.seen.add(message.id)
             self.stream((meta[0], "messages", (message, meta[1])))
 
@@ -570,8 +574,10 @@ class StreamMessagesHandlerV2(StreamMessagesHandler, _V2StreamingCallbackHandler
                 gen = response.generations[0][0]
                 if isinstance(gen, ChatGeneration):
                     if run_id in self._streamed_run_ids:
-                        if gen.message.id is None or is_auto_id(gen.message.id):
+                        if gen.message.id is None:
                             gen.message.id = str(uuid4())
+                        elif is_auto_id(gen.message.id):
+                            gen.message.id = auto_id_uuid(gen.message.id)
                         self.seen.add(gen.message.id)
                     else:
                         self._emit(meta, gen.message, dedupe=True)
@@ -798,16 +804,23 @@ KnownIds = Callable[[], frozenset[str]]
 """The message ids saved in one channel, read on first call."""
 
 
-def is_auto_id(id: object) -> bool:
+def is_auto_id(id: object) -> TypeGuard[str]:
     """Whether `id` is an `lc_<uuid>` id langchain-core gave a message by default.
 
-    A model reply's `lc_run-` id is not one: it names the run that made it.
+    Other `lc_` ids were chosen, like a model reply's `lc_run-<run id>`.
     """
-    return (
-        isinstance(id, str)
-        and id.startswith(LC_AUTO_PREFIX)
-        and not id.startswith(LC_ID_PREFIX)
-    )
+    if not isinstance(id, str) or not id.startswith(LC_AUTO_PREFIX):
+        return False
+    tail = id[len(LC_AUTO_PREFIX) :]
+    try:
+        return str(UUID(tail)) == tail
+    except ValueError:
+        return False
+
+
+def auto_id_uuid(id: str) -> str:
+    """The uuid in an auto id, which replaces it wherever it names no message."""
+    return id[len(LC_AUTO_PREFIX) :]
 
 
 def _known_ids(channel: BaseChannel | None) -> KnownIds:
@@ -1034,6 +1047,13 @@ def _id_at(input_ids: InputIds | None, index: int) -> Callable[[], str]:
     return _new_id if input_ids is None else partial(input_ids, index)
 
 
+def _replacement_id(id: object, new_id: Callable[[], str]) -> str:
+    # The messages stream sends an auto id's uuid before the write gets here.
+    if new_id is _new_id and is_auto_id(id):
+        return auto_id_uuid(id)
+    return new_id()
+
+
 def _needs_id(
     id: object,
     *,
@@ -1060,7 +1080,7 @@ def _stamped(
         known=known,
         is_target=isinstance(item, RemoveMessage),
     ):
-        item.id = new_id()
+        item.id = _replacement_id(item.id, new_id)
     return item
 
 
@@ -1080,7 +1100,7 @@ def _dict_with_id(
         known=known,
         is_target=item.get("type") == "remove",
     ):
-        return {**item, "id": new_id()}
+        return {**item, "id": _replacement_id(item.get("id"), new_id)}
     return item
 
 
