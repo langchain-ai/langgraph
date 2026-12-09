@@ -522,6 +522,7 @@ def _apply_delta_msgs(
     index: dict[str, int],
     *,
     update_index: bool,
+    obj_ids: set[int] | None = None,
 ) -> list[AnyMessage]:
     removed = False
     min_removed_idx: int | None = None
@@ -529,17 +530,29 @@ def _apply_delta_msgs(
         mid = msg.id
         if mid is None:
             result.append(msg)
+            if obj_ids is not None:
+                obj_ids.add(id(msg))
         elif isinstance(msg, RemoveMessage):
             if (pos := index.pop(mid, None)) is not None:
+                if obj_ids is not None:
+                    obj_ids.discard(id(result[pos]))
                 result[pos] = None
                 removed = True
                 if min_removed_idx is None or pos < min_removed_idx:
                     min_removed_idx = pos
         elif mid in index:
-            result[index[mid]] = msg
+            pos = index[mid]
+            if obj_ids is not None:
+                old = result[pos]
+                if old is not msg:
+                    obj_ids.discard(id(old))
+                    obj_ids.add(id(msg))
+            result[pos] = msg
         else:
             index[mid] = len(result)
             result.append(msg)
+            if obj_ids is not None:
+                obj_ids.add(id(msg))
 
     if not removed:
         return cast("list[AnyMessage]", result)
@@ -557,7 +570,10 @@ def _apply_delta_msgs(
 
 
 def _delta_writes_match_index(
-    result: list[Any], msgs: list[AnyMessage], index: dict[str, int]
+    result: list[Any],
+    msgs: list[AnyMessage],
+    index: dict[str, int],
+    obj_ids: set[int],
 ) -> bool:
     pending_new: set[str] | None = None
     for msg in msgs:
@@ -571,6 +587,8 @@ def _delta_writes_match_index(
         elif isinstance(msg, RemoveMessage):
             if pending_new is None or mid not in pending_new:
                 return False
+        elif id(msg) in obj_ids:
+            return False
         else:
             if pending_new is None:
                 pending_new = set()
@@ -581,23 +599,38 @@ def _delta_writes_match_index(
 def _messages_delta_indexed(
     state: list[AnyMessage],
     writes: Sequence[Any],
-    cached: tuple[list[Any], dict[str, int]] | None = None,
-) -> tuple[list[AnyMessage], dict[str, int] | None]:
-    """Batch delta-message merge reusing a cached `(result, index)` when valid."""
+    cached: tuple[list[Any], dict[str, int], set[int]] | None = None,
+) -> tuple[list[AnyMessage], dict[str, int] | None, set[int] | None]:
+    """Batch delta-message merge reusing a cached `(result, index, obj_ids)` when valid."""
     msgs = _flatten_and_coerce_delta_writes(writes)
     if cached is not None:
         if not msgs:
-            return cast("list[AnyMessage]", cached[0]), cached[1]
+            return cast("list[AnyMessage]", cached[0]), cached[1], cached[2]
         for idx in range(len(msgs) - 1, -1, -1):
             m = msgs[idx]
             if isinstance(m, RemoveMessage) and m.id == REMOVE_ALL_MESSAGES:
                 fresh_index: dict[str, int] = {}
-                return _apply_delta_msgs(
-                    [], msgs[idx + 1 :], fresh_index, update_index=True
-                ), fresh_index
-        result, index = cached
-        if _delta_writes_match_index(result, msgs, index):
-            return _apply_delta_msgs(result, msgs, index, update_index=True), index
+                fresh_obj_ids: set[int] = set()
+                return (
+                    _apply_delta_msgs(
+                        [],
+                        msgs[idx + 1 :],
+                        fresh_index,
+                        update_index=True,
+                        obj_ids=fresh_obj_ids,
+                    ),
+                    fresh_index,
+                    fresh_obj_ids,
+                )
+        result, index, obj_ids = cached
+        if _delta_writes_match_index(result, msgs, index, obj_ids):
+            return (
+                _apply_delta_msgs(
+                    result, msgs, index, update_index=True, obj_ids=obj_ids
+                ),
+                index,
+                obj_ids,
+            )
 
     if state and isinstance(state[0], BaseMessage):
         state_msgs = state
@@ -618,8 +651,11 @@ def _messages_delta_indexed(
             non_none_count += 1
             index[mid] = i
     has_dups = len(index) < non_none_count
-    final = _apply_delta_msgs(list(state_msgs), msgs, index, update_index=not has_dups)
-    return final, None if has_dups else index
+    obj_ids = None if has_dups else {id(m) for m in state_msgs}
+    final = _apply_delta_msgs(
+        list(state_msgs), msgs, index, update_index=not has_dups, obj_ids=obj_ids
+    )
+    return final, None if has_dups else index, obj_ids
 
 
 _messages_delta_reducer._langgraph_indexed_delta_reducer = _messages_delta_indexed  # type: ignore[attr-defined]

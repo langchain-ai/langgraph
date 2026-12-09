@@ -172,12 +172,12 @@ class DeltaChannel(Generic[Value], BaseChannel[Any, Any, Any]):
                 self._idx.invalidate()
                 return
             try:
-                result, index = self._indexed_reducer(base, remaining, None)
+                result, index, obj_ids = self._indexed_reducer(base, remaining, None)
             except Exception:
                 self._idx.invalidate()
                 raise
             self.value = result
-            self._idx.store(result, index)
+            self._idx.store(result, index, obj_ids)
             return
         self.value = self.reducer(base, remaining) if remaining else base
 
@@ -208,14 +208,14 @@ class DeltaChannel(Generic[Value], BaseChannel[Any, Any, Any]):
         base = self.typ() if self.value is MISSING else self.value
         if self._idx is not None:
             try:
-                result, new_index = self._indexed_reducer(
+                result, new_index, new_obj_ids = self._indexed_reducer(
                     base, values, self._idx.take_working(base)
                 )
             except Exception:
                 self._idx.invalidate()
                 raise
             self.value = result
-            self._idx.store(result, new_index)
+            self._idx.store(result, new_index, new_obj_ids)
         else:
             self.value = self.reducer(base, list(values))
         return True

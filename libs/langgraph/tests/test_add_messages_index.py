@@ -164,6 +164,17 @@ def test_binop_indexed_in_place_message_id_mutation() -> None:
     ch.update([[RemoveMessage(id="mutated-again")]])
     assert [m.id for m in ch.get()] == ["mutated-2", "1"]
 
+    last = ch.get()[-1]
+    last.id = "9"
+    ch.update([[last]])
+    assert [m.id for m in ch.get()] == ["mutated-2", "9"]
+
+    last = ch.get()[-1]
+    last.id = None
+    ch.update([[last]])
+    assert len(ch.get()) == 2
+    assert isinstance(ch.get()[-1].id, str) and UUID(ch.get()[-1].id, version=4)
+
 
 def test_delta_indexed_in_place_mutations() -> None:
     ch = DeltaChannel(_messages_delta_reducer, list).from_checkpoint(MISSING)
@@ -194,6 +205,13 @@ def test_delta_indexed_in_place_mutations() -> None:
     ch.get()[0].id = "mut-delta-rm"
     ch.update([[RemoveMessage(id="mut-delta-rm")]])
     assert all(m.id != "mut-delta-rm" for m in ch.get())
+
+    last = ch.get()[-1]
+    last.id = "re-id-delta"
+    before_len = len(ch.get())
+    ch.update([[last]])
+    assert len(ch.get()) == before_len
+    assert ch.get()[-1].id == "re-id-delta"
 
 
 def test_binop_indexed_duplicate_ids_and_removals() -> None:

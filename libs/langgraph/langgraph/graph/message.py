@@ -258,6 +258,7 @@ def _apply_right_indexed(
     index: dict[str, int],
     *,
     update_index: bool,
+    obj_ids: set[int] | None = None,
 ) -> list[Any]:
     ids_to_remove: set[str] | None = None
     min_removed_idx: int | None = None
@@ -273,6 +274,11 @@ def _apply_right_indexed(
             else:
                 if ids_to_remove is not None:
                     ids_to_remove.discard(mid)
+                if obj_ids is not None:
+                    old = merged[existing_idx]
+                    if old is not m:
+                        obj_ids.discard(id(old))
+                        obj_ids.add(id(m))
                 merged[existing_idx] = m
         else:
             if isinstance(m, RemoveMessage):
@@ -281,15 +287,24 @@ def _apply_right_indexed(
                 )
             index[mid] = len(merged)
             merged.append(m)
+            if obj_ids is not None:
+                obj_ids.add(id(m))
 
     if ids_to_remove:
         if update_index and len(ids_to_remove) == 1 and merged[-1].id in ids_to_remove:
-            del index[merged.pop().id]
+            removed_msg = merged.pop()
+            del index[removed_msg.id]
+            if obj_ids is not None:
+                obj_ids.discard(id(removed_msg))
         else:
-            merged = [m for m in merged if m.id not in ids_to_remove]
             if update_index:
                 for mid in ids_to_remove:
-                    index.pop(mid, None)
+                    if (
+                        pos := index.pop(mid, None)
+                    ) is not None and obj_ids is not None:
+                        obj_ids.discard(id(merged[pos]))
+            merged = [m for m in merged if m.id not in ids_to_remove]
+            if update_index:
                 assert min_removed_idx is not None
                 for j in range(min_removed_idx, len(merged)):
                     index[merged[j].id] = j
@@ -297,7 +312,10 @@ def _apply_right_indexed(
 
 
 def _right_matches_index(
-    merged: list[Any], right: list[Any], index: dict[str, int]
+    merged: list[Any],
+    right: list[Any],
+    index: dict[str, int],
+    obj_ids: set[int],
 ) -> bool:
     pending_new: set[str] | None = None
     for m in right:
@@ -311,6 +329,8 @@ def _right_matches_index(
         elif isinstance(m, RemoveMessage):
             if pending_new is None or mid not in pending_new:
                 return False
+        elif id(m) in obj_ids:
+            return False
         else:
             if pending_new is None:
                 pending_new = set()
@@ -321,9 +341,9 @@ def _right_matches_index(
 def _add_messages_indexed(
     left: Messages,
     right: Messages,
-    cached: tuple[list[Any], dict[str, int]] | None = None,
-) -> tuple[list[Any], dict[str, int] | None]:
-    """Merge `right` into `left`, reusing a cached `(merged, index)` when valid."""
+    cached: tuple[list[Any], dict[str, int], set[int]] | None = None,
+) -> tuple[list[Any], dict[str, int] | None, set[int] | None]:
+    """Merge `right` into `left`, reusing a cached `(merged, index, obj_ids)` when valid."""
     if not isinstance(right, list):
         right = [right]  # type: ignore[assignment]
     right = _coerce_to_messages(right)
@@ -337,13 +357,15 @@ def _add_messages_indexed(
 
     if cached is not None:
         if remove_all_idx is not None:
-            return right[remove_all_idx + 1 :], None
+            return right[remove_all_idx + 1 :], None, None
         if not right:
             return cached
-        merged, index = cached
-        if _right_matches_index(merged, right, index):
-            merged = _apply_right_indexed(merged, right, index, update_index=True)
-            return merged, index
+        merged, index, obj_ids = cached
+        if _right_matches_index(merged, right, index, obj_ids):
+            merged = _apply_right_indexed(
+                merged, right, index, update_index=True, obj_ids=obj_ids
+            )
+            return merged, index, obj_ids
 
     if not isinstance(left, list):
         left = [left]  # type: ignore[assignment]
@@ -352,7 +374,7 @@ def _add_messages_indexed(
         for m in left:
             if m.id is None:
                 m.id = str(uuid.uuid4())
-        return right[remove_all_idx + 1 :], None
+        return right[remove_all_idx + 1 :], None, None
 
     merged = left.copy()
     index = {}
@@ -363,8 +385,11 @@ def _add_messages_indexed(
             m.id = mid
         index[mid] = i
     has_dups = len(index) < len(merged)
-    merged = _apply_right_indexed(merged, right, index, update_index=not has_dups)
-    return merged, None if has_dups else index
+    obj_ids = None if has_dups else {id(m) for m in merged}
+    merged = _apply_right_indexed(
+        merged, right, index, update_index=not has_dups, obj_ids=obj_ids
+    )
+    return merged, None if has_dups else index, obj_ids
 
 
 add_messages._langgraph_indexed_reducer = _add_messages_indexed  # type: ignore[attr-defined]

@@ -27,6 +27,7 @@ class _IndexedMessageCache:
         "snapshot",
         "snapshot_shared",
         "index",
+        "obj_ids",
         "index_shared",
     )
 
@@ -35,6 +36,7 @@ class _IndexedMessageCache:
         self.snapshot: list[Any] | None = None
         self.snapshot_shared: bool = False
         self.index: dict[str, int] | None = None
+        self.obj_ids: set[int] | None = None
         self.index_shared: bool = False
 
     def invalidate(self) -> None:
@@ -42,10 +44,17 @@ class _IndexedMessageCache:
         self.snapshot = None
         self.snapshot_shared = False
         self.index = None
+        self.obj_ids = None
         self.index_shared = False
 
-    def take_working(self, current: Any) -> tuple[list[Any], dict[str, int]] | None:
-        if self.index is None or current is not self.tracked_list:
+    def take_working(
+        self, current: Any
+    ) -> tuple[list[Any], dict[str, int], set[int]] | None:
+        if (
+            self.index is None
+            or self.obj_ids is None
+            or current is not self.tracked_list
+        ):
             return None
         try:
             if not (current == self.snapshot):
@@ -54,28 +63,36 @@ class _IndexedMessageCache:
             return None
         working = current.copy() if self.snapshot_shared else self.snapshot
         index = self.index.copy() if self.index_shared else self.index
+        obj_ids = self.obj_ids.copy() if self.index_shared else self.obj_ids
         assert working is not None
-        return working, index
+        return working, index, obj_ids
 
-    def store(self, result: list[Any], index: dict[str, int] | None) -> None:
-        if index is None:
+    def store(
+        self,
+        result: list[Any],
+        index: dict[str, int] | None,
+        obj_ids: set[int] | None,
+    ) -> None:
+        if index is None or obj_ids is None:
             self.invalidate()
             return
         self.tracked_list = result
         self.snapshot = result.copy()
         self.snapshot_shared = False
         self.index = index
+        self.obj_ids = obj_ids
         self.index_shared = False
 
     def fork(self, new_tracked_list: Any) -> "_IndexedMessageCache":
         forked = _IndexedMessageCache()
-        if self.index is not None:
+        if self.index is not None and self.obj_ids is not None:
             self.index_shared = True
             self.snapshot_shared = True
             forked.tracked_list = new_tracked_list
             forked.snapshot = self.snapshot
             forked.snapshot_shared = True
             forked.index = self.index
+            forked.obj_ids = self.obj_ids
             forked.index_shared = True
         return forked
 
@@ -242,9 +259,10 @@ class BinaryOperatorAggregate(Generic[Value], BaseChannel[Value, Value, Value]):
                 return True
         seen_overwrite = False
         prepared = False
-        cached: tuple[list[Any], dict[str, int]] | None = None
+        cached: tuple[list[Any], dict[str, int], set[int]] | None = None
         merged: list[Any] | None = None
         index: dict[str, int] | None = None
+        obj_ids: set[int] | None = None
         try:
             for value in values:
                 is_overwrite, overwrite_value = _get_overwrite(value)
@@ -260,20 +278,27 @@ class BinaryOperatorAggregate(Generic[Value], BaseChannel[Value, Value, Value]):
                     cached = None
                     merged = None
                     index = None
+                    obj_ids = None
                     continue
                 if seen_overwrite:
                     continue
                 if not prepared:
                     prepared = True
                     cached = cache.take_working(self.value)
-                merged, index = self._indexed_reducer(self.value, value, cached)
+                merged, index, obj_ids = self._indexed_reducer(
+                    self.value, value, cached
+                )
                 self.value = merged  # type: ignore[assignment]
-                cached = (merged, index) if index is not None else None
+                cached = (
+                    (merged, index, obj_ids)
+                    if index is not None and obj_ids is not None
+                    else None
+                )
         except Exception:
             cache.invalidate()
             raise
         if not seen_overwrite and merged is not None:
-            cache.store(merged, index)
+            cache.store(merged, index, obj_ids)
         else:
             cache.invalidate()
         return True
