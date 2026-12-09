@@ -102,6 +102,9 @@ class _TranscriptWrite(NamedTuple):
 class _Transcript(NamedTuple):
     """Entries `1..head` of a transcript, with ancestors' shared prefixes resolved.
 
+    `transcript_id` is the transcript that was read, even where its entries come
+    from an ancestor, so a writer that loads it can keep appending to it.
+
     Reading a head past the stored entries raises `ValueError`.
 
     `has_later_entries` is true when the transcript holds an entry of its own
@@ -109,6 +112,7 @@ class _Transcript(NamedTuple):
     first write instead of appending.
     """
 
+    transcript_id: str
     entries: list[_TranscriptEntry]
     has_later_entries: bool
 

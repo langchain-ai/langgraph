@@ -127,6 +127,9 @@ async def _run_case(saver: BaseCheckpointSaver, case: dict[str, Any]) -> None:
                 assert step["expect"] == "invalid", f"step {i}: unexpected ValueError"
                 continue
             assert step["expect"] != "invalid", f"step {i}: expected ValueError"
+            assert result.transcript_id == ident("transcript", read["transcript"]), (
+                f"step {i}: transcript_id is {result.transcript_id}"
+            )
             got = [e.value for e in result.entries]
             assert got == step["expect"], (
                 f"step {i}: expected {step['expect']}, got {got}"

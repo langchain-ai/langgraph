@@ -14,8 +14,6 @@ from langgraph.checkpoint.base import empty_checkpoint
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.serde.types import (
     _DeltaSnapshot,
-    _Transcript,
-    _TranscriptEntry,
     _TranscriptRef,
     _TranscriptWrite,
 )
@@ -53,7 +51,7 @@ class Thread:
             return TranscriptChannel(list).from_checkpoint(MISSING)
         value = saved.checkpoint["channel_values"].get("messages", MISSING)
         if isinstance(value, _TranscriptRef):
-            value = (value, self.saver.get_transcript(config=saved.config, ref=value))
+            value = self.saver.get_transcript(config=saved.config, ref=value)
         return TranscriptChannel(list).from_checkpoint(value)
 
     def put(
@@ -541,10 +539,9 @@ def test_bare_pointer_is_refused() -> None:
         TranscriptChannel(list).from_checkpoint(_TranscriptRef("t", 0))
 
 
-def test_pointer_and_entries_must_agree() -> None:
-    transcript = _Transcript([_TranscriptEntry(1, "h0", h("h0"))], False)
-    with pytest.raises(ValueError, match="1 entries for head 2"):
-        TranscriptChannel(list).from_checkpoint((_TranscriptRef("t", 2), transcript))
+def test_unknown_checkpoint_value_is_refused() -> None:
+    with pytest.raises(TypeError, match="cannot restore from dict"):
+        TranscriptChannel(list).from_checkpoint({"messages": []})
 
 
 def test_value_and_update_types_are_the_declared_type() -> None:

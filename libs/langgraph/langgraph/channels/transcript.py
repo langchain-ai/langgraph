@@ -136,9 +136,9 @@ class TranscriptChannel(BaseChannel[list, Any, Any]):
         return new
 
     def from_checkpoint(self, checkpoint: Any) -> Self:
-        """Restore from `MISSING`, a plain list, a `DeltaChannel` snapshot, or a
-        `(_TranscriptRef, _Transcript)` pair: the checkpoint's pointer and what
-        the saver's `get_transcript` returned for it.
+        """Restore from `MISSING`, a plain list, a `DeltaChannel` snapshot, or the
+        `_Transcript` the saver's `get_transcript` returned for the checkpoint's
+        pointer.
         """
         new = self.__class__(self.typ)
         new.key = self.key
@@ -153,27 +153,18 @@ class TranscriptChannel(BaseChannel[list, Any, Any]):
         if isinstance(checkpoint, _TranscriptRef):
             raise TypeError(
                 f"Channel '{self.key}' holds a transcript pointer; restore it from "
-                "the pointer and the saver's get_transcript result"
+                "the saver's get_transcript result"
             )
-        match checkpoint:
-            case (_TranscriptRef() as ref, _Transcript() as transcript):
-                pass
-            case _:
-                raise TypeError(
-                    f"Channel '{self.key}' cannot restore from "
-                    f"{type(checkpoint).__name__}"
-                )
-        if len(transcript.entries) != ref.head:
-            raise ValueError(
-                f"transcript {ref.transcript_id}: {len(transcript.entries)} entries "
-                f"for head {ref.head}"
+        if not isinstance(checkpoint, _Transcript):
+            raise TypeError(
+                f"Channel '{self.key}' cannot restore from {type(checkpoint).__name__}"
             )
-        new._value = [e.value for e in transcript.entries]
+        new._value = [e.value for e in checkpoint.entries]
         new._log = list(new._value)
         new._fields = {id(m): (m, _field_values(m)) for m in new._log}
-        new._transcript_id = new._saved_id = ref.transcript_id
-        new._base = ref.head
-        new._has_later_entries = transcript.has_later_entries
+        new._transcript_id = new._saved_id = checkpoint.transcript_id
+        new._base = len(checkpoint.entries)
+        new._has_later_entries = checkpoint.has_later_entries
         return new
 
     def update(self, values: Sequence[Any]) -> bool:
