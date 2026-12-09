@@ -249,15 +249,26 @@ def test_drain_from_subgraph_can_resume_parent() -> None:
 
 
 @pytest.mark.parametrize(
-    ("child_checkpointer", "durability"),
-    [(False, "async"), (None, "exit")],
-    ids=["checkpointer=False", "durability=exit"],
+    ("child_checkpointer", "durability", "ran_before_drain"),
+    [
+        # saves as it goes: drains after a, resumes at b
+        (None, "async", ["a"]),
+        # saves when it drains: drains after a, resumes at b
+        (None, "exit", ["a"]),
+        # saves nothing: finishes, and its parent drains instead
+        (False, "async", ["a", "b", "c"]),
+    ],
+    ids=["durability=async", "durability=exit", "checkpointer=False"],
 )
-def test_subgraph_that_cannot_resume_finishes_before_draining(
-    child_checkpointer: bool | None, durability: Any
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+def test_subgraph_drain_never_reruns_a_step(
+    child_checkpointer: bool | None,
+    durability: Any,
+    ran_before_drain: list[str],
+    is_async: bool,
 ) -> None:
-    """A subgraph that saves no checkpoint of its own would lose its finished
-    steps if it drained, so it finishes and the parent drains instead."""
+    """A drained subgraph resumes where it stopped. One that can't save its
+    progress doesn't drain: it finishes and its parent drains."""
 
     class State(TypedDict, total=False):
         a: str
@@ -294,13 +305,20 @@ def test_subgraph_that_cannot_resume_finishes_before_draining(
     parent_builder.add_edge("child", "after")
     parent_builder.add_edge("after", END)
     compiled = parent_builder.compile(checkpointer=MemorySaver())
-    config = {"configurable": {"thread_id": "drain-unresumable-subgraph"}}
+    config = {"configurable": {"thread_id": "drain-subgraph-no-rerun"}}
+
+    def invoke(value: Any, **kwargs: Any) -> Any:
+        if is_async:
+            return asyncio.run(
+                compiled.ainvoke(value, config, durability=durability, **kwargs)
+            )
+        return compiled.invoke(value, config, durability=durability, **kwargs)
 
     with pytest.raises(GraphDrained, match="sigterm"):
-        compiled.invoke({}, config, control=control, durability=durability)
-    assert runs == {"a": 1, "b": 1, "c": 1}
+        invoke({}, control=control)
+    assert runs == dict.fromkeys(ran_before_drain, 1)
 
-    compiled.invoke(None, config, durability=durability)
+    invoke(None)
     assert runs == {"a": 1, "b": 1, "c": 1, "after": 1}
 
 
