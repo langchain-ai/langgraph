@@ -41,7 +41,12 @@ from langgraph._internal._future import chain_future, run_coroutine_threadsafe
 from langgraph._internal._scratchpad import PregelScratchpad
 from langgraph._internal._typing import MISSING
 from langgraph.constants import TAG_HIDDEN
-from langgraph.errors import GraphBubbleUp, GraphInterrupt, is_invalid_resume
+from langgraph.errors import (
+    GraphBubbleUp,
+    GraphDrained,
+    GraphInterrupt,
+    is_invalid_resume,
+)
 from langgraph.pregel._algo import Call
 from langgraph.pregel._executor import SKIP_RERAISE_SET, Submit
 from langgraph.pregel._retry import arun_with_retry, run_with_retry
@@ -682,6 +687,7 @@ def _panic_or_proceed(
         else:
             inflight.add(fut)
     interrupts: list[GraphInterrupt] = []
+    drained: GraphDrained | None = None
     while done:
         # if any task failed
         fut = done.pop()
@@ -698,11 +704,22 @@ def _panic_or_proceed(
                 if isinstance(exc, GraphInterrupt):
                     # collect interrupts
                     interrupts.append(exc)
-                elif fut not in SKIP_RERAISE_SET:
+                elif fut in SKIP_RERAISE_SET:
+                    pass
+                elif isinstance(exc, GraphDrained):
+                    # raised after interrupts, below
+                    drained = drained or exc
+                else:
                     raise exc
     # raise combined interrupts
     if interrupts:
+        # Interrupts win over a drain in the same step: a drained run resumes
+        # with no input, which would continue past the interrupted tasks'
+        # breakpoints. The drained tasks continue from their checkpoints when
+        # the run is resumed.
         raise GraphInterrupt(tuple(i for exc in interrupts for i in exc.args[0]))
+    if drained is not None:
+        raise drained
     if inflight:
         # if we got here means we timed out
         while inflight:
