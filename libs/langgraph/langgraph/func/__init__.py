@@ -386,7 +386,7 @@ class entrypoint(Generic[ContextT]):
         ```python
         from typing import Optional
 
-        from langgraph.checkpoint.memory import MemorySaver
+        from langgraph.checkpoint.memory import InMemorySaver
 
         from langgraph.func import entrypoint
 
@@ -409,7 +409,7 @@ class entrypoint(Generic[ContextT]):
         ```python
         from typing import Any
 
-        from langgraph.checkpoint.memory import MemorySaver
+        from langgraph.checkpoint.memory import InMemorySaver
 
         from langgraph.func import entrypoint
 
