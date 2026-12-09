@@ -53,7 +53,9 @@ class TranscriptChannel(BaseChannel[list, Any, Any]):
     compares the new list with its entries by position, and at the first
     difference, index `k`:
 
-    - No difference: no new version.
+    - No difference: no new version, where `add_messages` makes one on every
+      write. A step whose only write leaves the list as it was then sends no
+      `values` stream event.
     - `k` at or past the stored head: nothing stored changes, so the next
       checkpoint appends the entries past the stored head to the same
       transcript. Appends, and edits of messages added since the last save,
