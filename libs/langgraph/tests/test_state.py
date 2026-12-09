@@ -1,8 +1,9 @@
 import inspect
 import operator
 import warnings
+from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Annotated, Any, NotRequired, Required, Union
+from typing import Annotated, Any, Literal, NotRequired, Required, Union
 from typing import Annotated as Annotated2
 
 import pytest
@@ -371,3 +372,52 @@ def test_is_field_channel() -> None:
     # No channel cases
     assert _is_field_channel(int) is None
     assert _is_field_channel(Annotated[int, "just_metadata"]) is None
+
+
+def test_get_graph_sequence_literal_destinations() -> None:
+    """Graph visualization infers destinations from sequence-wrapped Literal return types."""
+
+    class LocalState(TypedDict):
+        visited: Annotated[list[str], operator.add]
+
+    def route_list(_: LocalState) -> list[Literal["left", "right"]]:
+        return ["left", "right"]
+
+    def route_sequence(_: LocalState) -> Sequence[Literal["left", "right"]]:
+        return ["left"]
+
+    def route_tuple(_: LocalState) -> tuple[Literal["left", "right"], ...]:
+        return ("right",)
+
+    for router_fn in (route_list, route_sequence, route_tuple):
+        builder = StateGraph(LocalState)
+        builder.add_node("route", lambda _: {})
+        for name in ("left", "right"):
+            builder.add_node(name, lambda _, target=name: {"visited": [target]})
+            builder.add_edge(name, "__end__")
+        builder.add_edge("__start__", "route")
+        builder.add_conditional_edges("route", router_fn)
+        graph = builder.compile()
+
+        drawn_targets = sorted(
+            e.target for e in graph.get_graph().edges if e.source == "route"
+        )
+        assert drawn_targets == ["left", "right"]
+
+    # Explicit path_map still takes precedence over return annotation
+    builder_explicit = StateGraph(LocalState)
+    builder_explicit.add_node("route", lambda _: {})
+    for name in ("left", "right", "override"):
+        builder_explicit.add_node(name, lambda _, target=name: {"visited": [target]})
+        builder_explicit.add_edge(name, "__end__")
+    builder_explicit.add_edge("__start__", "route")
+    builder_explicit.add_conditional_edges(
+        "route",
+        route_list,
+        path_map={"left": "override", "right": "right"},
+    )
+    graph_explicit = builder_explicit.compile()
+    assert sorted(
+        e.target for e in graph_explicit.get_graph().edges if e.source == "route"
+    ) == ["override", "right"]
+

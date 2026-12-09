@@ -7,11 +7,12 @@ from inspect import (
     signature,
 )
 from itertools import zip_longest
-from types import FunctionType
+from types import FunctionType, NoneType, UnionType
 from typing import (
     Any,
     Literal,
     NamedTuple,
+    Union,
     cast,
     get_args,
     get_origin,
@@ -80,6 +81,46 @@ def _get_branch_path_input_schema(
     return input
 
 
+def _extract_literal_values(tp: Any) -> list[Hashable] | None:
+    """Return literal destination values from a Literal or Union of Literals."""
+    origin = get_origin(tp)
+    if origin is Literal:
+        return list(get_args(tp))
+    if origin in (Union, UnionType):
+        values: list[Hashable] = []
+        for arm in get_args(tp):
+            if arm is NoneType:
+                continue
+            arm_values = _extract_literal_values(arm)
+            if not arm_values:
+                return None
+            values.extend(arm_values)
+        return values or None
+    return None
+
+
+def _extract_literal_destinations(rtn_type: Any) -> dict[Hashable, str] | None:
+    """Infer branch destination map from Literal or sequence-of-Literal return hints."""
+    direct = _extract_literal_values(rtn_type)
+    if direct:
+        return {name: name for name in direct}
+
+    origin = get_origin(rtn_type)
+    if origin in (list, Sequence, tuple, set, frozenset):
+        elem_args = [arg for arg in get_args(rtn_type) if arg is not Ellipsis]
+        if not elem_args:
+            return None
+        collected: list[Hashable] = []
+        for arg in elem_args:
+            arg_values = _extract_literal_values(arg)
+            if not arg_values:
+                return None
+            collected.extend(arg_values)
+        if collected:
+            return {name: name for name in dict.fromkeys(collected)}
+    return None
+
+
 class BranchSpec(NamedTuple):
     path: Runnable[Any, Hashable | list[Hashable]]
     ends: dict[Hashable, str] | None
@@ -110,8 +151,7 @@ class BranchSpec(NamedTuple):
                         func = cal
                     # get the return type
                     if rtn_type := get_type_hints(func).get("return"):
-                        if get_origin(rtn_type) is Literal:
-                            path_map_ = {name: name for name in get_args(rtn_type)}
+                        path_map_ = _extract_literal_destinations(rtn_type)
         except Exception:
             pass
         # infer input schema
