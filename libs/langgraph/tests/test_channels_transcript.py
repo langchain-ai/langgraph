@@ -58,6 +58,17 @@ class Thread:
         self, ch: TranscriptChannel, changed: bool, at: RunnableConfig | None = None
     ) -> Any:
         """Put `ch` after `at`, call its `after_put`, and return what was put."""
+        value, save = self.put_later(ch, changed, at)
+        save()
+        assert self.load().get() == ch.get()
+        return value
+
+    def put_later(
+        self, ch: TranscriptChannel, changed: bool, at: RunnableConfig | None = None
+    ) -> tuple[Any, Callable[[], None]]:
+        """Take `ch`'s checkpoint and call its `after_put` now, as before a
+        background put, and return what is put and the function that puts it.
+        """
         parent = at or self.latest
         saved = self.saver.get_tuple(parent)
         versions = dict(saved.checkpoint["channel_versions"]) if saved else {}
@@ -70,11 +81,13 @@ class Thread:
         if value is not MISSING:
             checkpoint["channel_values"] = {"messages": value}
         checkpoint["channel_versions"] = versions
-        self.latest = self.saver.put(parent, checkpoint, {}, new_versions)
         if isinstance(value, _TranscriptWrite):
             ch.after_put(_TranscriptRef(value.transcript_id, value.head))
-        assert self.load().get() == ch.get()
-        return value
+
+        def save() -> None:
+            self.latest = self.saver.put(parent, checkpoint, {}, new_versions)
+
+        return value, save
 
     def step(self, *updates: Step, at: RunnableConfig | None = None) -> Any:
         """Load, apply one update per superstep, and put once."""
@@ -295,14 +308,19 @@ def test_put_once_per_run_then_fork_off_that_put() -> None:
     assert entries(third) == [(3, "h1", "edited")]
 
 
-def test_after_put_needs_the_current_pointer() -> None:
+@pytest.mark.parametrize(
+    "wrong", [{"head": 1}, {"transcript_id": "other"}], ids=["head", "transcript id"]
+)
+def test_after_put_needs_the_current_pointer(wrong: dict[str, Any]) -> None:
     thread = Thread()
-    write = thread.step([[h("h0")]])
+    thread.step([[h("h0")]])
     ch = thread.load()
     ch.update([[a("a0")]])
+    current = ch.checkpoint()
+    ref = _TranscriptRef(current.transcript_id, current.head)._replace(**wrong)
 
-    with pytest.raises(ValueError, match="through 2"):
-        ch.after_put(_TranscriptRef(write.transcript_id, 1))
+    with pytest.raises(ValueError, match="through 2, not at"):
+        ch.after_put(ref)
 
 
 def test_overwrite_forks_at_first_difference() -> None:
@@ -336,6 +354,17 @@ def test_remove_all_forks_at_zero() -> None:
     assert entries(write) == [(1, "s", "summary")]
 
 
+def test_remove_all_that_resends_a_prefix_forks_after_it() -> None:
+    thread = Thread()
+    original = thread.step([[h("h0"), a("a0"), h("h1"), a("a1")]])
+
+    write = thread.step(
+        [[RemoveMessage(id=REMOVE_ALL_MESSAGES), h("h0"), a("a0"), h("s", "summary")]]
+    )
+    assert (write.parent_transcript_id, write.fork_seq) == (original.transcript_id, 2)
+    assert entries(write) == [(3, "s", "summary")]
+
+
 def test_has_later_entries_forks_once_on_first_change() -> None:
     thread = Thread()
     first = thread.step([[h("h0")]])
@@ -358,6 +387,14 @@ def test_has_later_entries_forks_once_on_first_change() -> None:
     )
     assert entries(write) == [(2, "x", "x"), (3, "y", "y")]
     assert thread.read(first.transcript_id, 2) == [("h0", "h0"), ("a0", "a0")]
+
+    ch.update([[h("z")]])
+    after = thread.put(ch, changed=True)
+    assert (after.transcript_id, after.base, after.parent_transcript_id) == (
+        fork_id,
+        3,
+        None,
+    )
 
 
 def test_has_later_entries_survive_a_put_without_changes() -> None:
@@ -396,6 +433,32 @@ def test_list_changed_in_place_without_a_write_is_not_saved() -> None:
 
     write = ch.checkpoint()
     assert (write.base, write.head, list(write.entries)) == (1, 1, [])
+
+
+def test_change_in_place_without_a_write_is_not_copied_into_a_fork() -> None:
+    thread = Thread()
+    original = thread.step([[h("h0"), a("a0"), h("h1")]])
+    ch = thread.load()
+    ch.get()[-1].content = "unwritten"
+
+    ch.update([[a("a0", "edited")]])
+    write = ch.checkpoint()
+    assert (write.parent_transcript_id, write.fork_seq) == (original.transcript_id, 1)
+    assert entries(write) == [(2, "a0", "edited"), (3, "h1", "h1")]
+
+
+def test_equal_copy_written_back_then_changed_in_place_is_not_stored() -> None:
+    thread = Thread()
+    original = thread.step([[h("h0"), a("a0")]])
+    ch = thread.load()
+    resent = ch.get()[-1].model_copy(deep=True)
+    assert ch.update([[resent]]) is False
+    resent.content = "unwritten"
+
+    ch.update([[h("h1")]])
+    write = ch.checkpoint()
+    assert (write.transcript_id, write.base) == (original.transcript_id, 2)
+    assert entries(write) == [(3, "h1", "h1")]
 
 
 def test_write_that_undoes_an_in_place_change_restores_the_list() -> None:
@@ -440,6 +503,33 @@ def test_message_changed_inside_a_field_and_written_back_forks(
     write = thread.put(ch, changed=True)
     assert (write.parent_transcript_id, write.fork_seq) == (original.transcript_id, 1)
     assert [c["id"] for c in write.entries[0].value.tool_calls] == ["c1"]
+
+
+def test_change_in_place_before_the_put_runs_is_not_stored() -> None:
+    thread = Thread()
+    ch = thread.load()
+    ch.update([[h("h0"), a("a0")]])
+    write, save = thread.put_later(ch, changed=True)
+
+    ch.get()[-1].content = "edited"
+    save()
+    assert thread.read(write.transcript_id, 2) == [("h0", "h0"), ("a0", "a0")]
+
+
+def test_change_in_place_before_the_put_runs_then_written_back_forks() -> None:
+    thread = Thread()
+    ch = thread.load()
+    ch.update([[h("h0"), a("a0")]])
+    first, save = thread.put_later(ch, changed=True)
+
+    last = ch.get()[-1]
+    last.content = "edited"
+    assert ch.update([[last]]) is True
+    save()
+    second = thread.put(ch, changed=True)
+    assert (second.parent_transcript_id, second.fork_seq) == (first.transcript_id, 1)
+    assert entries(second) == [(2, "a0", "edited")]
+    assert thread.read(first.transcript_id, 2) == [("h0", "h0"), ("a0", "a0")]
 
 
 def test_copy_does_not_change_the_original() -> None:

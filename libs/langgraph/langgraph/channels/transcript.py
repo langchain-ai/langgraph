@@ -46,7 +46,7 @@ class TranscriptChannel(BaseChannel[list, Any, Any]):
     - `message_id` is the message's `id`. `add_messages` gives an id to a message
       written without one. A message that reaches the list without a non-empty
       string id, which only `Overwrite` allows, raises `InvalidUpdateError`.
-    - `value` is the message object as the list holds it.
+    - `value` is the message as it was last written or loaded.
 
     Entries up to the head of the checkpoint the channel was loaded from, or last
     handed to `put` (see `after_put`), are stored. After each update the channel
@@ -69,7 +69,8 @@ class TranscriptChannel(BaseChannel[list, Any, Any]):
     written back, as itself or as a copy. The channel keeps a deep copy of each
     message as it was last written or loaded, and a message written back counts
     as changed when it differs from that copy, including inside a field's value
-    such as `tool_calls`.
+    such as `tool_calls`. Entries hold the copies, so a change made in place
+    before a background `put` serializes them does not reach the transcript.
 
     A thread whose checkpoint holds a plain list, or a `DeltaChannel` snapshot,
     keeps behaving like `add_messages` for its whole life and never writes a
@@ -104,8 +105,9 @@ class TranscriptChannel(BaseChannel[list, Any, Any]):
         self._log = []
         # Keyed by `id(message)` for each message in `_log`: the message, which
         # keeps that id from being reused, and a deep copy of it as last written
-        # or loaded. Nodes may change the message itself in place, so a written
-        # message is compared with the copy.
+        # or loaded. Nodes may change the message itself in place, even before a
+        # background `put` serializes it, so a written message is compared with
+        # the copy and `checkpoint` emits the copy.
         self._copies = {}
         self._plain = False
         self._transcript_id = None
@@ -183,12 +185,14 @@ class TranscriptChannel(BaseChannel[list, Any, Any]):
                 f"Channel '{self.key}' needs a list of messages, got "
                 f"{type(new).__name__}"
             )
-        old = self._log
-        k = self._first_change(new)
-        edited = self._first_changed_in_place(values)
+        written = _written(values)
+        k, resent = self._first_change(new)
+        edited = self._first_changed_in_place(written)
         if edited is not None and (k is None or edited < k):
             k = edited
         if k is None:
+            if resent:
+                self._record(new, len(new), resent, written)
             self._value = new
             return False
         for m in new[k:]:
@@ -204,11 +208,7 @@ class TranscriptChannel(BaseChannel[list, Any, Any]):
             self._base = min(k, self._base)
         elif self._transcript_id is None:
             self._transcript_id = str(uuid.uuid4())
-        for m in old[k:]:
-            self._copies.pop(id(m), None)
-        for m in new[k:]:
-            self._copies[id(m)] = (m, deepcopy(m))
-        self._log = old[:k] + new[k:]
+        self._record(new, k, resent, written)
         self._value = new
         return True
 
@@ -233,7 +233,9 @@ class TranscriptChannel(BaseChannel[list, Any, Any]):
             head=len(self._log),
             entries=[
                 _TranscriptEntry(seq, m.id, m)
-                for seq, m in enumerate(self._log[self._base :], self._base + 1)
+                for seq, m in enumerate(
+                    map(self._recorded, self._log[self._base :]), self._base + 1
+                )
             ],
             parent_transcript_id=self._saved_id if forked else None,
             fork_seq=self._base if forked else None,
@@ -260,41 +262,88 @@ class TranscriptChannel(BaseChannel[list, Any, Any]):
         self._saved_id = ref.transcript_id
         self._base = ref.head
 
-    def _first_change(self, new: list[Any]) -> int | None:
-        """Index of the first position where `new` differs from `_log`, or `None`."""
+    def _record(
+        self,
+        new: list[Any],
+        k: int,
+        resent: list[tuple[int, Any, Any]],
+        written: dict[int, Any],
+    ) -> None:
+        """Make `new` the list as last written, with its changes from `k` on."""
+        copies = {}
+        dropped = self._log[k:]
+        # A message before `k` that replaced an equal one takes over its copy, so
+        # `_log` holds the objects nodes see, and a change made to one in place
+        # later is not mistaken for a write.
+        for i, replaced, m in resent:
+            if i < k:
+                copies[id(m)] = (m, self._recorded(replaced))
+                dropped.append(replaced)
+        for m in new[k:]:
+            recorded = self._copies.get(id(m))
+            # A message carried past `k` without being written keeps its copy, so
+            # a change made to it in place stays out of the transcript.
+            if recorded is None or id(m) in written:
+                recorded = (m, deepcopy(m))
+            copies[id(m)] = recorded
+        for m in dropped:
+            self._copies.pop(id(m), None)
+        self._copies.update(copies)
+        self._log = list(new)
+
+    def _first_change(
+        self, new: list[Any]
+    ) -> tuple[int | None, list[tuple[int, Any, Any]]]:
+        """Index of the first position where `new` differs from `_log`, or `None`,
+        and each `(index, old, new)` before it where `new` is an equal copy.
+        """
         old = self._log
+        resent = []
         # `add_messages` keeps the old message objects it does not replace, so an
         # identity check settles the common append case without comparing content.
         if not all(map(operator.is_, old, new)):
             for i, (a, b) in enumerate(zip(old, new)):
-                if a is not b and self._differs(a, b):
-                    return i
+                if a is not b:
+                    if self._differs(a, b):
+                        return i, resent
+                    resent.append((i, a, b))
         if len(old) == len(new):
-            return None
-        return min(len(old), len(new))
+            return None, resent
+        return min(len(old), len(new)), resent
 
-    def _first_changed_in_place(self, values: Sequence[Any]) -> int | None:
+    def _first_changed_in_place(self, written: dict[int, Any]) -> int | None:
         """Position of the first entry whose message was written back changed
         since it was last written or loaded, or `None`.
         """
-        changed = set()
-        for value in values:
-            is_overwrite, overwrite = _get_overwrite(value)
-            if is_overwrite:
-                value = overwrite
-            for m in value if isinstance(value, list) else (value,):
-                if id(m) in self._copies and self._differs(m, m):
-                    changed.add(id(m))
+        changed = {
+            i for i, m in written.items() if i in self._copies and self._differs(m, m)
+        }
         if not changed:
             return None
         return next((i for i, m in enumerate(self._log) if id(m) in changed), None)
 
+    def _recorded(self, m: Any) -> Any:
+        """`m` as it was last written or loaded."""
+        recorded = self._copies.get(id(m))
+        # Missing only for a message listed twice that lost one of its positions.
+        return m if recorded is None else recorded[1]
+
     def _differs(self, old: Any, new: Any) -> bool:
         """Whether `new` differs from `old` as it was last written or loaded."""
-        recorded = self._copies.get(id(old))
-        # Missing only for a message listed twice whose later position was dropped.
-        before = old if recorded is None else recorded[1]
+        before = self._recorded(old)
         return before.id != getattr(new, "id", None) or before != new
+
+
+def _written(values: Sequence[Any]) -> dict[int, Any]:
+    """The objects one step's writes hold, by `id`."""
+    written = {}
+    for value in values:
+        is_overwrite, overwrite = _get_overwrite(value)
+        if is_overwrite:
+            value = overwrite
+        for m in value if isinstance(value, list) else (value,):
+            written[id(m)] = m
+    return written
 
 
 def _reduce(value: Any, values: Sequence[Any]) -> Any:
