@@ -30,7 +30,7 @@ def _make_msgs(n: int, prefix: str = "id") -> list[HumanMessage]:
 
 def test_standalone_add_messages_small_right_on_large_left() -> None:
     left = _make_msgs(40)
-    left[5] = HumanMessage(content="no-id-5")
+    left[5] = HumanMessage(content="no-id-5", id=None)
 
     res_empty = add_messages(left, [])
     assert res_empty is not left
@@ -93,7 +93,7 @@ def test_standalone_delta_reducer_small_writes_on_large_state() -> None:
         state,
         [
             [RemoveMessage(id="id-2")],
-            [HumanMessage(content="no-id")],
+            [HumanMessage(content="no-id", id=None)],
             [HumanMessage(content="upd-15", id="id-15")],
         ],
     )
@@ -122,7 +122,7 @@ def test_binop_indexed_in_place_list_mutations() -> None:
 
     msgs = ch.get()
     msgs[0] = {"role": "user", "content": "raw"}
-    msgs[1] = HumanMessage(content="missing-id")
+    msgs[1] = HumanMessage(content="missing-id", id=None)
     ch.update([[AIMessage(content="tail", id="tail")]])
     assert isinstance(ch.get()[0], HumanMessage)
     assert ch.get()[0].content == "raw"
@@ -368,7 +368,7 @@ def test_delta_indexed_replay_writes_and_none_ids_and_dups() -> None:
     ch.replay_writes(
         [
             ("t0", "messages", [HumanMessage(content="a", id="1")]),
-            ("t1", "messages", [HumanMessage(content="no-id")]),
+            ("t1", "messages", [HumanMessage(content="no-id", id=None)]),
             ("t2", "messages", [AIMessage(content="b", id="2")]),
         ]
     )
