@@ -16,7 +16,7 @@ from langgraph.checkpoint.base import (
 )
 from langgraph.checkpoint.serde.types import TASKS
 from psycopg import AsyncConnection
-from psycopg.rows import dict_row
+from psycopg.rows import DictRow, dict_row
 from psycopg_pool import AsyncConnectionPool
 
 from langgraph.checkpoint.postgres.aio import (
@@ -202,6 +202,31 @@ def test_data():
         "checkpoints": [chkpnt_1, chkpnt_2, chkpnt_3],
         "metadata": [metadata_1, metadata_2, metadata_3],
     }
+
+
+@pytest.mark.parametrize("saver_cls", [AsyncPostgresSaver, AsyncShallowPostgresSaver])
+async def test_sync_methods_raise_on_saver_loop(
+    saver_cls: type[AsyncPostgresSaver] | type[AsyncShallowPostgresSaver],
+    conn: AsyncConnection[DictRow],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    saver = saver_cls(conn)
+    config: RunnableConfig = {
+        "configurable": {"thread_id": "thread-1", "checkpoint_ns": ""}
+    }
+
+    def fail_if_scheduled(coro, _loop):
+        coro.close()
+        pytest.fail("A synchronous call scheduled work on the saver's event loop")
+
+    monkeypatch.setattr(asyncio, "run_coroutine_threadsafe", fail_if_scheduled)
+
+    with pytest.raises(asyncio.InvalidStateError, match=r"checkpointer\.aput\("):
+        saver.put(config, empty_checkpoint(), {}, {})
+    with pytest.raises(asyncio.InvalidStateError, match=r"checkpointer\.aput_writes"):
+        saver.put_writes(config, [("channel", "value")], "task-1")
+    with pytest.raises(asyncio.InvalidStateError, match=r"checkpointer\.alist"):
+        next(saver.list(config))
 
 
 @pytest.mark.parametrize("saver_name", ["base", "pool", "pipe", "shallow"])

@@ -629,8 +629,6 @@ class AsyncPostgresSaver(BasePostgresSaver):
             An iterator of matching checkpoint tuples.
         """
         try:
-            # check if we are in the main thread, only bg threads can block
-            # we don't check in other methods to avoid the overhead
             if asyncio.get_running_loop() is self.loop:
                 raise asyncio.InvalidStateError(
                     "Synchronous calls to AsyncPostgresSaver are only allowed from a "
@@ -665,8 +663,6 @@ class AsyncPostgresSaver(BasePostgresSaver):
             The retrieved checkpoint tuple, or None if no matching checkpoint was found.
         """
         try:
-            # check if we are in the main thread, only bg threads can block
-            # we don't check in other methods to avoid the overhead
             if asyncio.get_running_loop() is self.loop:
                 raise asyncio.InvalidStateError(
                     "Synchronous calls to AsyncPostgresSaver are only allowed from a "
@@ -701,6 +697,15 @@ class AsyncPostgresSaver(BasePostgresSaver):
         Returns:
             RunnableConfig: Updated configuration after storing the checkpoint.
         """
+        try:
+            if asyncio.get_running_loop() is self.loop:
+                raise asyncio.InvalidStateError(
+                    "Synchronous calls to AsyncPostgresSaver are only allowed from a "
+                    "different thread. From the main thread, use the async interface. "
+                    "For example, use `await checkpointer.aput(...)`."
+                )
+        except RuntimeError:
+            pass
         return asyncio.run_coroutine_threadsafe(
             self.aput(config, checkpoint, metadata, new_versions), self.loop
         ).result()
@@ -722,6 +727,15 @@ class AsyncPostgresSaver(BasePostgresSaver):
             task_id: Identifier for the task creating the writes.
             task_path: Path of the task creating the writes.
         """
+        try:
+            if asyncio.get_running_loop() is self.loop:
+                raise asyncio.InvalidStateError(
+                    "Synchronous calls to AsyncPostgresSaver are only allowed from a "
+                    "different thread. From the main thread, use the async interface. "
+                    "For example, use `await checkpointer.aput_writes(...)`."
+                )
+        except RuntimeError:
+            pass
         return asyncio.run_coroutine_threadsafe(
             self.aput_writes(config, writes, task_id, task_path), self.loop
         ).result()
@@ -736,8 +750,6 @@ class AsyncPostgresSaver(BasePostgresSaver):
             None
         """
         try:
-            # check if we are in the main thread, only bg threads can block
-            # we don't check in other methods to avoid the overhead
             if asyncio.get_running_loop() is self.loop:
                 raise asyncio.InvalidStateError(
                     "Synchronous calls to AsyncPostgresSaver are only allowed from a "
