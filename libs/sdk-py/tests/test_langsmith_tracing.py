@@ -144,8 +144,6 @@ class TestLangSmithTracingPayload:
 
     def test_langsmith_tracing_project_names_only(self):
         """Test that langsmith_tracing works with multiple project_names."""
-        from langgraph_sdk._sync.runs import SyncRunsClient
-
         captured: dict[str, Any] = {}
 
         def mock_post(_path, *, json=None, **_kwargs):
@@ -168,8 +166,6 @@ class TestLangSmithTracingPayload:
 
     def test_langsmith_tracing_project_name_and_project_names(self):
         """Test that langsmith_tracing passes both project_name and project_names."""
-        from langgraph_sdk._sync.runs import SyncRunsClient
-
         captured: dict[str, Any] = {}
 
         def mock_post(_path, *, json=None, **_kwargs):
