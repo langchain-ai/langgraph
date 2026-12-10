@@ -1,8 +1,9 @@
 import asyncio
+import operator
 import threading
 import time
 from dataclasses import dataclass
-from typing import Any
+from typing import Annotated, Any
 
 import pytest
 from langgraph.checkpoint.memory import MemorySaver
@@ -248,6 +249,131 @@ def test_drain_from_subgraph_can_resume_parent() -> None:
     }
 
 
+@pytest.mark.parametrize(
+    ("child_checkpointer", "durability", "ran_before_drain"),
+    [
+        # saves as it goes: drains after a, resumes at b
+        (None, "async", ["a"]),
+        # doesn't save as it goes: finishes, and its parent drains instead
+        (None, "exit", ["a", "b", "c"]),
+        (False, "async", ["a", "b", "c"]),
+    ],
+    ids=["durability=async", "durability=exit", "checkpointer=False"],
+)
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+def test_subgraph_drain_never_reruns_a_step(
+    child_checkpointer: bool | None,
+    durability: Any,
+    ran_before_drain: list[str],
+    is_async: bool,
+) -> None:
+    """A drained subgraph resumes where it stopped. One that doesn't save as it
+    goes doesn't drain: it finishes and its parent drains."""
+
+    class State(TypedDict, total=False):
+        a: str
+        b: str
+        c: str
+        after: str
+
+    control = RunControl()
+    runs: dict[str, int] = {}
+
+    def step(name: str) -> Any:
+        def node(state: State) -> dict[str, str]:
+            runs[name] = runs.get(name, 0) + 1
+            if name == "a":
+                control.request_drain("sigterm")
+            return {name: "done"}
+
+        return node
+
+    child_builder = StateGraph(State)
+    for name in ("a", "b", "c"):
+        child_builder.add_node(name, step(name))
+    child_builder.add_edge(START, "a")
+    child_builder.add_edge("a", "b")
+    child_builder.add_edge("b", "c")
+    child_builder.add_edge("c", END)
+
+    parent_builder = StateGraph(State)
+    parent_builder.add_node(
+        "child", child_builder.compile(checkpointer=child_checkpointer)
+    )
+    parent_builder.add_node("after", step("after"))
+    parent_builder.add_edge(START, "child")
+    parent_builder.add_edge("child", "after")
+    parent_builder.add_edge("after", END)
+    compiled = parent_builder.compile(checkpointer=MemorySaver())
+    config = {"configurable": {"thread_id": "drain-subgraph-no-rerun"}}
+
+    def invoke(value: Any, **kwargs: Any) -> Any:
+        if is_async:
+            return asyncio.run(
+                compiled.ainvoke(value, config, durability=durability, **kwargs)
+            )
+        return compiled.invoke(value, config, durability=durability, **kwargs)
+
+    with pytest.raises(GraphDrained, match="sigterm"):
+        invoke({}, control=control)
+    assert runs == dict.fromkeys(ran_before_drain, 1)
+
+    invoke(None)
+    assert runs == {"a": 1, "b": 1, "c": 1, "after": 1}
+
+
+@pytest.mark.parametrize("durability", ["async", "exit"])
+def test_drain_never_reruns_an_earlier_subgraph_in_the_same_node(
+    durability: Any,
+) -> None:
+    """A node calls x, then y. A drain during y must not make the resume run
+    x again: under exit x saved nothing, so y finishes before the drain."""
+
+    class State(TypedDict, total=False):
+        log: Annotated[list[str], operator.add]
+
+    control = RunControl()
+    runs: dict[str, int] = {}
+
+    def subgraph(prefix: str) -> Any:
+        def step(name: str) -> Any:
+            def node(state: State) -> dict[str, list[str]]:
+                runs[name] = runs.get(name, 0) + 1
+                if name == "y1":
+                    control.request_drain("sigterm")
+                return {"log": [name]}
+
+            return node
+
+        builder = StateGraph(State)
+        builder.add_node(f"{prefix}1", step(f"{prefix}1"))
+        builder.add_node(f"{prefix}2", step(f"{prefix}2"))
+        builder.add_edge(START, f"{prefix}1")
+        builder.add_edge(f"{prefix}1", f"{prefix}2")
+        builder.add_edge(f"{prefix}2", END)
+        return builder.compile()
+
+    x, y = subgraph("x"), subgraph("y")
+
+    def both(state: State) -> dict[str, list[str]]:
+        return {"log": x.invoke({})["log"] + y.invoke({})["log"]}
+
+    builder = StateGraph(State)
+    builder.add_node("both", both)
+    builder.add_node("after", lambda state: {"log": ["after"]})
+    builder.add_edge(START, "both")
+    builder.add_edge("both", "after")
+    builder.add_edge("after", END)
+    graph = builder.compile(checkpointer=MemorySaver())
+    config = {"configurable": {"thread_id": "drain-two-subgraphs"}}
+
+    with pytest.raises(GraphDrained, match="sigterm"):
+        graph.invoke({}, config, control=control, durability=durability)
+    graph.invoke(None, config, durability=durability)
+
+    assert runs == {"x1": 1, "x2": 1, "y1": 1, "y2": 1}
+
+
 class _BreakpointState(TypedDict, total=False):
     first: str
     second: str
@@ -316,6 +442,109 @@ def test_drain_before_subgraph_interrupt_before_stops_at_breakpoint() -> None:
 
     assert compiled.invoke(None, config) == {"first": "done", "second": "done"}
     assert second_runs == ["second"]
+
+
+class _ParallelState(TypedDict, total=False):
+    g1: str
+    g2: str
+    d1: str
+    d2: str
+
+
+def _breakpoint_beside_drain_builder(
+    runs: list[str], *, is_async: bool
+) -> StateGraph[_ParallelState]:
+    """`gated` stops at its breakpoint while `drainer` drains, in one step.
+
+    `drainer` requests the drain only once `gated` has started its first
+    node, so `gated` reaches its breakpoint rather than draining before it.
+    """
+    if is_async:
+        started = asyncio.Event()
+
+        def node(name: str, *, drain: bool = False) -> Any:
+            async def run(state: _ParallelState, runtime: Runtime) -> _ParallelState:
+                runs.append(name)
+                if name == "g1":
+                    started.set()
+                if drain:
+                    await started.wait()
+                    runtime.control.request_drain("sigterm")
+                return {name: "done"}
+
+            return run
+
+    else:
+        started_sync = threading.Event()
+
+        def node(name: str, *, drain: bool = False) -> Any:
+            def run(state: _ParallelState, runtime: Runtime) -> _ParallelState:
+                runs.append(name)
+                if name == "g1":
+                    started_sync.set()
+                if drain:
+                    assert started_sync.wait(5)
+                    runtime.control.request_drain("sigterm")
+                return {name: "done"}
+
+            return run
+
+    gated = StateGraph(_ParallelState)
+    gated.add_node("g1", node("g1"))
+    gated.add_node("g2", node("g2"))
+    gated.add_edge(START, "g1")
+    gated.add_edge("g1", "g2")
+
+    drainer = StateGraph(_ParallelState)
+    drainer.add_node("d1", node("d1", drain=True))
+    drainer.add_node("d2", node("d2"))
+    drainer.add_edge(START, "d1")
+    drainer.add_edge("d1", "d2")
+
+    parent = StateGraph(_ParallelState)
+    parent.add_node("gated", gated.compile(interrupt_before=["g2"]))
+    parent.add_node("drainer", drainer.compile())
+    parent.add_edge(START, "gated")
+    parent.add_edge(START, "drainer")
+    return parent
+
+
+_ALL_DONE = {"g1": "done", "g2": "done", "d1": "done", "d2": "done"}
+
+
+def test_breakpoint_beside_drain_stops_at_breakpoint() -> None:
+    """A drained run is resumed with no input, which continues past
+    breakpoints. So when one task in a step stops at a breakpoint and another
+    drains, the step ends as an interrupt, and the drained task carries on
+    from its checkpoint when the run is resumed."""
+    runs: list[str] = []
+    compiled = _breakpoint_beside_drain_builder(runs, is_async=False).compile(
+        checkpointer=MemorySaver()
+    )
+    config = {"configurable": {"thread_id": "breakpoint-beside-drain"}}
+
+    compiled.invoke({}, config, control=RunControl())
+    assert set(compiled.get_state(config).next) == {"gated", "drainer"}
+    assert sorted(runs) == ["d1", "g1"]
+
+    assert compiled.invoke(None, config) == _ALL_DONE
+    assert sorted(runs) == ["d1", "d2", "g1", "g2"]
+
+
+@pytest.mark.anyio
+async def test_breakpoint_beside_drain_stops_at_breakpoint_async() -> None:
+    runs: list[str] = []
+    compiled = _breakpoint_beside_drain_builder(runs, is_async=True).compile(
+        checkpointer=MemorySaver()
+    )
+    config = {"configurable": {"thread_id": "breakpoint-beside-drain-async"}}
+
+    await compiled.ainvoke({}, config, control=RunControl())
+    assert set((await compiled.aget_state(config)).next) == {"gated", "drainer"}
+    assert sorted(runs) == ["d1", "g1"]
+
+    assert await compiled.ainvoke(None, config) == _ALL_DONE
+    assert sorted(runs) == ["d1", "d2", "g1", "g2"]
 
 
 @pytest.mark.anyio

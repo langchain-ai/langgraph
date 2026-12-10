@@ -3,14 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-import logging
-import sys
 import warnings
 from collections.abc import AsyncIterator, Callable, Mapping
 from typing import Any, cast
 
 import httpx
-import orjson
+import meteorjson as orjson
 
 from langgraph_sdk._shared.utilities import (
     _orjson_default,
@@ -26,8 +24,6 @@ from langgraph_sdk.errors import (
 )
 from langgraph_sdk.schema import QueryParamTypes, StreamPart
 from langgraph_sdk.sse import SSEDecoder, aiter_lines_raw
-
-logger = logging.getLogger(__name__)
 
 
 class HttpClient:
@@ -167,10 +163,7 @@ class HttpClient:
                 r.raise_for_status()
             except httpx.HTTPStatusError as e:
                 body = (await r.aread()).decode()
-                if sys.version_info >= (3, 11):
-                    e.add_note(body)
-                else:
-                    logger.error(f"Error from langgraph-api: {body}", exc_info=e)
+                e.add_note(body)
                 raise e
             loc = r.headers.get("location")
             if reconnect_limit <= 0 or not loc:
@@ -254,9 +247,9 @@ class HttpClient:
             ):
                 warnings.warn(
                     "Reconnecting without a Last-Event-ID, so events sent while "
-                    "disconnected are not replayed. Only runs created with "
-                    "stream_resumable=True send the event IDs a reconnect resumes "
-                    "from.",
+                    "disconnected are not replayed. The in-memory server used by "
+                    "`langgraph dev` only sends the event IDs a reconnect resumes "
+                    "from for runs created with stream_resumable=True.",
                     stacklevel=2,
                 )
 

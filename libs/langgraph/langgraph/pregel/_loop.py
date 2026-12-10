@@ -4,18 +4,19 @@ import asyncio
 import binascii
 import concurrent.futures
 from collections import defaultdict, deque
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import (
     AbstractAsyncContextManager,
     AbstractContextManager,
     AsyncExitStack,
     ExitStack,
 )
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from types import TracebackType
 from typing import (
     Any,
     Literal,
+    Self,
     TypeVar,
     cast,
 )
@@ -34,7 +35,7 @@ from langgraph.checkpoint.base import (
     PendingWrite,
 )
 from langgraph.store.base import BaseStore
-from typing_extensions import ParamSpec, Self
+from typing_extensions import ParamSpec
 
 from langgraph._internal._config import patch_configurable
 from langgraph._internal._constants import (
@@ -110,6 +111,7 @@ from langgraph.pregel._checkpoint import (
     empty_checkpoint,
     exit_delta_late_task_id,
     exit_delta_task_id,
+    mark_transcripts_put,
     put_writes_accepts_task_path,
 )
 from langgraph.pregel._executor import (
@@ -200,16 +202,28 @@ class PregelLoop:
         Callable[
             [
                 concurrent.futures.Future | None,
-                Sequence[Any],
+                Sequence[concurrent.futures.Future],
                 RunnableConfig,
                 Checkpoint,
-                str,
+                CheckpointMetadata,
                 ChannelVersions,
             ],
-            Any,
+            RunnableConfig,
+        ]
+        | Callable[
+            [
+                asyncio.Task | None,
+                Sequence[asyncio.Future],
+                RunnableConfig,
+                Checkpoint,
+                CheckpointMetadata,
+                ChannelVersions,
+            ],
+            Awaitable[RunnableConfig],
         ]
         | None
     )
+
     _migrate_checkpoint: Callable[[Checkpoint], None] | None
     submit: Submit
     channels: Mapping[str, BaseChannel]
@@ -358,6 +372,14 @@ class PregelLoop:
         self.retry_policy = retry_policy
         self.cache_policy = cache_policy
         self.durability = durability
+        # Channel types are fixed for the run, so per-step code reads these
+        # instead of scanning every channel.
+        self._has_untracked_channels = any(
+            isinstance(spec, UntrackedValue) for spec in specs.values()
+        )
+        self._delta_channel_names = [
+            k for k, spec in specs.items() if isinstance(spec, DeltaChannel)
+        ]
         self._has_graph_lifecycle_callbacks = has_graph_lifecycle_callbacks
         self._graph_lifecycle_events = deque()
         if self.stream is not None and CONFIG_KEY_STREAM in config[CONF]:
@@ -496,9 +518,7 @@ class PregelLoop:
             writes_to_save = writes
 
         # check if any writes are to an UntrackedValue channel
-        if any(
-            isinstance(channel, UntrackedValue) for channel in self.channels.values()
-        ):
+        if self._has_untracked_channels:
             # we do not persist untracked values in checkpoints
             writes_to_save = [
                 # sanitize UntrackedValues that are nested within Send packets
@@ -684,8 +704,19 @@ class PregelLoop:
 
         # stop before running the next tasks if a drain was requested. after
         # the breakpoint check: a resume passes the next step's breakpoints,
-        # so draining in front of one would skip it
-        if self.control is not None and self.control.drain_requested:
+        # so draining in front of one would skip it. a subgraph that doesn't
+        # save as it goes (checkpointer=False, or durability="exit") finishes
+        # and its parent drains instead: a resume reruns the parent's node,
+        # which would repeat that subgraph's steps, and those of any subgraph
+        # the node called before it
+        if (
+            self.control is not None
+            and self.control.drain_requested
+            and not (
+                self.is_nested
+                and (self.checkpointer is None or self.durability == "exit")
+            )
+        ):
             self.status = "draining"
             return False
 
@@ -840,10 +871,12 @@ class PregelLoop:
         Unfinished (failed or interrupted) tasks keep empty writes, so the
         runner re-executes them or routes them to error handlers.
         """
-        for tid, status in read_task_statuses(self.checkpoint_pending_writes).items():
-            if task := tasks.get(tid):
-                task.writes.extend(status.output)
-                self._reapplied_task_ids.add(tid)
+        # Filter first: this runs once per task call, and reading the status of
+        # every task that wrote would make runs with many task calls quadratic.
+        writes = (w for w in self.checkpoint_pending_writes if w[0] in tasks)
+        for tid, status in read_task_statuses(writes).items():
+            tasks[tid].writes.extend(status.output)
+            self._reapplied_task_ids.add(tid)
 
     def _resume_error_handlers_if_applicable(self) -> None:
         """On resume, schedule error handlers for tasks that failed in a prior run.
@@ -1143,8 +1176,16 @@ class PregelLoop:
         # map inputs to channel updates
         elif input_writes := deque(map_input(input_keys, self.input)):
             # Before the input is applied, so this run reads the message ids
-            # that are saved with it.
-            ensure_message_ids(self.specs, input_writes)
+            # that are saved with it. Not `metadata["run_id"]`: a graph a node
+            # invokes inherits it, and its input would get the caller's ids.
+            # Not the config's `run_id`: it names a trace, and a caller that
+            # reuses it on a thread would replace earlier turns' messages.
+            run_id = None
+            if not self.is_nested:
+                run_id = configurable.get("run_id")
+            ensure_message_ids(
+                self.specs, input_writes, input_run_id=run_id, saved=self.channels
+            )
             # discard any unfinished tasks from previous checkpoint
             discard_tasks = prepare_next_tasks(
                 self.checkpoint,
@@ -1300,9 +1341,7 @@ class PregelLoop:
             )
             new_counters: dict[str, tuple[int, int]] = {}
             updated = self.updated_channels or set()
-            for ch_name, ch in self.channels.items():
-                if not isinstance(ch, DeltaChannel):
-                    continue
+            for ch_name in self._delta_channel_names:
                 u, s = prev_counters.get(ch_name, (0, 0))
                 s += 1
                 if ch_name in updated:
@@ -1322,7 +1361,9 @@ class PregelLoop:
         # create new checkpoint
         channels_to_snapshot = (
             delta_channels_to_snapshot(
-                self.channels, new_counters, self.checkpoint["channel_versions"]
+                {k: self.channels[k] for k in self._delta_channel_names},
+                new_counters,
+                self.checkpoint["channel_versions"],
             )
             | self._delta_channels_forced_snapshot
             if do_checkpoint
@@ -1351,9 +1392,7 @@ class PregelLoop:
         elif "counters_since_delta_snapshot" in self.checkpoint_metadata:
             del self.checkpoint_metadata["counters_since_delta_snapshot"]
         # sanitize TASK channel in the checkpoint before saving (durability=="exit")
-        if TASKS in self.checkpoint["channel_values"] and any(
-            isinstance(channel, UntrackedValue) for channel in self.channels.values()
-        ):
+        if TASKS in self.checkpoint["channel_values"] and self._has_untracked_channels:
             sanitized_tasks = [
                 sanitize_untracked_values_in_send(value, self.channels)
                 if isinstance(value, Send)
@@ -1385,6 +1424,7 @@ class PregelLoop:
                 self.checkpoint_previous_versions, channel_versions
             )
             self.checkpoint_previous_versions = channel_versions
+            mark_transcripts_put(self.channels, self.checkpoint)
 
             # Take this checkpoint's writes now: saves run in the background
             # and can start out of order, so a save that took them itself
@@ -1460,7 +1500,7 @@ class PregelLoop:
         else:
             stub_cp = empty_checkpoint()
             stub_cp["id"] = self.checkpoint_id_saved
-            stub_cp["ts"] = datetime.now(timezone.utc).isoformat()
+            stub_cp["ts"] = datetime.now(UTC).isoformat()
             # Stub has no parent (checkpoint_id=None in config).
             stub_put_config = patch_configurable(
                 self._initial_checkpoint_config,
@@ -1615,7 +1655,7 @@ class PregelLoop:
                             "step": self.step - 1
                             if mode == "checkpoints"
                             else self.step,
-                            "timestamp": datetime.now(timezone.utc).isoformat(),
+                            "timestamp": datetime.now(UTC).isoformat(),
                             "type": "checkpoint"
                             if mode == "checkpoints"
                             else "task_result"
@@ -1728,6 +1768,7 @@ class SyncPregelLoop(PregelLoop, AbstractContextManager):
         )
         self.stack = ExitStack()
         if checkpointer:
+            self._checkpointer_put_after_previous = self._put_checkpoint_after_previous
             self.checkpointer_get_next_version = checkpointer.get_next_version
             self.checkpointer_put_writes = checkpointer.put_writes
             self.checkpointer_put_writes_accepts_task_path = (
@@ -1735,11 +1776,11 @@ class SyncPregelLoop(PregelLoop, AbstractContextManager):
             )
         else:
             self.checkpointer_get_next_version = increment
-            self._checkpointer_put_after_previous = None  # type: ignore[assignment]
+            self._checkpointer_put_after_previous = None
             self.checkpointer_put_writes = None
             self.checkpointer_put_writes_accepts_task_path = False
 
-    def _checkpointer_put_after_previous(
+    def _put_checkpoint_after_previous(
         self,
         prev: concurrent.futures.Future | None,
         delta_write_futs: Sequence[concurrent.futures.Future],
@@ -1984,6 +2025,7 @@ class AsyncPregelLoop(PregelLoop, AbstractAsyncContextManager):
         )
         self.stack = AsyncExitStack()
         if checkpointer:
+            self._checkpointer_put_after_previous = self._put_checkpoint_after_previous
             self.checkpointer_get_next_version = checkpointer.get_next_version
             self.checkpointer_put_writes = checkpointer.aput_writes
             self.checkpointer_put_writes_accepts_task_path = (
@@ -1991,11 +2033,11 @@ class AsyncPregelLoop(PregelLoop, AbstractAsyncContextManager):
             )
         else:
             self.checkpointer_get_next_version = increment
-            self._checkpointer_put_after_previous = None  # type: ignore[assignment]
+            self._checkpointer_put_after_previous = None
             self.checkpointer_put_writes = None
             self.checkpointer_put_writes_accepts_task_path = False
 
-    async def _checkpointer_put_after_previous(
+    async def _put_checkpoint_after_previous(
         self,
         prev: asyncio.Task | None,
         delta_write_futs: Sequence[asyncio.Future],

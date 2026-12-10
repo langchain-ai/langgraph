@@ -14,24 +14,26 @@ import pytest
 import langgraph_cli.deploy as deploy_mod
 from langgraph_cli.deploy import (
     BuildAndPush,
-    ById,
-    ByName,
     CreateOnlySettings,
     CustomerRegistrySource,
     DockerBuildCommand,
     ExistingDeployment,
+    HostTarget,
     Listener,
     ManagedRegistrySource,
     OnListener,
     PublishedImage,
     RemoteBuildSource,
     RequestedPlacement,
+    StoredPlacement,
     Unplaced,
     _call_host_backend_with_optional_tenant,
     _create_host_backend_client,
+    _discover_target,
     _docker_config_for_token,
     _Emitter,
     _env_without_deployment_name,
+    _list_workspaces,
     _parse_env_from_config,
     _print_deployment_result,
     _resolve_env_path,
@@ -43,7 +45,12 @@ from langgraph_cli.deploy import (
     normalize_image_tag,
     normalize_name,
 )
-from langgraph_cli.host_backend import HostBackendClient, HostBackendError
+from langgraph_cli.host_backend import (
+    ControlPlaneEndpoints,
+    HostBackendClient,
+    HostBackendError,
+    LangSmithApiClient,
+)
 from langgraph_cli.image_reference import ImageReference
 
 
@@ -187,7 +194,7 @@ class TestValidatePrebuiltImage:
 
         monkeypatch.setattr(deploy_mod, "subp_exec", fake_subp_exec)
 
-        with pytest.raises(click.ClickException, match="requires linux/amd64"):
+        with pytest.raises(click.ClickException, match="hosting requires linux/amd64"):
             _validate_prebuilt_image(_FakeRunner(), "repo/app:arm", verbose=False)
 
 
@@ -327,6 +334,9 @@ class TestCallHostBackendWithOptionalTenant:
             )
         assert exc_info.value.status_code == 403
         assert "smith.langchain.com" in exc_info.value.message
+        assert exc_info.value.message.startswith(
+            "LangSmith Agent Server hosting is not enabled for this organization."
+        )
 
     def test_403_not_enabled_eu_url(self):
         detail = (
@@ -365,6 +375,24 @@ class TestCallHostBackendWithOptionalTenant:
         assert exc_info.value.status_code == 403
         assert "smith.langchain.com" in exc_info.value.message
         assert seen_tenant_ids == [None, "workspace-123"]
+
+    def test_403_not_enabled_on_a_data_plane_links_langsmith(self):
+        detail = (
+            '{"detail":"LangSmith Deployment is not enabled for this organization"}'
+        )
+        client = HostBackendClient(
+            ControlPlaneEndpoints.on_data_plane(
+                "https://langsmith.customer.example", None
+            ),
+            "test-key",
+            transport=httpx.MockTransport(lambda req: httpx.Response(403, text=detail)),
+        )
+        with pytest.raises(HostBackendError, match="not enabled") as exc_info:
+            _call_host_backend_with_optional_tenant(
+                client, lambda c: c.list_deployments()
+            )
+        assert "https://smith.langchain.com/host/deployments" in exc_info.value.message
+        assert "customer.example" not in exc_info.value.message
 
     def test_other_403_re_raises_original(self):
         client = self._make_client(
@@ -629,6 +657,120 @@ class TestCreateHostBackendClientEndpoint:
         assert client.base_url == "https://custom.host.com"
 
 
+DATA_PLANE = "https://langsmith.customer.example"
+OTHER_DATA_PLANE = "https://other.customer.example"
+WORKSPACE_UUID = "6f1c2a9e-0b7d-4c3e-9a51-2d8f4e6b7c10"
+
+
+def _workspaces(*workspaces: dict) -> LangSmithApiClient:
+    return LangSmithApiClient(
+        "https://api.smith.langchain.com",
+        "key",
+        transport=httpx.MockTransport(
+            lambda req: httpx.Response(200, json=list(workspaces))
+        ),
+    )
+
+
+class TestDiscoverTarget:
+    @pytest.mark.parametrize(
+        ("workspaces", "tenant_id", "expected"),
+        [
+            pytest.param(
+                [{"id": "ws-1", "data_plane_url": DATA_PLANE}],
+                None,
+                HostTarget("ws-1", DATA_PLANE),
+                id="only_workspace",
+            ),
+            pytest.param(
+                [
+                    {"id": "ws-1", "data_plane_url": DATA_PLANE},
+                    {"id": "ws-2", "data_plane_url": OTHER_DATA_PLANE},
+                ],
+                "ws-2",
+                HostTarget("ws-2", OTHER_DATA_PLANE),
+                id="tenant_id_picks_its_workspace",
+            ),
+            pytest.param(
+                [
+                    {"id": "ws-1", "data_plane_url": DATA_PLANE},
+                    {"id": WORKSPACE_UUID, "data_plane_url": OTHER_DATA_PLANE},
+                ],
+                WORKSPACE_UUID.upper(),
+                HostTarget(WORKSPACE_UUID, OTHER_DATA_PLANE),
+                id="tenant_id_matches_the_workspace_uuid_in_any_case",
+            ),
+            pytest.param(
+                [
+                    {"id": "ws-1", "data_plane_url": DATA_PLANE},
+                    {
+                        "id": "ws-2",
+                        "data_plane_url": OTHER_DATA_PLANE,
+                        "is_deleted": True,
+                    },
+                ],
+                None,
+                HostTarget("ws-1", DATA_PLANE),
+                id="only_non_deleted_workspace",
+            ),
+            pytest.param(
+                [
+                    {"id": "ws-1", "data_plane_url": DATA_PLANE},
+                    {"id": "ws-2", "data_plane_url": DATA_PLANE},
+                ],
+                None,
+                HostTarget(None, DATA_PLANE),
+                id="shared_data_plane_leaves_the_workspace_to_the_backend",
+            ),
+            pytest.param(
+                [{"id": "ws-1", "data_plane_url": None}],
+                None,
+                HostTarget(None),
+                id="saas_workspace_keeps_todays_headers",
+            ),
+            pytest.param(
+                [
+                    {"id": "ws-1", "data_plane_url": DATA_PLANE},
+                    {"id": "ws-2", "data_plane_url": None},
+                ],
+                None,
+                HostTarget(None),
+                id="mixed_data_planes_leave_the_workspace_to_the_backend",
+            ),
+            pytest.param(
+                [
+                    {"id": "ws-1", "data_plane_url": DATA_PLANE},
+                    {"id": "ws-2", "data_plane_url": OTHER_DATA_PLANE},
+                ],
+                None,
+                HostTarget(None),
+                id="different_data_planes_leave_the_workspace_to_the_backend",
+            ),
+        ],
+    )
+    def test_picks_the_workspace(self, workspaces, tenant_id, expected):
+        target = _discover_target(_workspaces(*workspaces).list_workspaces(), tenant_id)
+
+        assert target == expected
+
+    def test_failed_discovery_keeps_todays_behavior(self):
+        langsmith = LangSmithApiClient(
+            "https://api.smith.langchain.com",
+            "key",
+            transport=httpx.MockTransport(lambda req: httpx.Response(401)),
+        )
+
+        assert _discover_target(_list_workspaces(langsmith), "ws-1") == HostTarget(
+            "ws-1"
+        )
+
+    def test_a_tenant_id_outside_the_keys_workspaces_is_named(self):
+        langsmith = _workspaces({"id": "ws-1", "data_plane_url": DATA_PLANE})
+
+        with pytest.raises(click.ClickException, match="workspace unknown-ws"):
+            _discover_target(langsmith.list_workspaces(), "unknown-ws")
+
+
 class TestDockerBuildCommand:
     @pytest.mark.parametrize(
         ("machine", "verbose", "expected"),
@@ -673,7 +815,6 @@ class TestSelectSource:
         "remote_build_flag": None,
         "placement": RequestedPlacement(),
         "image_pull_secrets": (),
-        "selector": ByName("my-app"),
     }
     REPOSITORY = "registry.example.com/app"
 
@@ -871,17 +1012,17 @@ class TestSelectSource:
             ),
             pytest.param(
                 {"placement": RequestedPlacement(listener_id="listener-1")},
-                "only apply when creating a deployment with --push-to",
+                "only apply when creating an Agent Server with --push-to",
                 id="listener_without_push_to",
             ),
             pytest.param(
                 {"placement": RequestedPlacement(k8s_namespace="agents")},
-                "only apply when creating a deployment with --push-to",
+                "only apply when creating an Agent Server with --push-to",
                 id="namespace_without_push_to",
             ),
             pytest.param(
                 {"image_pull_secrets": ("regcred",)},
-                "only apply when creating a deployment with --push-to",
+                "only apply when creating an Agent Server with --push-to",
                 id="image_pull_secret_without_push_to",
             ),
             pytest.param(
@@ -1323,48 +1464,125 @@ def test_a_listener_without_an_id_is_refused(resource):
         Listener.from_resource(resource)
 
 
-def test_a_deployment_id_with_listener_flags_is_refused_without_probing_docker(
-    monkeypatch,
-):
-    def explode() -> tuple[bool, str | None]:
-        raise AssertionError("docker must not be probed for an argv-only conflict")
+class TestExistingDeploymentFromResource:
+    @pytest.mark.parametrize(
+        ("source_config", "placement", "image_pull_secrets"),
+        [
+            pytest.param(None, None, None, id="not_reported"),
+            pytest.param({}, None, None, id="empty_source_config"),
+            pytest.param(
+                {
+                    "listener_id": "listener-1",
+                    "listener_config": {"k8s_namespace": "a"},
+                },
+                StoredPlacement("listener-1", "a"),
+                None,
+                id="listener_and_namespace",
+            ),
+            pytest.param(
+                {"listener_id": "listener-1", "listener_config": {}},
+                StoredPlacement("listener-1", None),
+                None,
+                id="listener_without_a_reported_namespace",
+            ),
+            pytest.param(
+                {"listener_id": None, "listener_config": None},
+                StoredPlacement(None, None),
+                None,
+                id="created_without_a_listener",
+            ),
+            pytest.param({"listener_id": 1}, None, None, id="malformed_listener_id"),
+            pytest.param(
+                {"resource_spec": None}, None, frozenset(), id="no_resource_spec"
+            ),
+            pytest.param(
+                {"resource_spec": {"image_pull_secrets": None}},
+                None,
+                frozenset(),
+                id="no_image_pull_secrets",
+            ),
+            pytest.param(
+                {
+                    "resource_spec": {
+                        "image_pull_secrets": [{"name": "b"}, {"name": "a"}]
+                    }
+                },
+                None,
+                frozenset({"a", "b"}),
+                id="image_pull_secrets",
+            ),
+            pytest.param(
+                {"resource_spec": "unexpected"},
+                None,
+                None,
+                id="malformed_resource_spec",
+            ),
+        ],
+    )
+    def test_the_stored_create_only_values_are_read_or_left_unknown(
+        self, source_config, placement, image_pull_secrets
+    ):
+        resource = {"id": "dep-1", "source": "external_docker"}
+        if source_config is not None:
+            resource["source_config"] = source_config
 
-    monkeypatch.setattr(deploy_mod, "can_build_locally", explode)
-
-    with pytest.raises(click.UsageError, match="dep-1"):
-        _select_source(
-            push_to="registry.example.com/app",
-            image=None,
-            image_uri=None,
-            image_name=None,
-            tag=None,
-            remote_build_flag=None,
-            placement=RequestedPlacement(listener_id="listener-1"),
-            image_pull_secrets=(),
-            selector=ById("dep-1"),
+        assert ExistingDeployment.from_resource(
+            "dep-1", resource
+        ) == ExistingDeployment(
+            "dep-1", "external_docker", placement, image_pull_secrets
         )
 
 
-def test_a_deployment_id_with_image_pull_secrets_is_refused_without_probing_docker(
-    monkeypatch,
-):
-    def explode() -> tuple[bool, str | None]:
-        raise AssertionError("docker must not be probed for an argv-only conflict")
-
-    monkeypatch.setattr(deploy_mod, "can_build_locally", explode)
-
-    with pytest.raises(click.UsageError, match="dep-1"):
-        _select_source(
-            push_to="registry.example.com/app",
-            image=None,
-            image_uri=None,
-            image_name=None,
-            tag=None,
-            remote_build_flag=None,
-            placement=RequestedPlacement(),
-            image_pull_secrets=("regcred",),
-            selector=ById("dep-1"),
-        )
+class TestStoredPlacement:
+    @pytest.mark.parametrize(
+        ("stored", "requested", "allowed"),
+        [
+            pytest.param(
+                StoredPlacement("listener-1", "a"),
+                RequestedPlacement("listener-1", "a"),
+                True,
+                id="same_listener_and_namespace",
+            ),
+            pytest.param(
+                StoredPlacement("listener-1", "a"),
+                RequestedPlacement(k8s_namespace="a"),
+                True,
+                id="same_namespace_alone",
+            ),
+            pytest.param(
+                StoredPlacement("listener-1", "a"),
+                RequestedPlacement("listener-2"),
+                False,
+                id="other_listener",
+            ),
+            pytest.param(
+                StoredPlacement("listener-1", "a"),
+                RequestedPlacement("listener-1", "b"),
+                False,
+                id="other_namespace",
+            ),
+            pytest.param(
+                StoredPlacement(None, None),
+                RequestedPlacement("listener-1"),
+                False,
+                id="created_without_a_listener",
+            ),
+            pytest.param(
+                StoredPlacement("listener-1", None),
+                RequestedPlacement("listener-1"),
+                True,
+                id="known_listener_with_an_unreported_namespace",
+            ),
+            pytest.param(
+                StoredPlacement("listener-1", None),
+                RequestedPlacement("listener-1", "a"),
+                False,
+                id="namespace_that_was_not_reported",
+            ),
+        ],
+    )
+    def test_only_the_passed_values_must_match(self, stored, requested, allowed):
+        assert stored.allows(requested) is allowed
 
 
 class TestResourceSpec:
@@ -1397,18 +1615,55 @@ class TestCreateOnlySettings:
     def test_a_valid_secret_name_is_accepted(self):
         CreateOnlySettings(RequestedPlacement(), ("regcred-1.example",))
 
-    def test_ensure_not_existing_mentions_the_api_and_ui_for_pull_secrets(self):
+    def test_unknown_pull_secrets_point_to_the_api_and_ui(self):
         settings = CreateOnlySettings(RequestedPlacement(), ("regcred",))
         with pytest.raises(click.UsageError, match="API or the LangSmith UI"):
-            settings.ensure_not_existing("dep-1")
+            settings.ensure_unchanged(ExistingDeployment("dep-1", "external_docker"))
 
-    def test_ensure_not_existing_keeps_the_placement_message_unchanged(self):
+    def test_an_unknown_placement_keeps_the_original_message(self):
         settings = CreateOnlySettings(RequestedPlacement(listener_id="listener-1"))
         with pytest.raises(
             click.UsageError,
-            match="Listener and namespace are fixed when a deployment is created",
+            match=(
+                "Listener and namespace are fixed when an Agent Server is created. "
+                "Agent Server dep-1 already exists, so drop --listener-id and "
+                "--k8s-namespace, or create a new Agent Server with a different --name."
+            ),
         ):
-            settings.ensure_not_existing("dep-1")
+            settings.ensure_unchanged(ExistingDeployment("dep-1", "external_docker"))
+
+    def test_an_unreported_namespace_names_the_listener_and_asks_to_drop_the_namespace(
+        self,
+    ):
+        settings = CreateOnlySettings(RequestedPlacement("listener-1", "a"))
+        with pytest.raises(
+            click.UsageError,
+            match=(
+                "Agent Server dep-1 runs on listener listener-1, but its namespace "
+                "was not reported, so pass --listener-id listener-1 without "
+                "--k8s-namespace, or drop both flags, or create a new Agent Server "
+                "with a different --name."
+            ),
+        ):
+            settings.ensure_unchanged(
+                ExistingDeployment(
+                    "dep-1", "external_docker", StoredPlacement("listener-1", None)
+                )
+            )
+
+    def test_equal_values_pass_without_a_refusal(self):
+        settings = CreateOnlySettings(
+            RequestedPlacement("listener-1", "a"), ("regcred",)
+        )
+
+        settings.ensure_unchanged(
+            ExistingDeployment(
+                "dep-1",
+                "external_docker",
+                StoredPlacement("listener-1", "a"),
+                frozenset({"regcred"}),
+            )
+        )
 
 
 class TestPlacementOnAKnownListener:
@@ -1493,6 +1748,11 @@ DEFAULT_UPLOAD_HEADERS = {
                 "content-length": "7",
             },
             id="returned_headers_keep_a_content_type",
+        ),
+        pytest.param(
+            {"Content-Type": "application/gzip"},
+            {"content-type": "application/gzip", "content-length": "7"},
+            id="s3_signs_only_the_content_type",
         ),
     ],
 )

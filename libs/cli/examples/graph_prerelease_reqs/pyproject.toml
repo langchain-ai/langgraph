@@ -3,7 +3,7 @@ name = "graph-prerelease-reqs"
 version = "0.1.0"
 description = "Test for prerelease stuff"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = [
   "langchain-openai==1.1.14",
   "langchain-anthropic==1.4.6",

@@ -2,12 +2,8 @@ import os
 import pathlib
 import re
 import shlex
+import tomllib
 from dataclasses import dataclass
-
-try:
-    import tomllib
-except ModuleNotFoundError:  # pragma: no cover - exercised on Python 3.10.
-    import tomli as tomllib
 
 import click
 import pathspec

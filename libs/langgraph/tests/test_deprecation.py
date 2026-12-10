@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 import warnings
-from typing import Any, Optional
+from typing import Any, NotRequired, Optional
 
 import pytest
 from langchain_core.runnables import RunnableConfig
 from pytest_mock import MockerFixture
-from typing_extensions import NotRequired, TypedDict
+from typing_extensions import TypedDict
 
 from langgraph.channels.last_value import LastValue
 from langgraph.errors import NodeInterrupt

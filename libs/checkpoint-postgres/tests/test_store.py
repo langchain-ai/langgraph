@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import re
+import threading
 import time
 from contextlib import contextmanager
 from typing import Any
 from uuid import uuid4
 
+import meteorjson
 import pytest
 from langchain_core.embeddings import Embeddings
 from langgraph.store.base import (
@@ -23,6 +25,7 @@ from psycopg import Connection
 from langgraph.store.postgres import PostgresStore
 from langgraph.store.postgres.base import (
     _escape_like_literal,
+    _json_loads,
     _namespace_match_pattern,
 )
 from tests.conftest import (
@@ -289,6 +292,30 @@ def test_basic_store_ops(store) -> None:
     assert deleted_item is None
 
 
+def test_lone_reads_and_puts_share_a_connection(store: PostgresStore) -> None:
+    errors: list[BaseException] = []
+
+    def run(op: Any) -> None:
+        try:
+            for i in range(100):
+                op(i)
+        except BaseException as e:
+            errors.append(e)
+
+    def read(i: int) -> None:
+        store.get(("race",), f"k{i % 10}")
+
+    def write(i: int) -> None:
+        store.put(("race",), f"k{i % 10}", {"i": i})
+
+    threads = [threading.Thread(target=run, args=(op,)) for op in [read, write] * 4]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert errors == []
+
+
 def test_list_namespaces(store) -> None:
     # Create test data with various namespaces
     test_namespaces = [
@@ -329,6 +356,11 @@ def test_list_namespaces(store) -> None:
     # Cleanup
     for namespace in test_namespaces:
         store.delete(namespace, "dummy")
+
+
+@pytest.mark.parametrize("raw", [b'{"name":"cafe"}', '{"name":"cafe"}'])
+def test_json_loads_fragment(raw: bytes | str) -> None:
+    assert _json_loads(meteorjson.Fragment(raw)) == {"name": "cafe"}
 
 
 def test_escape_like_literal() -> None:

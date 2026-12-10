@@ -24,6 +24,7 @@ from typing import (
     Any,
     Generic,
     Literal,
+    Self,
     cast,
     get_type_hints,
     overload,
@@ -52,7 +53,7 @@ from langgraph.checkpoint.base import (
 )
 from langgraph.store.base import BaseStore
 from pydantic import BaseModel, TypeAdapter
-from typing_extensions import Self, Unpack, deprecated, is_typeddict
+from typing_extensions import Unpack, deprecated, is_typeddict
 
 from langgraph._internal import _serde
 from langgraph._internal._config import (
@@ -717,7 +718,7 @@ class Pregel(
 
     stream_eager: bool = False
     """Whether to force emitting stream events eagerly, automatically turned on
-    for stream_mode "messages" and "custom"."""
+    for stream_mode "messages", "custom" and "tools"."""
 
     output_channels: str | Sequence[str]
 
@@ -756,7 +757,7 @@ class Pregel(
 
     config: RunnableConfig | None = None
 
-    name: str = "LangGraph"
+    name: str | None = "LangGraph"
 
     trigger_to_nodes: Mapping[str, Sequence[str]]
     node_error_handler_map: Mapping[str, str]
@@ -2803,6 +2804,7 @@ class Pregel(
                 - `"checkpoints"`: Emit an event when a checkpoint is created, in the same format as returned by `get_state()`.
                 - `"tasks"`: Emit events when tasks start and finish, including their results and errors.
                 - `"debug"`: Emit debug events with as much information as possible for each step.
+                - `"tools"`: Emit events when tool calls start, stream partial output, finish, and fail.
 
                 You can pass a list as the `stream_mode` parameter to stream multiple modes at once.
                 The streamed outputs will be tuples of `(mode, data)`.
@@ -2902,16 +2904,17 @@ class Pregel(
             if CONFIG_KEY_TASK_ID not in config[CONF]:
                 # Not run as a task (a child invoked with its own thread, say),
                 # this graph's namespace starts at the root, so a caller's
-                # handler would take this graph's events for its own graph's.
+                # handler without `subgraphs` would take this graph's events
+                # for its own graph's. One with `subgraphs` asked for them.
                 callback_manager.handlers = [
                     h
                     for h in callback_manager.handlers
-                    if not _is_stream_mode_handler(h)
+                    if not _streams_only_its_graph(h)
                 ]
                 callback_manager.inheritable_handlers = [
                     h
                     for h in callback_manager.inheritable_handlers
-                    if not _is_stream_mode_handler(h)
+                    if not _streams_only_its_graph(h)
                 ]
             if "ls_integration" not in callback_manager.metadata:
                 callback_manager.add_metadata({"ls_integration": "langgraph"})
@@ -3055,22 +3058,16 @@ class Pregel(
                     or subgraphs
                     or "messages" in stream_modes
                     or "custom" in stream_modes
+                    or "tools" in stream_modes
                 ):
-                    # we are careful to have a single waiter live at any one time
-                    # because on exit we increment semaphore count by exactly 1
-                    waiter: concurrent.futures.Future | None = None
-                    # because sync futures cannot be cancelled, we instead
-                    # release the stream semaphore on exit, which will cause
-                    # a pending waiter to return immediately
-                    loop.stack.callback(stream._count.release)
+                    # resolved by the stream, so it never occupies a task worker
+                    waiter: concurrent.futures.Future[None] | None = None
 
                     def get_waiter() -> concurrent.futures.Future[None]:
                         nonlocal waiter
                         if waiter is None or waiter.done():
-                            waiter = loop.submit(stream.wait)
-                            return waiter
-                        else:
-                            return waiter
+                            waiter = stream.waiter()
+                        return waiter
 
                 # Similarly to Bulk Synchronous Parallel / Pregel model
                 # computation proceeds in steps, while there are channel updates.
@@ -3215,6 +3212,7 @@ class Pregel(
                 - `"checkpoints"`: Emit an event when a checkpoint is created, in the same format as returned by `get_state()`.
                 - `"tasks"`: Emit events when tasks start and finish, including their results and errors.
                 - `"debug"`: Emit debug events with as much information as possible for each step.
+                - `"tools"`: Emit events when tool calls start, stream partial output, finish, and fail.
 
                 You can pass a list as the `stream_mode` parameter to stream multiple modes at once.
                 The streamed outputs will be tuples of `(mode, data)`.
@@ -3319,16 +3317,17 @@ class Pregel(
             if CONFIG_KEY_TASK_ID not in config[CONF]:
                 # Not run as a task (a child invoked with its own thread, say),
                 # this graph's namespace starts at the root, so a caller's
-                # handler would take this graph's events for its own graph's.
+                # handler without `subgraphs` would take this graph's events
+                # for its own graph's. One with `subgraphs` asked for them.
                 callback_manager.handlers = [
                     h
                     for h in callback_manager.handlers
-                    if not _is_stream_mode_handler(h)
+                    if not _streams_only_its_graph(h)
                 ]
                 callback_manager.inheritable_handlers = [
                     h
                     for h in callback_manager.inheritable_handlers
-                    if not _is_stream_mode_handler(h)
+                    if not _streams_only_its_graph(h)
                 ]
             if "ls_integration" not in callback_manager.metadata:
                 callback_manager.add_metadata({"ls_integration": "langgraph"})
@@ -3508,6 +3507,7 @@ class Pregel(
                     or subgraphs
                     or "messages" in stream_modes
                     or "custom" in stream_modes
+                    or "tools" in stream_modes
                 ):
                     # Keep a single waiter task alive; ensure cleanup on exit.
                     waiter: asyncio.Task[None] | None = None
@@ -4480,8 +4480,11 @@ def _coerce_checkpoint_values(payload: Any, mapper: Callable[[Any], Any]) -> Non
         payload["values"] = mapper(payload["values"])
 
 
-def _is_stream_mode_handler(handler: object) -> bool:
-    return isinstance(handler, (StreamMessagesHandler, StreamToolCallHandler))
+def _streams_only_its_graph(handler: object) -> bool:
+    return (
+        isinstance(handler, (StreamMessagesHandler, StreamToolCallHandler))
+        and not handler.subgraphs
+    )
 
 
 def _resolve_parent_ns(

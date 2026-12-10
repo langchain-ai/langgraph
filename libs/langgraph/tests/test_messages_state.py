@@ -5,6 +5,7 @@ import langchain_core
 import pytest
 from langchain_core.messages import (
     AIMessage,
+    AIMessageChunk,
     AnyMessage,
     HumanMessage,
     RemoveMessage,
@@ -61,11 +62,24 @@ def test_update_existing_message():
 
 
 def test_missing_ids():
-    left = [HumanMessage(content="Hello")]
-    right = [AIMessage(content="Hi there!")]
+    left = [HumanMessage(content="Hello", id=None)]
+    right = [AIMessage(content="Hi there!", id=None)]
     result = add_messages(left, right)
     assert len(result) == 2
     assert all(isinstance(m.id, str) and UUID(m.id, version=4) for m in result)
+
+
+def test_auto_ids_name_their_messages():
+    saved = HumanMessage("saved", id="lc_4f0e7f5e-2b1c-4d8a-9e3f-6a7b8c9d0e1f")
+    new = AIMessage("new", id="lc_9b1d2c3e-4f5a-4b6c-8d7e-0f1a2b3c4d5e")
+
+    result = add_messages([saved], [new, HumanMessage("edited", id=saved.id)])
+
+    assert [(m.content, m.id) for m in result] == [
+        ("edited", saved.id),
+        ("new", new.id),
+    ]
+    assert add_messages(result, [RemoveMessage(id=saved.id)]) == [new]
 
 
 def test_duplicates_in_input():
@@ -166,6 +180,41 @@ def test_non_list_inputs():
         AIMessage(content="Hi there!", id="2"),
     ]
     assert result == expected_result
+
+
+def test_message_likes_and_chunks_are_converted_on_both_sides():
+    left = [
+        HumanMessage(content="Hello", id="1"),
+        {"role": "assistant", "content": "Hi", "id": "2"},
+    ]
+    right = [AIMessageChunk(content="chunk", id="3"), ("user", "Thanks")]
+    result = add_messages(left, right)
+    assert [type(m) for m in result] == [
+        HumanMessage,
+        AIMessage,
+        AIMessage,
+        HumanMessage,
+    ]
+    assert result[:3] == [
+        HumanMessage(content="Hello", id="1"),
+        AIMessage(content="Hi", id="2"),
+        AIMessage(content="chunk", id="3"),
+    ]
+    assert result[3].content == "Thanks"
+
+
+def test_chunk_only_lists_are_converted():
+    left = [AIMessageChunk(content="a", id="1")]
+    right = [AIMessageChunk(content="b", id="2")]
+    result = add_messages(left, right)
+    assert [type(m) for m in result] == [AIMessage, AIMessage]
+
+
+def test_result_is_a_new_list():
+    left = [HumanMessage(content="Hello", id="1")]
+    result = add_messages(left, [])
+    assert result == left
+    assert result is not left
 
 
 def test_delete_all():
@@ -349,11 +398,14 @@ def test_push_messages_in_graph():
 
     def chat(_: MessagesState) -> MessagesState:
         with pytest.raises(ValueError, match="Message ID is required"):
-            push_message(AIMessage(content="No ID"))
+            push_message(AIMessage(content="No ID", id=None))
 
         push_message(AIMessage(content="First", id="1"))
         push_message(HumanMessage(content="Second", id="2"))
         push_message(AIMessage(content="Third", id="3"))
+        push_message(
+            AIMessage(content="Auto ID", id="lc_4f0e7f5e-2b1c-4d8a-9e3f-6a7b8c9d0e1f")
+        )
 
     builder = StateGraph(MessagesState)
     builder.add_node(chat)
@@ -372,3 +424,9 @@ def test_push_messages_in_graph():
             messages.append(message)
 
     assert values["messages"] == messages
+    assert [m.id for m in messages] == [
+        "1",
+        "2",
+        "3",
+        "lc_4f0e7f5e-2b1c-4d8a-9e3f-6a7b8c9d0e1f",
+    ]

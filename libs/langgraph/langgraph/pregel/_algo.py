@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import binascii
 import itertools
-import sys
 import threading
 from collections import defaultdict, deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -42,6 +41,7 @@ from langgraph._internal._constants import (
     CONFIG_KEY_CHECKPOINTER,
     CONFIG_KEY_NODE_ERROR,
     CONFIG_KEY_READ,
+    CONFIG_KEY_READ_STATE,
     CONFIG_KEY_RESUME_MAP,
     CONFIG_KEY_RUNTIME,
     CONFIG_KEY_SCRATCHPAD,
@@ -89,7 +89,6 @@ from langgraph.types import (
 )
 
 GetNextVersion = Callable[[V | None, None], V]
-SUPPORTS_EXC_NOTES = sys.version_info >= (3, 11)
 
 
 class WritesProtocol(Protocol):
@@ -645,10 +644,9 @@ def prepare_single_task(
                 if val is MISSING:
                     return
             except Exception as exc:
-                if SUPPORTS_EXC_NOTES:
-                    exc.add_note(
-                        f"Before task with name '{name}' and path '{task_path[:3]}'"
-                    )
+                exc.add_note(
+                    f"Before task with name '{name}' and path '{task_path[:3]}'"
+                )
                 raise
 
             metadata = {
@@ -734,6 +732,7 @@ def prepare_single_task(
                                         triggers,
                                     ),
                                 ),
+                                CONFIG_KEY_READ_STATE: None,
                                 CONFIG_KEY_CHECKPOINTER: (
                                     checkpointer
                                     or configurable.get(CONFIG_KEY_CHECKPOINTER)
@@ -911,6 +910,7 @@ def prepare_push_task_functional(
                         managed,
                         PregelTaskWrites(in_progress_task_path, name, writes, triggers),
                     ),
+                    CONFIG_KEY_READ_STATE: None,
                     CONFIG_KEY_CHECKPOINTER: (
                         checkpointer or configurable.get(CONFIG_KEY_CHECKPOINTER)
                     ),
@@ -1081,6 +1081,15 @@ def prepare_push_task_send(
                             translated_task_path, packet.node, writes, triggers
                         ),
                     ),
+                    CONFIG_KEY_READ_STATE: partial(
+                        _proc_input,
+                        proc,
+                        managed,
+                        channels,
+                        for_execution=True,
+                        scratchpad=scratchpad,
+                        input_cache=None,
+                    ),
                     CONFIG_KEY_CHECKPOINTER: (
                         checkpointer or configurable.get(CONFIG_KEY_CHECKPOINTER)
                     ),
@@ -1222,6 +1231,7 @@ def prepare_node_error_handler_task(
                         PUSH_TRIGGER,
                     ),
                 ),
+                CONFIG_KEY_READ_STATE: None,
                 CONFIG_KEY_CHECKPOINTER: (
                     checkpointer or configurable.get(CONFIG_KEY_CHECKPOINTER)
                 ),

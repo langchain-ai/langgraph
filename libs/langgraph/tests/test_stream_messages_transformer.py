@@ -1007,3 +1007,70 @@ class TestStreamMessagesHandlerV2Unit:
         )
 
         assert len(emitted) == 1
+
+    def test_on_chain_end_echo_plus_new_skips_prefix_and_tool_messages(self) -> None:
+        """Returning state or `[*state["messages"], ...]` skips scanned prefix
+        and still drops ToolMessages, while detecting in-place mutations."""
+
+        emitted: list[Any] = []
+        handler = StreamMessagesHandlerV2(emitted.append, subgraphs=False)
+        msgs = [HumanMessage("h0", id="h0"), AIMessage("a0", id="a0")]
+        meta = {"langgraph_node": "agent", "langgraph_checkpoint_ns": "agent:1"}
+
+        run_id = uuid4()
+        handler.on_chain_start(
+            {}, {"messages": msgs}, run_id=run_id, name="agent", metadata=meta
+        )
+        handler.on_chain_end(
+            {
+                "messages": [
+                    *msgs,
+                    ToolMessage(content="ok", tool_call_id="c1", id="t1"),
+                    AIMessage("a1", id="a1"),
+                ]
+            },
+            run_id=run_id,
+        )
+        assert [chunk[2][0].id for chunk in emitted] == ["a1"]
+
+        emitted.clear()
+        run_id_2 = uuid4()
+        handler.on_chain_start(
+            {}, {"messages": msgs}, run_id=run_id_2, name="agent", metadata=meta
+        )
+        msgs[0] = AIMessage("swapped", id="swapped")
+        handler.on_chain_end({"messages": msgs}, run_id=run_id_2)
+        assert [chunk[2][0].id for chunk in emitted] == ["swapped"]
+
+    def test_on_stream_event_caches_v2_metadata_without_mutating_original(self) -> None:
+        """`on_stream_event` attaches `run_id` once per run without mutating
+        the caller's metadata dict, and cleans up on `on_llm_end`."""
+
+        emitted: list[Any] = []
+        handler = StreamMessagesHandlerV2(emitted.append, subgraphs=False)
+        run_id = uuid4()
+        original_meta = {
+            "langgraph_node": "llm",
+            "langgraph_checkpoint_ns": "llm:1",
+        }
+        handler.on_chat_model_start({}, [[]], run_id=run_id, metadata=original_meta)
+
+        handler.on_stream_event(
+            {"event": "message-start", "message_id": "m1"}, run_id=run_id
+        )
+        handler.on_stream_event(
+            {
+                "event": "content-block-delta",
+                "index": 0,
+                "content_block": {"type": "text", "text": "hi"},
+            },
+            run_id=run_id,
+        )
+
+        assert "run_id" not in original_meta
+        assert len(emitted) == 2
+        assert emitted[0][2][1]["run_id"] == str(run_id)
+        assert emitted[0][2][1] is emitted[1][2][1]
+
+        handler.on_llm_end(LLMResult(generations=[]), run_id=run_id)
+        assert run_id not in handler._v2_metadata

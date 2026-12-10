@@ -7,24 +7,23 @@ name = "langgraph-cli"
 dynamic = ["version"]
 description = "CLI for interacting with LangGraph API"
 authors = []
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 readme = "README.md"
 license = "MIT"
 license-files = ['LICENSE']
 dependencies = [
     "click>=8.1.7",
     "httpx>=0.24.0",
-    "langgraph-sdk>=0.1.0 ; python_version >= '3.11'",
+    "langgraph-sdk>=0.1.0",
     "pathspec>=0.11.0",
     "python-dotenv>=0.8.0",
-    "tomli>=2.0.1 ; python_version < '3.11'",
 ]
 [tool.hatch.version]
 path = "langgraph_cli/__init__.py"
 [project.optional-dependencies]
 inmem = [
-    "langgraph-api>=0.5.35,<1.0.0 ; python_version >= '3.11'",
-    "langgraph-runtime-inmem>=0.7 ; python_version >= '3.11'",
+    "langgraph-api>=0.5.35,<1.0.0",
+    "langgraph-runtime-inmem>=0.7",
 ]
 
 [project.urls]
@@ -81,7 +80,7 @@ lint.ignore = ["E501", "B008"]
 # still has deferred imports that have not been reviewed, so it stays exempt
 # for now.
 lint.per-file-ignores = { "langgraph_cli/**" = ["PLC0415"], "generate_schema.py" = ["PLC0415"] }
-target-version = "py310"
+target-version = "py311"
 
 [tool.ty.rules]
 invalid-argument-type = "ignore"

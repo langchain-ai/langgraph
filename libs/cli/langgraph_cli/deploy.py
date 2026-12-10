@@ -11,7 +11,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Generic, Protocol, TypeVar
 from uuid import UUID
 
@@ -31,7 +31,12 @@ from langgraph_cli.host_backend import (
     ControlPlaneEndpoints,
     HostBackendClient,
     HostBackendError,
+    InstanceFlags,
+    LangSmithApiClient,
     SourceName,
+    Workspace,
+    WorkspaceRouter,
+    langsmith_api_url,
 )
 from langgraph_cli.image_reference import DIGEST_SEPARATOR, ImageReference
 from langgraph_cli.progress import Progress
@@ -108,6 +113,20 @@ _LISTENER_REQUIRED_MARKER = "listener_id' is required"
 _LISTENERS_SHOWN = 10
 _LISTENER_NOT_FOUND_STATUSES = frozenset({404, 422})
 _LISTENERS_DOCS_URL = "https://docs.langchain.com/langsmith/control-plane#listeners"
+_DEFAULT_AGENT_SERVER_TYPE = "serverless"
+_WIRE_DEPLOYMENT_TYPES = {"serverless": "dev_zero", "dedicated": "prod"}
+_SOURCE_REJECTED_PREFIX = "'source' must be"
+_RESOURCE_SPEC_REQUIRED_MARKER = "'source_config.resource_spec' is required"
+_HOST_URL_ON_A_DATA_PLANE = (
+    "If --host-url or LANGGRAPH_HOST_URL points at a BYOC data plane, drop it so "
+    "'langgraph deploy' finds the data plane from your API key."
+)
+_CLI_BUILDS_UNSUPPORTED = (
+    "This LangSmith data plane does not build images for 'langgraph deploy'. "
+    "Push the image to a registry you manage with --push-to "
+    "<registry>/<repository>, or deploy an image that is already there with "
+    "--image-uri."
+)
 _NO_LISTENERS = (
     "This workspace has no listeners, so --listener-id and --k8s-namespace "
     "do not apply."
@@ -138,7 +157,7 @@ class BuildResult:
     progress_message: str = ""
     timeout_seconds: int = 300
     poll_interval_seconds: int = 1
-    no_result_message: str = "Deployment updated"
+    no_result_message: str = "Agent Server updated"
     on_poll: Callable[[str, str, Callable[[str], None]], None] | None = None
     on_interrupt: Callable[[str], None] | None = None
     show_build_logs_on_failure: bool = False
@@ -271,6 +290,17 @@ class RequestedPlacement:
         return self.k8s_namespace
 
 
+@dataclass(frozen=True, slots=True)
+class StoredPlacement:
+    listener_id: str | None
+    k8s_namespace: str | None
+
+    def allows(self, requested: RequestedPlacement) -> bool:
+        return requested.listener_id in (None, self.listener_id) and (
+            requested.k8s_namespace in (None, self.k8s_namespace)
+        )
+
+
 def _describe_listeners(listeners: Sequence[Listener]) -> str:
     shown = listeners[:_LISTENERS_SHOWN]
     lines = [
@@ -287,6 +317,21 @@ def _describe_listeners(listeners: Sequence[Listener]) -> str:
 class ExistingDeployment:
     id: str
     source: str | None
+    placement: StoredPlacement | None = None
+    image_pull_secrets: frozenset[str] | None = None
+
+    @classmethod
+    def from_resource(
+        cls, deployment_id: str, resource: Mapping[str, object]
+    ) -> "ExistingDeployment":
+        source_config = resource.get("source_config")
+        stored = source_config if isinstance(source_config, Mapping) else {}
+        return cls(
+            deployment_id,
+            _source_of(resource),
+            _stored_placement(stored),
+            _stored_image_pull_secrets(stored),
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -465,7 +510,7 @@ def deployment_selector(deployment_id: str | None, name: str | None) -> ById | B
         return ById(deployment_id)
     if name:
         return ByName(name)
-    raise click.UsageError("Either --deployment-id or --name is required.")
+    raise click.UsageError("Either --agent-server-id or --name is required.")
 
 
 def validate_deploy_commands(
@@ -498,12 +543,47 @@ def _source_of(resource: object) -> str | None:
     return source if isinstance(source, str) else None
 
 
+def _stored_placement(source_config: Mapping[str, object]) -> StoredPlacement | None:
+    if "listener_id" not in source_config:
+        return None
+    listener_id = source_config["listener_id"]
+    if listener_id is not None and not isinstance(listener_id, str):
+        return None
+    listener_config = source_config.get("listener_config")
+    namespace = (
+        listener_config.get("k8s_namespace")
+        if isinstance(listener_config, Mapping)
+        else None
+    )
+    return StoredPlacement(
+        listener_id, namespace if isinstance(namespace, str) else None
+    )
+
+
+def _stored_image_pull_secrets(
+    source_config: Mapping[str, object],
+) -> frozenset[str] | None:
+    if "resource_spec" not in source_config:
+        return None
+    resource_spec = source_config["resource_spec"] or {}
+    if not isinstance(resource_spec, Mapping):
+        return None
+    entries = resource_spec.get("image_pull_secrets") or []
+    if not isinstance(entries, list):
+        return None
+    return frozenset(
+        entry["name"]
+        for entry in entries
+        if isinstance(entry, Mapping) and isinstance(entry.get("name"), str)
+    )
+
+
 def find_deployment_by_name(
     client: HostBackendClient, name: str
 ) -> ExistingDeployment | None:
     for resource in client.list_deployments(name=name, name_contains=name):
         if resource.get("name") == name and resource.get("id"):
-            return ExistingDeployment(str(resource["id"]), _source_of(resource))
+            return ExistingDeployment.from_resource(str(resource["id"]), resource)
     return None
 
 
@@ -513,9 +593,9 @@ def find_deployment_by_name(
 
 
 def normalize_name(value: str | None) -> str:
-    """Sanitize a deployment/directory name into a valid deployment name.
+    """Sanitize an Agent Server/directory name into a valid Agent Server name.
 
-    LangSmith Deployment names only allow lowercase
+    Agent Server names only allow lowercase
     alphanumeric characters and hyphens ([a-z0-9-]).
     Invalid characters are replaced with hyphens.
     """
@@ -571,8 +651,8 @@ def _validate_prebuilt_image(
     if image_platform != _DEPLOYMENT_PLATFORM:
         detected = image_platform or "unknown"
         raise click.ClickException(
-            f"Docker image '{image}' targets {detected}, but LangSmith Deployment "
-            f"requires {_DEPLOYMENT_PLATFORM}. Rebuild or pull the image for "
+            f"Docker image '{image}' targets {detected}, but LangSmith Agent Server "
+            f"hosting requires {_DEPLOYMENT_PLATFORM}. Rebuild or pull the image for "
             f"{_DEPLOYMENT_PLATFORM} before deploying with --image."
         )
     _get_emitter().info(f"Image is available for {_DEPLOYMENT_PLATFORM}")
@@ -643,7 +723,7 @@ class DeploymentRow:
         identifier = _text(deployment, "id")
         if identifier is None:
             raise HostBackendError(
-                "The control plane returned a deployment without an id."
+                "The control plane returned an Agent Server without an id."
             )
         return cls(identifier, _text(deployment, "name"), _deployment_url(deployment))
 
@@ -651,11 +731,11 @@ class DeploymentRow:
         return (self.id, self.name, self.url)
 
     def as_json(self) -> dict[str, str | None]:
-        return {"id": self.id, "name": self.name}
+        return {"id": self.id, "name": self.name, "url": self.url}
 
 
 DEPLOYMENTS_TABLE = Table(
-    ("Deployment ID", "Deployment Name", "Deployment URL"), DeploymentRow.cells
+    ("Agent Server ID", "Agent Server Name", "Agent Server URL"), DeploymentRow.cells
 )
 
 LISTENERS_TABLE = Table(("Listener ID", "Compute ID", "Namespaces"), Listener.cells)
@@ -673,7 +753,7 @@ REVISIONS_TABLE = Table(
 def format_timestamp(ts) -> str:
     """Convert a timestamp (epoch ms or string) to a readable string."""
     if isinstance(ts, (int, float)):
-        dt = datetime.fromtimestamp(ts / 1000, tz=timezone.utc)
+        dt = datetime.fromtimestamp(ts / 1000, tz=UTC)
         return dt.strftime("%Y-%m-%d %H:%M:%S")
     return str(ts) if ts else ""
 
@@ -806,11 +886,11 @@ def _log_deploy_step(step: int, message: str, **extra: object) -> None:
 def _fetch_deployment(
     client: HostBackendClient, step: int, selector: ById
 ) -> tuple[ExistingDeployment, int]:
-    _log_deploy_step(step, f"Using deployment {selector.deployment_id}")
+    _log_deploy_step(step, f"Using Agent Server {selector.deployment_id}")
     resource = _call_host_backend_with_optional_tenant(
         client, lambda c: c.get_deployment(selector.deployment_id)
     )
-    return ExistingDeployment(selector.deployment_id, _source_of(resource)), step + 1
+    return ExistingDeployment.from_resource(selector.deployment_id, resource), step + 1
 
 
 def _find_deployment(
@@ -833,20 +913,20 @@ def _find_deployment(
         )
         if len(existing) > 1:
             raise click.ClickException(
-                "This control plane does not filter deployments by agent, so the "
+                "This control plane does not filter Agent Servers by agent, so the "
                 f"CLI cannot tell which one belongs to '{selector.agent_id}' in "
                 f"{selector.environment}. Deploy by --name instead."
             )
         found = next(
             (
-                ExistingDeployment(str(dep["id"]), _source_of(dep))
+                ExistingDeployment.from_resource(str(dep["id"]), dep)
                 for dep in existing
                 if dep.get("id") and not dep.get("is_preview")
             ),
             None,
         )
     else:
-        _log_deploy_step(step, f"Looking up deployment '{selector.name}'")
+        _log_deploy_step(step, f"Looking up Agent Server '{selector.name}'")
         found = _call_host_backend_with_optional_tenant(
             client, lambda c: find_deployment_by_name(c, selector.name)
         )
@@ -854,7 +934,7 @@ def _find_deployment(
     if found is None:
         em.warn(not_found_message)
     else:
-        em.info(f"Found existing deployment (ID: {found.id})")
+        em.info(f"Found existing Agent Server (ID: {found.id})")
     return found, step + 1
 
 
@@ -877,9 +957,9 @@ def _create_deployment(
 ) -> tuple[CreatedDeployment, int]:
     _log_deploy_step(
         step,
-        f"Creating deployment for agent '{agent['agent_id']}' in {agent['environment']}"
+        f"Creating Agent Server for agent '{agent['agent_id']}' in {agent['environment']}"
         if agent is not None
-        else f"Creating deployment '{name}'",
+        else f"Creating Agent Server '{name}'",
     )
     try:
         created = client.create_deployment(
@@ -893,7 +973,7 @@ def _create_deployment(
     except HostBackendError as err:
         if agent is not None and err.status_code == 409:
             raise HostBackendError(
-                "This agent already has a deployment in this environment.",
+                "This agent already has an Agent Server in this environment.",
                 status_code=409,
             ) from None
         raise
@@ -903,8 +983,8 @@ def _create_deployment(
             "POST /v2/deployments succeeded but response missing a valid 'id'"
         )
     if agent is not None:
-        _get_emitter().info(f"Deployment name: {created.get('name')}")
-    _get_emitter().info(f"Deployment ID: {created_id}", deployment_id=created_id)
+        _get_emitter().info(f"Agent Server name: {created.get('name')}")
+    _get_emitter().info(f"Agent Server ID: {created_id}", deployment_id=created_id)
     return CreatedDeployment(created_id, created), step + 1
 
 
@@ -1324,10 +1404,10 @@ def _run_local_build(
                 in err.message
             ):
                 raise click.ClickException(
-                    f"Deployment '{deployment_id}' was not created by 'langgraph deploy' "
+                    f"Agent Server '{deployment_id}' was not created by 'langgraph deploy' "
                     "and cannot be updated with this command.\n"
-                    "Please create a new deployment by running 'langgraph deploy' "
-                    "without --deployment-id, or use a different --name."
+                    "Please create a new Agent Server by running 'langgraph deploy' "
+                    "without --agent-server-id, or use a different --name."
                 ) from None
             raise
         deployment_token = push_data.get("token")
@@ -1391,7 +1471,7 @@ def _run_local_build(
             verbose=verbose,
         )
 
-        _log_deploy_step(step, f"Updating deployment {deployment_id}")
+        _log_deploy_step(step, f"Updating Agent Server {deployment_id}")
         updated = client.update_deployment(
             deployment_id,
             resolved_image,
@@ -1400,7 +1480,7 @@ def _run_local_build(
             tracked_packages=tracked_packages,
         )
 
-    return _image_revision_result(updated, "Deployment updated")
+    return _image_revision_result(updated, "Agent Server updated")
 
 
 def _run_remote_build(
@@ -1488,7 +1568,7 @@ def _run_remote_build(
 
     def _handle_interrupt(revision_id: str) -> None:
         em.warn(
-            f"\nInterrupted. Deployment ID: {deployment_id}, Revision ID: {revision_id}"
+            f"\nInterrupted. Agent Server ID: {deployment_id}, Revision ID: {revision_id}"
         )
         em.warn("The build will continue remotely.")
 
@@ -1512,11 +1592,10 @@ def _run_remote_build(
 @dataclass(frozen=True, slots=True)
 class DeployContext:
     client: HostBackendClient
-    endpoints: ControlPlaneEndpoints
     spec: BuildSpec
     verbose: bool
     selector: DeploymentSelector
-    deployment_type: str
+    agent_server_type: str | None
     secrets: list[dict[str, str]]
     tracked_packages: list[str] | None
 
@@ -1531,17 +1610,79 @@ class DeploymentSource(Protocol):
     def run(self, ctx: DeployContext) -> DeployOutcome: ...
 
 
+def _unsupported_agent_server_type(label: str) -> click.UsageError:
+    return click.UsageError(
+        f"This LangSmith data plane does not support {label} Agent Servers. "
+        "Use --agent-server-type dev instead."
+    )
+
+
+def _require_cli_builds(client: HostBackendClient) -> InstanceFlags | None:
+    flags = client.instance_flags()
+    if flags is not None and not flags.cli_builds:
+        raise click.UsageError(_CLI_BUILDS_UNSUPPORTED)
+    return flags
+
+
+def _data_plane_deployment_type(
+    flags: InstanceFlags, agent_server_type: str | None
+) -> str | None:
+    """The wire deployment type to request, or None for a dev Agent Server."""
+    requested = agent_server_type or (
+        _DEFAULT_AGENT_SERVER_TYPE if flags.scale_to_zero else "dev"
+    )
+    if requested == "dev":
+        return None
+    if requested == "serverless":
+        if not flags.scale_to_zero:
+            raise _unsupported_agent_server_type("serverless (scale to zero)")
+        return _WIRE_DEPLOYMENT_TYPES["serverless"]
+    if not flags.dedicated:
+        raise _unsupported_agent_server_type("dedicated")
+    return _WIRE_DEPLOYMENT_TYPES["dedicated"]
+
+
+def _data_plane_source_config(
+    flags: InstanceFlags, agent_server_type: str | None
+) -> dict[str, object]:
+    deployment_type = _data_plane_deployment_type(flags, agent_server_type)
+    if deployment_type is None:
+        return {"resource_spec": _OPERATOR_DEFAULT_RESOURCE_SPEC}
+    if deployment_type == _WIRE_DEPLOYMENT_TYPES["dedicated"]:
+        return {"resource_spec": None, "deployment_type": deployment_type}
+    return {
+        "resource_spec": _OPERATOR_DEFAULT_RESOURCE_SPEC,
+        "deployment_type": deployment_type,
+    }
+
+
+def _new_deployment_source_config(
+    flags: InstanceFlags | None, agent_server_type: str | None
+) -> dict[str, object]:
+    if flags is not None:
+        return _data_plane_source_config(flags, agent_server_type)
+    requested = agent_server_type or _DEFAULT_AGENT_SERVER_TYPE
+    return {"deployment_type": _WIRE_DEPLOYMENT_TYPES.get(requested, requested)}
+
+
+def _with_hint(err: HostBackendError, hint: str) -> HostBackendError:
+    return HostBackendError(
+        f"{err.message}\n{hint}", status_code=err.status_code, detail=err.detail
+    )
+
+
 def _resolve_or_create(
     ctx: DeployContext, *, source: SourceName, not_found_message: str
 ) -> tuple[str, int]:
     if isinstance(ctx.selector, ById):
         existing, step = _fetch_deployment(ctx.client, 1, ctx.selector)
+    else:
+        existing, step = _find_deployment(
+            ctx.client, 1, ctx.selector, not_found_message=not_found_message
+        )
+    flags = _require_cli_builds(ctx.client)
+    if existing is not None:
         return existing.id, step
-    found, step = _find_deployment(
-        ctx.client, 1, ctx.selector, not_found_message=not_found_message
-    )
-    if found is not None:
-        return found.id, step
     try:
         created, step = _create_deployment(
             ctx.client,
@@ -1549,7 +1690,7 @@ def _resolve_or_create(
             name=ctx.selector.name if isinstance(ctx.selector, ByName) else None,
             agent=asdict(ctx.selector) if isinstance(ctx.selector, ByAgent) else None,
             source=source,
-            source_config={"deployment_type": ctx.deployment_type},
+            source_config=_new_deployment_source_config(flags, ctx.agent_server_type),
             source_revision_config={},
             secrets=ctx.secrets,
         )
@@ -1557,11 +1698,15 @@ def _resolve_or_create(
         if err.status_code == 400 and err.detail == (
             "Scale to zero deployments are not supported in AWS environments"
         ):
-            raise HostBackendError(
-                f"{err.message}\nUse --deployment-type dev instead.",
-                status_code=err.status_code,
-                detail=err.detail,
-            ) from None
+            raise _with_hint(err, "Use --agent-server-type dev instead.") from None
+        if err.status_code == 400 and (err.detail or "").startswith(
+            _SOURCE_REJECTED_PREFIX
+        ):
+            raise _with_hint(err, _CLI_BUILDS_UNSUPPORTED) from None
+        if err.status_code == 400 and _RESOURCE_SPEC_REQUIRED_MARKER in (
+            err.detail or ""
+        ):
+            raise _with_hint(err, _HOST_URL_ON_A_DATA_PLANE) from None
         if _needs_a_listener(err):
             raise ListenerRequiredError(
                 "The image has to come from a registry you manage, so re-run with "
@@ -1613,10 +1758,10 @@ def _available_listeners(client: HostBackendClient) -> tuple[Listener, ...]:
 def _ensure_customer_registry_source(existing: ExistingDeployment) -> None:
     if existing.source != _CUSTOMER_REGISTRY_SOURCE:
         raise click.UsageError(
-            f"Deployment {existing.id} was not created from an external image "
+            f"Agent Server {existing.id} was not created from an external image "
             "and cannot be updated with --push-to or --image-uri. Run without "
             "either flag to keep its current build mode, or use a different "
-            "--name to create a new deployment."
+            "--name to create a new Agent Server."
         )
 
 
@@ -1630,7 +1775,7 @@ class ManagedRegistrySource:
         deployment_id, step = _resolve_or_create(
             ctx,
             source="internal_docker",
-            not_found_message="No deployment found. Will create after build.",
+            not_found_message="No Agent Server found. Will create after build.",
         )
         build_result = _run_local_build(
             client=ctx.client,
@@ -1654,7 +1799,7 @@ class RemoteBuildSource:
         deployment_id, step = _resolve_or_create(
             ctx,
             source="internal_source",
-            not_found_message="No deployment found. Will create.",
+            not_found_message="No Agent Server found. Will create.",
         )
         build_result = _run_remote_build(
             client=ctx.client,
@@ -1698,11 +1843,39 @@ _K8S_SECRET_NAME_RE = re.compile(
 )
 
 
+def _placement_refusal(stored: StoredPlacement | None) -> str:
+    if stored is None:
+        return "already exists, so drop --listener-id and --k8s-namespace"
+    if stored.listener_id is None:
+        return (
+            "was created without a listener, so drop --listener-id and --k8s-namespace"
+        )
+    if stored.k8s_namespace is None:
+        return (
+            f"runs on listener {stored.listener_id}, but its namespace was not "
+            f"reported, so pass --listener-id {stored.listener_id} without "
+            "--k8s-namespace, or drop both flags"
+        )
+    return (
+        f"runs on listener {stored.listener_id} in namespace "
+        f"{stored.k8s_namespace}, so pass those values or drop --listener-id "
+        "and --k8s-namespace"
+    )
+
+
+def _pull_secrets_refusal(stored: frozenset[str] | None) -> str:
+    remedy = (
+        "drop --image-pull-secret and update resource_spec through the API or "
+        "the LangSmith UI instead"
+    )
+    if stored is None:
+        return f"already exists, so {remedy}"
+    held = ", ".join(sorted(stored)) or "no image pull secrets"
+    return f"uses {held}, so pass the same secrets or {remedy}"
+
+
 @dataclass(frozen=True, slots=True)
 class CreateOnlySettings:
-    """Options for an external-image deployment that only apply when
-    creating one, never when updating an existing deployment."""
-
     placement: RequestedPlacement
     image_pull_secrets: tuple[str, ...] = ()
 
@@ -1723,24 +1896,29 @@ class CreateOnlySettings:
         if push_to is None and image_uri is None and self.requested:
             raise click.UsageError(
                 "--listener-id, --k8s-namespace, and --image-pull-secret only "
-                "apply when creating a deployment with --push-to or --image-uri."
+                "apply when creating an Agent Server with --push-to or --image-uri."
             )
 
-    def ensure_not_existing(self, deployment_id: str) -> None:
-        if self.placement.requested:
+    def ensure_unchanged(self, existing: ExistingDeployment) -> None:
+        stored_placement = existing.placement
+        if self.placement.requested and not (
+            stored_placement is not None and stored_placement.allows(self.placement)
+        ):
             raise click.UsageError(
-                "Listener and namespace are fixed when a deployment is "
-                f"created. Deployment {deployment_id} already exists, so "
-                "drop --listener-id and --k8s-namespace, or create a new "
-                "deployment with a different --name."
+                "Listener and namespace are fixed when an Agent Server is "
+                f"created. Agent Server {existing.id} "
+                f"{_placement_refusal(stored_placement)}, or create a new Agent "
+                "Server with a different --name."
             )
-        if self.image_pull_secrets:
+        stored_secrets = existing.image_pull_secrets
+        if self.image_pull_secrets and stored_secrets != frozenset(
+            self.image_pull_secrets
+        ):
             raise click.UsageError(
                 "langgraph deploy does not update image pull secrets on an "
-                f"existing deployment. Deployment {deployment_id} already "
-                "exists, so drop --image-pull-secret and update resource_spec "
-                "through the API or the LangSmith UI instead, or create a "
-                "new deployment with a different --name."
+                f"existing Agent Server. Agent Server {existing.id} "
+                f"{_pull_secrets_refusal(stored_secrets)}, or create a new "
+                "Agent Server with a different --name."
             )
 
 
@@ -1757,7 +1935,7 @@ class CustomerRegistrySource:
             ctx.client,
             1,
             ctx.selector,
-            not_found_message="No deployment found. Will create after push.",
+            not_found_message="No Agent Server found. Will create after push.",
         )
         if found is not None:
             return self._update(ctx, found, step)
@@ -1769,9 +1947,9 @@ class CustomerRegistrySource:
         self, ctx: DeployContext, existing: ExistingDeployment, step: int
     ) -> DeployOutcome:
         _ensure_customer_registry_source(existing)
-        self.create_only.ensure_not_existing(existing.id)
+        self.create_only.ensure_unchanged(existing)
         image_uri, step = self._publish(ctx, step)
-        _log_deploy_step(step, f"Updating deployment {existing.id}")
+        _log_deploy_step(step, f"Updating Agent Server {existing.id}")
         updated = ctx.client.update_deployment(
             existing.id,
             image_uri,
@@ -1780,14 +1958,14 @@ class CustomerRegistrySource:
             tracked_packages=ctx.tracked_packages,
         )
         return DeployOutcome(
-            existing.id, _image_revision_result(updated, "Deployment updated")
+            existing.id, _image_revision_result(updated, "Agent Server updated")
         )
 
     def _resolve_placement(self, ctx: DeployContext) -> Placement:
         requested = self.create_only.placement
         if requested.listener_id is not None:
             return requested.on(_requested_listener(ctx.client, requested.listener_id))
-        if not (ctx.endpoints.is_cloud or requested.requested):
+        if not (ctx.client.endpoints.is_cloud or requested.requested):
             return Unplaced()
         return requested.among(_available_listeners(ctx.client))
 
@@ -1799,9 +1977,23 @@ class CustomerRegistrySource:
                 k8s_namespace=placement.k8s_namespace,
             )
 
+    def _deployment_type_config(
+        self, ctx: DeployContext, placement: Placement
+    ) -> dict[str, object]:
+        """Only a data plane's own operator runs typed Agent Servers, so the
+        requested type applies there and not on a listener."""
+        if ctx.agent_server_type is None or isinstance(placement, OnListener):
+            return {}
+        flags = ctx.client.instance_flags()
+        if flags is None:
+            return {}
+        deployment_type = _data_plane_deployment_type(flags, ctx.agent_server_type)
+        return {} if deployment_type is None else {"deployment_type": deployment_type}
+
     def _create(self, ctx: DeployContext, name: str | None, step: int) -> DeployOutcome:
         placement = self._resolve_placement(ctx)
         self._announce(placement)
+        deployment_type_config = self._deployment_type_config(ctx, placement)
         image_uri, step = self._publish(ctx, step)
         try:
             created, _ = _create_deployment(
@@ -1817,6 +2009,7 @@ class CustomerRegistrySource:
                         self.create_only.image_pull_secrets
                     ),
                     **placement.source_config(),
+                    **deployment_type_config,
                 },
                 source_revision_config={"image_uri": image_uri},
                 secrets=ctx.secrets,
@@ -1829,7 +2022,7 @@ class CustomerRegistrySource:
                 ) from None
             raise
         return DeployOutcome(
-            created.id, _image_revision_result(created.resource, "Deployment created")
+            created.id, _image_revision_result(created.resource, "Agent Server created")
         )
 
     def _publish(self, ctx: DeployContext, step: int) -> tuple[str, int]:
@@ -1910,12 +2103,9 @@ def _select_source(
     remote_build_flag: bool | None,
     placement: RequestedPlacement,
     image_pull_secrets: tuple[str, ...],
-    selector: DeploymentSelector,
 ) -> DeploymentSource:
     create_only = CreateOnlySettings(placement, image_pull_secrets)
     create_only.ensure_creatable(push_to, image_uri)
-    if create_only.requested and isinstance(selector, ById):
-        create_only.ensure_not_existing(selector.deployment_id)
     if image_uri is not None:
         if push_to is not None:
             raise click.UsageError("--image-uri cannot be combined with --push-to.")
@@ -1995,16 +2185,60 @@ def _create_host_backend_client(
             fg="yellow",
         )
         resolved_api_key = click.prompt("Enter LangSmith API key", hide_input=True)
-    tenant_id = env_vars.get("LANGSMITH_TENANT_ID") or os.environ.get(
-        "LANGSMITH_TENANT_ID"
+    tenant_id = (
+        env_vars.get("LANGSMITH_TENANT_ID")
+        or os.environ.get("LANGSMITH_TENANT_ID")
+        or None
     )
     langsmith_endpoint = env_vars.get("LANGSMITH_ENDPOINT") or os.environ.get(
         "LANGSMITH_ENDPOINT"
     )
-    endpoints = ControlPlaneEndpoints.resolve(host_url, langsmith_endpoint)
-    return HostBackendClient(
-        endpoints.control_plane_url, resolved_api_key, tenant_id=tenant_id
+    if host_url:
+        return HostBackendClient(host_url, resolved_api_key, tenant_id)
+    workspaces = _list_workspaces(
+        LangSmithApiClient(langsmith_api_url(langsmith_endpoint), resolved_api_key)
     )
+    target = _discover_target(workspaces, tenant_id)
+    return HostBackendClient(
+        ControlPlaneEndpoints.for_workspace(target.data_plane_url, langsmith_endpoint),
+        resolved_api_key,
+        target.tenant_id,
+        router=WorkspaceRouter(workspaces, langsmith_endpoint),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class HostTarget:
+    tenant_id: str | None
+    data_plane_url: str | None = None
+
+
+def _list_workspaces(langsmith: LangSmithApiClient) -> list[Workspace]:
+    try:
+        return langsmith.list_workspaces()
+    except HostBackendError:
+        click.secho(
+            "Could not look up this API key's LangSmith workspaces; "
+            "using the default LangSmith control plane.",
+            fg="yellow",
+            err=True,
+        )
+        return []
+
+
+def _discover_target(workspaces: list[Workspace], tenant_id: str | None) -> HostTarget:
+    if tenant_id is not None and workspaces:
+        workspaces = [w for w in workspaces if w.has_id(tenant_id)]
+        if not workspaces:
+            raise click.ClickException(
+                f"This API key has no access to workspace {tenant_id}. "
+                "Check LANGSMITH_TENANT_ID."
+            )
+    data_plane_urls = {w.data_plane_url for w in workspaces}
+    if len(data_plane_urls) != 1 or None in data_plane_urls:
+        return HostTarget(tenant_id)
+    only_workspace_id = workspaces[0].id if len(workspaces) == 1 else None
+    return HostTarget(only_workspace_id, data_plane_urls.pop())
 
 
 def _call_host_backend_with_optional_tenant(
@@ -2052,7 +2286,7 @@ def _call_host_backend_with_optional_tenant(
             if err.status_code == 403 and "not enabled" in err.message.lower():
                 smith_base = client.endpoints.dashboard_url
                 raise HostBackendError(
-                    "LangSmith Deployment is not enabled for this organization. "
+                    "LangSmith Agent Server hosting is not enabled for this organization. "
                     f"Enable it at {smith_base}/host/deployments"
                     " (ensure this matches the organization for your API key).",
                     status_code=403,
@@ -2063,6 +2297,15 @@ def _call_host_backend_with_optional_tenant(
 # ---------------------------------------------------------------------------
 # Click options shared by deploy commands
 # ---------------------------------------------------------------------------
+
+
+def _normalize_deploy_token(token: str) -> str:
+    """Accept legacy option names without advertising them in help or errors."""
+    return {
+        "deployment-id": "agent-server-id",
+        "deployment-type": "agent-server-type",
+    }.get(token, token)
+
 
 OPT_HOST_API_KEY = click.option(
     "--api-key",
@@ -2077,9 +2320,9 @@ OPT_HOST_DEPLOYMENT_NAME = click.option(
     "--name",
     envvar=_DEPLOYMENT_NAME_ENV,
     help=(
-        "Deployment name. Can also be set via LANGSMITH_DEPLOYMENT_NAME "
+        "Agent Server name. Can also be set via LANGSMITH_DEPLOYMENT_NAME "
         "environment variable or .env file. Defaults to current directory name "
-        "if --deployment-id is not provided."
+        "if --agent-server-id is not provided."
     ),
 )
 
@@ -2207,22 +2450,26 @@ def _deploy_base_options(
             OPT_AGENT_ID,
             OPT_AGENT_ENVIRONMENT,
             click.option(
-                "--deployment-id",
+                "--agent-server-id",
+                "deployment_id",
                 help=(
-                    "ID of an existing deployment to update. If omitted, "
-                    "--name is used to find or create the deployment."
+                    "ID of an existing Agent Server to update. If omitted, "
+                    "--name is used to find or create the Agent Server."
                 ),
             ),
             click.option(
-                "--deployment-type",
+                "--agent-server-type",
+                "deployment_type",
                 type=click.Choice(["serverless", "dedicated", "dev", "prod"]),
-                default="serverless",
-                show_default=True,
+                default=None,
+                show_default=_DEFAULT_AGENT_SERVER_TYPE,
                 help=(
-                    "Deployment type (used when creating a new deployment): "
+                    "Agent Server type (used when creating a new Agent Server): "
                     "serverless (scale to zero) or dedicated (prod); "
-                    "legacy dev and prod are also accepted. "
-                    "Ignored with --push-to."
+                    "legacy dev and prod are also accepted. Defaults to dev on "
+                    "a LangSmith data plane without scale to zero. "
+                    "With --push-to or --image-uri, it applies only on a "
+                    "LangSmith data plane, and only when set."
                 ),
             ),
             click.option(
@@ -2238,7 +2485,7 @@ def _deploy_base_options(
                 "--tag",
                 "-t",
                 default=None,
-                help="Tag to use for the pushed deployment image. [default: latest]",
+                help="Tag to use for the pushed Agent Server image. [default: latest]",
             ),
             click.option(
                 "--image",
@@ -2271,16 +2518,16 @@ def _deploy_base_options(
             click.option(
                 "--listener-id",
                 help=(
-                    "Listener that will run the deployment, for workspaces that "
+                    "Listener that will run the Agent Server, for workspaces that "
                     "deploy through a listener in your own cluster. Only used when "
-                    "creating a deployment with --push-to or --image-uri."
+                    "creating an Agent Server with --push-to or --image-uri."
                 ),
             ),
             click.option(
                 "--k8s-namespace",
                 help=(
                     "Kubernetes namespace the listener deploys into. Only used when "
-                    "creating a deployment with --push-to or --image-uri."
+                    "creating an Agent Server with --push-to or --image-uri."
                 ),
             ),
             click.option(
@@ -2289,9 +2536,9 @@ def _deploy_base_options(
                 multiple=True,
                 help=(
                     "Name of a Kubernetes secret (type kubernetes.io/"
-                    "dockerconfigjson) in the deployment's namespace to use for "
+                    "dockerconfigjson) in the Agent Server's namespace to use for "
                     "pulling the image from a private registry. Repeat to give "
-                    "more than one. Only used when creating a deployment with "
+                    "more than one. Only used when creating an Agent Server with "
                     "--push-to or --image-uri."
                 ),
             ),
@@ -2358,14 +2605,18 @@ def _deploy_base_options(
 @click.group(
     cls=DeployGroup,
     help=(
-        "[Beta] Build and deploy a LangGraph image to LangSmith Deployment.\n\n"
+        "[Beta] Build and deploy an Agent Server image to LangSmith.\n\n"
         "This command is in beta and under active development. "
         "Expect frequent updates and improvements.\n\n"
         "Run from the root of your LangGraph project (where langgraph.json "
         "is located). This command also accepts build flags (--base-image, "
         "--config, --pull, etc.). See 'langgraph build --help' for details."
     ),
-    context_settings=dict(ignore_unknown_options=True, allow_extra_args=True),
+    context_settings=dict(
+        ignore_unknown_options=True,
+        allow_extra_args=True,
+        token_normalize_func=_normalize_deploy_token,
+    ),
     invoke_without_command=True,  # allow `deploy` click group to execute without command
 )
 @_deploy_base_options(include_docker_args=False, validate_config_path=False)
@@ -2389,7 +2640,11 @@ def deploy(ctx: click.Context, **_: object):
 
 
 @_deploy_base_options()
-@click.command(context_settings=dict(ignore_unknown_options=True))
+@click.command(
+    context_settings=dict(
+        ignore_unknown_options=True, token_normalize_func=_normalize_deploy_token
+    )
+)
 def _deploy_cmd(
     config: pathlib.Path,
     pull: bool,
@@ -2398,7 +2653,7 @@ def _deploy_cmd(
     host_url: str | None,
     api_key: str | None,
     deployment_id: str | None,
-    deployment_type: str,
+    deployment_type: str | None,
     name: str | None,
     agent_id: str | None,
     environment: str | None,
@@ -2439,13 +2694,13 @@ def _deploy_cmd(
             )
         if name is not None or deployment_id is not None:
             raise click.UsageError(
-                "--agent-id and --agent-environment cannot be combined with --name or --deployment-id."
+                "--agent-id and --agent-environment cannot be combined with --name or --agent-server-id."
             )
         agent = {"agent_id": agent_id, "environment": environment}
     if not config.exists():
         message = (
             "We couldn't find a langgraph.json file. Run `langgraph deploy` from "
-            "the root of a LangSmith Deployment project. To get started, visit "
+            "the root of your LangGraph project. To get started, visit "
             "https://docs.langchain.com/langsmith/deployment-quickstart."
         )
         if json_output:
@@ -2464,14 +2719,14 @@ def _deploy_cmd(
         if no_input:
             name = default_name
         else:
-            name = click.prompt("Deployment name", default=default_name)
+            name = click.prompt("Agent Server name", default=default_name)
     if name and not deployment_id:
         name = normalize_name(name)
         if not no_input:
             env_path = _resolve_env_path(config_json, config)
             if env_path is not None:
                 set_key(str(env_path), _DEPLOYMENT_NAME_ENV, name)
-                em.info(f"Saved deployment name to {env_path}")
+                em.info(f"Saved Agent Server name to {env_path}")
 
     secrets = _secrets_from_env(_env_without_deployment_name(env_vars))
 
@@ -2485,7 +2740,6 @@ def _deploy_cmd(
         remote_build_flag=remote_build_flag,
         placement=RequestedPlacement(listener_id, k8s_namespace),
         image_pull_secrets=image_pull_secrets,
-        selector=selector,
     )
 
     client = _create_host_backend_client(host_url, api_key, env_vars=env_vars)
@@ -2498,7 +2752,6 @@ def _deploy_cmd(
     outcome = source.run(
         DeployContext(
             client=client,
-            endpoints=client.endpoints,
             spec=BuildSpec(
                 config=config,
                 config_json=config_json,
@@ -2511,9 +2764,7 @@ def _deploy_cmd(
             ),
             verbose=verbose,
             selector=selector,
-            deployment_type={"serverless": "dev_zero", "dedicated": "prod"}.get(
-                deployment_type, deployment_type
-            ),
+            agent_server_type=deployment_type,
             secrets=secrets,
             tracked_packages=tracked_packages,
         )
@@ -2568,7 +2819,7 @@ def _deploy_cmd(
         client,
         outcome.deployment_id,
         last_status,
-        dashboard_label="Deployment dashboard",
+        dashboard_label="Agent Server dashboard",
         status_url=dep_status_url,
     )
 
@@ -2585,16 +2836,18 @@ def _deploy_cmd(
 @click.option(
     "--name-contains",
     default="",
-    help="Only show deployments whose names contain this value.",
+    help="Only show Agent Servers whose names contain this value.",
 )
 @click.option(
     "--json",
     "json_output",
     is_flag=True,
     default=False,
-    help="Print the deployments as a JSON array of {id, name} instead of a table.",
+    help=(
+        "Print the Agent Servers as a JSON array of {id, name, url} instead of a table."
+    ),
 )
-@deploy.command("list", help="[Beta] List LangSmith Deployments.")
+@deploy.command("list", help="[Beta] List Agent Servers.")
 def deploy_list(
     api_key: str | None,
     host_url: str | None,
@@ -2626,7 +2879,7 @@ def deploy_list(
     if json_output:
         click.echo(json_mod.dumps([deployment.as_json() for deployment in deployments]))
     elif not deployments:
-        click.echo("No deployments found.")
+        click.echo("No Agent Servers found.")
     else:
         click.echo(DEPLOYMENTS_TABLE.render(deployments))
 
@@ -2638,7 +2891,7 @@ def deploy_list(
 
 @OPT_HOST_API_KEY
 @OPT_HOST_URL
-@click.argument("deployment_id", type=click.UUID)
+@click.argument("deployment_id", type=click.UUID, metavar="AGENT_SERVER_ID")
 @click.option(
     "--start-time",
     help="ISO8601 start time. Defaults to 15 minutes before --end-time.",
@@ -2651,7 +2904,7 @@ def deploy_list(
         "memory_usage, cpu_usage, disk_usage, restart_count, replica_count, "
         "worker_count, lg_run_count, responses_per_second, "
         "error_responses_per_second, p95_latency, run_queue_wait_time. "
-        "Availability depends on the deployment and platform."
+        "Availability depends on the Agent Server and platform."
     ),
 )
 @click.option(
@@ -2661,7 +2914,7 @@ def deploy_list(
     "--raw", is_flag=True, help="Print the original host-backend chart schema."
 )
 @deploy.command(
-    "metrics", help="[Beta] Fetch deployment monitoring time series as compact JSON."
+    "metrics", help="[Beta] Fetch Agent Server monitoring time series as compact JSON."
 )
 def deploy_metrics(
     api_key: str | None,
@@ -2675,7 +2928,7 @@ def deploy_metrics(
 ) -> None:
     if summary and raw:
         raise click.UsageError("--summary and --raw are mutually exclusive.")
-    end_time = end_time or datetime.now(timezone.utc).isoformat()
+    end_time = end_time or datetime.now(UTC).isoformat()
     if start_time is None:
         try:
             end = datetime.fromisoformat(end_time.replace("Z", "+00:00"))
@@ -2683,7 +2936,7 @@ def deploy_metrics(
             raise click.BadParameter(
                 "Expected an ISO8601 timestamp.", param_hint="--end-time"
             ) from exc
-        end = end.replace(tzinfo=end.tzinfo or timezone.utc).astimezone(timezone.utc)
+        end = end.replace(tzinfo=end.tzinfo or UTC).astimezone(UTC)
         start_time = (end - timedelta(minutes=15)).isoformat()
     params = {
         key: value
@@ -2762,7 +3015,7 @@ def deploy_listeners_list(
 
 
 @deploy.group(
-    "revisions", cls=NestedHelpGroup, help="[Beta] Manage deployment revisions."
+    "revisions", cls=NestedHelpGroup, help="[Beta] Manage Agent Server revisions."
 )
 def deploy_revisions() -> None:
     pass
@@ -2777,12 +3030,12 @@ def deploy_revisions() -> None:
     show_default=True,
     help="Maximum number of revisions to return.",
 )
-@click.argument("deployment_id")
+@click.argument("deployment_id", metavar="AGENT_SERVER_ID")
 @deploy_revisions.command(
     "list",
     help=(
-        "[Beta] List revisions for a LangSmith Deployment.\n\n"
-        "Use the `deploy list` command to list deployment IDs."
+        "[Beta] List revisions for an Agent Server.\n\n"
+        "Use the `deploy list` command to list Agent Server IDs."
     ),
 )
 def deploy_revisions_list(
@@ -2794,7 +3047,7 @@ def deploy_revisions_list(
         lambda c: c.list_revisions(deployment_id, limit=limit),
     )
     if not revisions:
-        click.echo(f"No revisions found for deployment {deployment_id}.")
+        click.echo(f"No revisions found for Agent Server {deployment_id}.")
         return
     click.echo(REVISIONS_TABLE.render(_with_replaced_status(revisions)))
 
@@ -2812,12 +3065,12 @@ def deploy_revisions_list(
     default=False,
     help="Delete without prompting for confirmation.",
 )
-@click.argument("deployment_id")
+@click.argument("deployment_id", metavar="AGENT_SERVER_ID")
 @deploy.command(
     "delete",
     help=(
-        "[Beta] Delete a LangSmith Deployment.\n\n"
-        "Use the `deploy list` command to list deployment IDs."
+        "[Beta] Delete an Agent Server.\n\n"
+        "Use the `deploy list` command to list Agent Server IDs."
     ),
 )
 def deploy_delete(
@@ -2826,7 +3079,7 @@ def deploy_delete(
     if not force:
         response = click.prompt(
             click.style(
-                f"Are you sure you want to delete deployment ID {deployment_id}? (Y/n)",
+                f"Are you sure you want to delete Agent Server ID {deployment_id}? (Y/n)",
                 fg="yellow",
             ),
             default="Y",
@@ -2839,7 +3092,7 @@ def deploy_delete(
         client,
         lambda c: c.delete_deployment(deployment_id),
     )
-    click.secho(f"Deleted deployment {deployment_id}.", fg="green")
+    click.secho(f"Deleted Agent Server {deployment_id}.", fg="green")
 
 
 # ---------------------------------------------------------------------------
@@ -2850,8 +3103,9 @@ def deploy_delete(
 @OPT_HOST_API_KEY
 @OPT_HOST_DEPLOYMENT_NAME
 @click.option(
-    "--deployment-id",
-    help="Deployment ID. If omitted, --name is used to find the deployment.",
+    "--agent-server-id",
+    "deployment_id",
+    help="Agent Server ID. If omitted, --name is used to find the Agent Server.",
 )
 @click.option(
     "--type",
@@ -2860,8 +3114,8 @@ def deploy_delete(
     default="deploy",
     show_default=True,
     help=(
-        "Log stream to fetch: 'deploy' shows agent server runtime logs; "
-        "'build' shows build logs (for deployments built remotely)."
+        "Log stream to fetch: 'deploy' shows Agent Server runtime logs; "
+        "'build' shows build logs (for Agent Servers built remotely)."
     ),
 )
 @click.option(
@@ -2906,7 +3160,7 @@ def deploy_delete(
 @deploy.command(
     "logs",
     help=(
-        "[Beta] Fetch LangSmith Deployment logs. Use 'deploy' for agent runtime "
+        "[Beta] Fetch Agent Server logs. Use 'deploy' for Agent Server runtime "
         "logs, or 'build' for remote build logs."
     ),
 )
@@ -2938,14 +3192,14 @@ def deploy_logs(
             client, lambda c: find_deployment_by_name(c, name_to_find)
         )
         if found is None:
-            raise click.ClickException(f"Deployment '{name_to_find}' not found.")
+            raise click.ClickException(f"Agent Server '{name_to_find}' not found.")
         dep_id = found.id
 
     if log_type == "build" and not revision_id:
         revisions = client.list_revisions(dep_id, limit=1)
         if not revisions:
             raise click.ClickException(
-                "No revisions found for this deployment. Cannot fetch build logs."
+                "No revisions found for this Agent Server. Cannot fetch build logs."
             )
         revision_id = str(revisions[0]["id"])
         click.secho(f"Using latest revision: {revision_id}", fg="cyan")
@@ -3005,7 +3259,7 @@ def deploy_logs(
         if ts is None:
             return
         if isinstance(ts, (int, float)):
-            dt = datetime.fromtimestamp(ts / 1000, tz=timezone.utc)
+            dt = datetime.fromtimestamp(ts / 1000, tz=UTC)
             payload["start_time"] = dt.isoformat()
         else:
             payload["start_time"] = str(ts)

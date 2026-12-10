@@ -19,7 +19,7 @@ class InMemoryCache(BaseCache[ValueT]):
         with self._lock:
             if not keys:
                 return {}
-            now = datetime.datetime.now(datetime.timezone.utc).timestamp()
+            now = datetime.datetime.now(datetime.UTC).timestamp()
             values: dict[FullKey, ValueT] = {}
             for ns_tuple, key in keys:
                 ns = Namespace(ns_tuple)
@@ -38,7 +38,7 @@ class InMemoryCache(BaseCache[ValueT]):
     def set(self, keys: Mapping[FullKey, tuple[ValueT, int | None]]) -> None:
         """Set the cached values for the given keys."""
         with self._lock:
-            now = datetime.datetime.now(datetime.timezone.utc)
+            now = datetime.datetime.now(datetime.UTC)
             for (ns, key), (value, ttl) in keys.items():
                 if ttl is not None:
                     delta = datetime.timedelta(seconds=ttl)

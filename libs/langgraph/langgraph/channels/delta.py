@@ -3,15 +3,19 @@ from __future__ import annotations
 import collections.abc
 import copy as _copy
 from collections.abc import Callable, Sequence
-from typing import Any, Generic
+from typing import Any, Generic, Self
 
 from langgraph.checkpoint.base import PendingWrite
 from langgraph.checkpoint.serde.types import _DeltaSnapshot
-from typing_extensions import Self
 
 from langgraph._internal._typing import MISSING
 from langgraph.channels.base import BaseChannel, Value
-from langgraph.channels.binop import _get_overwrite, _operators_equal, _strip_extras
+from langgraph.channels.binop import (
+    _get_overwrite,
+    _IndexedMessageCache,
+    _operators_equal,
+    _strip_extras,
+)
 from langgraph.errors import (
     EmptyChannelError,
     ErrorCode,
@@ -63,7 +67,7 @@ class DeltaChannel(Generic[Value], BaseChannel[Any, Any, Any]):
             blob (default `100`). Must be a positive int.
     """
 
-    __slots__ = ("value", "reducer", "snapshot_frequency")
+    __slots__ = ("value", "reducer", "snapshot_frequency", "_indexed_reducer", "_idx")
     value: Value | Any
 
     def __init__(
@@ -82,6 +86,12 @@ class DeltaChannel(Generic[Value], BaseChannel[Any, Any, Any]):
         super().__init__(typ)
         self.reducer = reducer
         self.snapshot_frequency = snapshot_frequency
+        self._indexed_reducer: Any = getattr(
+            reducer, "_langgraph_indexed_delta_reducer", None
+        )
+        self._idx: _IndexedMessageCache | None = (
+            _IndexedMessageCache() if self._indexed_reducer is not None else None
+        )
         typ = _strip_extras(typ)
         if typ in (collections.abc.Sequence, collections.abc.MutableSequence):
             typ = list
@@ -113,13 +123,15 @@ class DeltaChannel(Generic[Value], BaseChannel[Any, Any, Any]):
         )
         new.key = self.key
         new.value = self.value if self.value is MISSING else _copy.copy(self.value)
+        if self._idx is not None and self.value is self._idx.tracked_list:
+            new._idx = self._idx.fork(new.value)
         return new
 
     def from_checkpoint(self, checkpoint: Any) -> Self:
         """Initialize from a stored blob.
 
         Blob types:
-          * `MISSING`: start empty; caller replays writes.
+          * `MISSING` or `None`: start empty; caller replays writes.
           * `_DeltaSnapshot(value)`: restore value directly from snapshot.
           * plain value (migration from old `BinaryOperatorAggregate` blobs):
             use directly.
@@ -128,7 +140,7 @@ class DeltaChannel(Generic[Value], BaseChannel[Any, Any, Any]):
             self.reducer, self.typ, snapshot_frequency=self.snapshot_frequency
         )
         new.key = self.key
-        if checkpoint is MISSING:
+        if checkpoint is MISSING or checkpoint is None:
             new.value = self.typ()
         elif isinstance(checkpoint, _DeltaSnapshot):
             new.value = checkpoint.value
@@ -154,6 +166,19 @@ class DeltaChannel(Generic[Value], BaseChannel[Any, Any, Any]):
                 base = _copy.copy(ow_value) if ow_value is not None else self.typ()
                 start = i + 1
         remaining = values[start:]
+        if self._idx is not None:
+            if not remaining:
+                self.value = base
+                self._idx.invalidate()
+                return
+            try:
+                result, index, obj_ids = self._indexed_reducer(base, remaining, None)
+            except Exception:
+                self._idx.invalidate()
+                raise
+            self.value = result
+            self._idx.store(result, index, obj_ids)
+            return
         self.value = self.reducer(base, remaining) if remaining else base
 
     def update(self, values: Sequence[Any]) -> bool:
@@ -177,9 +202,22 @@ class DeltaChannel(Generic[Value], BaseChannel[Any, Any, Any]):
                 if overwrite_value is not None
                 else self.typ()
             )
+            if self._idx is not None:
+                self._idx.invalidate()
             return True
         base = self.typ() if self.value is MISSING else self.value
-        self.value = self.reducer(base, list(values))
+        if self._idx is not None:
+            try:
+                result, new_index, new_obj_ids = self._indexed_reducer(
+                    base, values, self._idx.take_working(base)
+                )
+            except Exception:
+                self._idx.invalidate()
+                raise
+            self.value = result
+            self._idx.store(result, new_index, new_obj_ids)
+        else:
+            self.value = self.reducer(base, list(values))
         return True
 
     def get(self) -> Any:

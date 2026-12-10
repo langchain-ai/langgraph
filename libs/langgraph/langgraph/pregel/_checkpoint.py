@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from inspect import signature
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import (
@@ -37,6 +37,26 @@ from langgraph.channels.binop import BinaryOperatorAggregate, _get_overwrite
 from langgraph.channels.delta import DeltaChannel
 from langgraph.managed.base import ManagedValueMapping, ManagedValueSpec
 
+if TYPE_CHECKING:
+    from langgraph.checkpoint.serde.types import (
+        _Transcript,
+        _TranscriptRef,
+        _TranscriptWrite,
+    )
+
+    from langgraph.channels.transcript import TranscriptChannel
+else:
+    try:
+        from langgraph.checkpoint.serde.types import _TranscriptRef, _TranscriptWrite
+    except ImportError:
+        # The `langgraph-checkpoint>=4.3.0` floor predates transcript storage.
+        # No checkpoint such a release stores holds a transcript, so these
+        # match nothing.
+        class _TranscriptRef: ...
+
+        class _TranscriptWrite: ...
+
+
 LATEST_VERSION = 4
 
 GetNextVersion = Callable[[Any, None], Any]
@@ -46,7 +66,7 @@ def empty_checkpoint() -> Checkpoint:
     return Checkpoint(
         v=LATEST_VERSION,
         id=str(uuid6(clock_seq=-2)),
-        ts=datetime.now(timezone.utc).isoformat(),
+        ts=datetime.now(UTC).isoformat(),
         channel_values={},
         channel_versions={},
         versions_seen={},
@@ -290,7 +310,7 @@ def create_checkpoint(
     saver stored. A snapshotted channel whose version has not moved since
     then is bumped.
     """
-    ts = datetime.now(timezone.utc).isoformat()
+    ts = datetime.now(UTC).isoformat()
     channels_to_snapshot = channels_to_snapshot or set()
     bumped: dict[str, tuple[Any, Any]] = {}
     if channels is None:
@@ -455,6 +475,32 @@ def _require_saver_for_history(
         )
 
 
+def _transcript_refs(
+    specs: Mapping[str, BaseChannel], checkpoint: Checkpoint
+) -> dict[str, _TranscriptRef]:
+    return {
+        k: v
+        for k in specs
+        if isinstance(v := checkpoint["channel_values"].get(k), _TranscriptRef)
+    }
+
+
+def mark_transcripts_put(
+    channels: Mapping[str, BaseChannel], checkpoint: Checkpoint
+) -> None:
+    """Tell the channels that wrote a transcript into `checkpoint` that it was
+    handed to the saver's `put`.
+
+    Call it before the channels change again, without waiting for `put` to
+    return: the next checkpoint's parent is this one either way.
+    """
+    for k, v in checkpoint["channel_values"].items():
+        if isinstance(v, _TranscriptWrite):
+            cast("TranscriptChannel", channels[k]).after_put(
+                _TranscriptRef(v.transcript_id, v.head)
+            )
+
+
 def channels_from_checkpoint(
     specs: Mapping[str, BaseChannel | ManagedValueSpec],
     checkpoint: Checkpoint,
@@ -471,6 +517,9 @@ def channels_from_checkpoint(
     (`_DeltaSnapshot` blob or pre-migration plain value) and accumulate
     the writes between it and the target. All delta channels needing
     replay are batched into a single saver call.
+
+    A channel whose value is a transcript pointer restores from what
+    `saver.get_transcript` reads for it instead.
     """
     channel_specs: dict[str, BaseChannel] = {}
     managed_specs: dict[str, ManagedValueSpec] = {}
@@ -487,12 +536,18 @@ def channels_from_checkpoint(
         histories = saver.get_delta_channel_history(
             config=config, channels=delta_channels
         )
+    transcripts: dict[str, _Transcript] = {}
+    if saver is not None and config is not None:
+        for k, ref in _transcript_refs(channel_specs, checkpoint).items():
+            transcripts[k] = saver.get_transcript(config=config, ref=ref)
 
     channels: dict[str, BaseChannel] = {}
     for k, spec in channel_specs.items():
         ch: BaseChannel
         if k in histories:
             ch = _replay(spec, histories[k])
+        elif k in transcripts:
+            ch = spec.from_checkpoint(transcripts[k])
         else:
             ch = spec.from_checkpoint(checkpoint["channel_values"].get(k, MISSING))
         channels[k] = ch
@@ -522,12 +577,18 @@ async def achannels_from_checkpoint(
         histories = await saver.aget_delta_channel_history(
             config=config, channels=delta_channels
         )
+    transcripts: dict[str, _Transcript] = {}
+    if saver is not None and config is not None:
+        for k, ref in _transcript_refs(channel_specs, checkpoint).items():
+            transcripts[k] = await saver.aget_transcript(config=config, ref=ref)
 
     channels: dict[str, BaseChannel] = {}
     for k, spec in channel_specs.items():
         ch: BaseChannel
         if k in histories:
             ch = _replay(spec, histories[k])
+        elif k in transcripts:
+            ch = spec.from_checkpoint(transcripts[k])
         else:
             ch = spec.from_checkpoint(checkpoint["channel_values"].get(k, MISSING))
         channels[k] = ch

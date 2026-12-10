@@ -5,13 +5,6 @@ on:
     secrets:
       LANGSMITH_API_KEY:
         required: false
-      DOCKERHUB_USERNAME:
-        required: false
-      DOCKERHUB_RO_TOKEN:
-        required: false
-
-permissions:
-  contents: read
 
 jobs:
   build:
@@ -32,12 +25,8 @@ jobs:
           cache-suffix: sdk-py-integration
           working-directory: libs/sdk-py
 
-      - name: Login to Docker Hub
-        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4
-        if: ${{ !github.event.pull_request.head.repo.fork }}
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_RO_TOKEN }}
+      - name: Log in to Docker Hub
+        uses: ./.github/actions/dockerhub-login
 
       - name: Install dependencies
         shell: bash

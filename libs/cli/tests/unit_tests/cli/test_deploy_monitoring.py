@@ -1,5 +1,5 @@
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import httpx
 import pytest
@@ -38,7 +38,7 @@ def test_metrics(monkeypatch, bounds, mode, deployment_metrics_response):
     class FrozenDatetime(datetime):
         @classmethod
         def now(cls, tz=None):
-            return cls(2026, 10, 28, 23, 2, 33, tzinfo=timezone.utc)
+            return cls(2026, 10, 28, 23, 2, 33, tzinfo=UTC)
 
     monkeypatch.setattr(deploy_module, "datetime", FrozenDatetime)
     explicit = {

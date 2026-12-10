@@ -3,13 +3,13 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import defaultdict
-from collections.abc import AsyncIterator, Callable, Iterable, Sequence
+from collections.abc import AsyncGenerator, Callable, Iterable, Sequence
 from contextlib import asynccontextmanager
 from types import TracebackType
 from typing import Any, cast
 
 import aiosqlite
-import orjson
+import meteorjson as orjson
 import sqlite_vec  # type: ignore[import-untyped]
 from langgraph.store.base import (
     GetOp,
@@ -128,7 +128,7 @@ class AsyncSqliteStore(AsyncBatchedBaseStore, BaseSqliteStore):
         *,
         index: SqliteIndexConfig | None = None,
         ttl: TTLConfig | None = None,
-    ) -> AsyncIterator[AsyncSqliteStore]:
+    ) -> AsyncGenerator[AsyncSqliteStore, None]:
         """Create a new AsyncSqliteStore instance from a connection string.
 
         Args:
@@ -223,7 +223,7 @@ class AsyncSqliteStore(AsyncBatchedBaseStore, BaseSqliteStore):
     @asynccontextmanager
     async def _cursor(
         self, *, transaction: bool = True
-    ) -> AsyncIterator[aiosqlite.Cursor]:
+    ) -> AsyncGenerator[aiosqlite.Cursor, None]:
         """Get a cursor for the SQLite database.
 
         Args:
@@ -291,7 +291,7 @@ class AsyncSqliteStore(AsyncBatchedBaseStore, BaseSqliteStore):
                             timeout=interval * 60,
                         )
                         break
-                    except asyncio.TimeoutError:
+                    except TimeoutError:
                         pass
 
                     expired_items = await self.sweep_ttl()
@@ -328,7 +328,7 @@ class AsyncSqliteStore(AsyncBatchedBaseStore, BaseSqliteStore):
             try:
                 await asyncio.wait_for(self._ttl_sweeper_task, timeout=timeout)
                 success = True
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 success = False
         else:
             await self._ttl_sweeper_task

@@ -4,16 +4,16 @@ build-backend = "hatchling.build"
 
 [project]
 name = "langgraph-checkpoint-postgres"
-version = "3.2.0"
+version = "3.3.0"
 description = "Library with a Postgres implementation of LangGraph checkpoint saver."
 authors = []
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 readme = "README.md"
 license = "MIT"
 license-files = ['LICENSE']
 dependencies = [
   "langgraph-checkpoint>=4.3.0,<5.0.0",
-  "orjson>=3.11.5",
+  "meteorjson>=3.13.0",
   "psycopg>=3.2.0",
   "psycopg-pool>=3.2.0",
 ]
@@ -71,7 +71,7 @@ lint.select = [
   "UP", # pyupgrade
 ]
 lint.ignore = ["E501", "B008"]
-target-version = "py310"
+target-version = "py311"
 
 [tool.ty.rules]
 invalid-argument-type = "ignore"
