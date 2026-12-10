@@ -31,8 +31,10 @@ class TranscriptChannel(BaseChannel[list, Any, Any]):
 
     !!! warning "Beta"
 
-        `TranscriptChannel` is in beta. It needs a checkpointer that implements
-        `get_transcript`, and its API may change in future releases.
+        `TranscriptChannel` is in beta and its API may change in future
+        releases. It needs a checkpointer that implements `get_transcript`, and
+        graphs cannot use it with one yet: they do not restore it through
+        `get_transcript` or call its `after_put`.
 
     Nodes see the same list as with `add_messages`: updates go through the
     `add_messages` reducer, and `Overwrite` replaces the list. The checkpoint
