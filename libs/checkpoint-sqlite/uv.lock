@@ -359,7 +359,7 @@ test = [
 requires-dist = [
     { name = "aiosqlite", specifier = ">=0.20" },
     { name = "langgraph-checkpoint", editable = "../checkpoint" },
-    { name = "meteorjson", specifier = "==3.13.0" },
+    { name = "meteorjson", specifier = ">=3.13.0" },
     { name = "sqlite-vec", specifier = ">=0.1.6" },
 ]
 

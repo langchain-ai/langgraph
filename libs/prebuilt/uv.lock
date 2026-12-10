@@ -331,7 +331,7 @@ dev = [
     { name = "langgraph-cli", extras = ["inmem"], marker = "python_full_version < '3.14'", editable = "../cli" },
     { name = "langgraph-prebuilt", editable = "." },
     { name = "langgraph-sdk", editable = "../sdk-py" },
-    { name = "meteorjson", specifier = "==3.13.0" },
+    { name = "meteorjson", specifier = ">=3.13.0" },
     { name = "psycopg", extras = ["binary"] },
     { name = "py-spy" },
     { name = "pycryptodome" },
@@ -365,7 +365,7 @@ test = [
     { name = "langgraph-cli", extras = ["inmem"], marker = "python_full_version < '3.14'", editable = "../cli" },
     { name = "langgraph-prebuilt", editable = "." },
     { name = "langgraph-sdk", editable = "../sdk-py" },
-    { name = "meteorjson", specifier = "==3.13.0" },
+    { name = "meteorjson", specifier = ">=3.13.0" },
     { name = "psycopg", extras = ["binary"] },
     { name = "py-spy" },
     { name = "pycryptodome" },
@@ -494,7 +494,7 @@ dependencies = [
 requires-dist = [
     { name = "aiosqlite", specifier = ">=0.20" },
     { name = "langgraph-checkpoint", editable = "../checkpoint" },
-    { name = "meteorjson", specifier = "==3.13.0" },
+    { name = "meteorjson", specifier = ">=3.13.0" },
     { name = "sqlite-vec", specifier = ">=0.1.6" },
 ]
 
@@ -629,7 +629,7 @@ requires-dist = [
     { name = "httpx", specifier = ">=0.25.2" },
     { name = "langchain-core", specifier = ">=1.4.0,<2" },
     { name = "langchain-protocol", specifier = ">=0.0.15" },
-    { name = "meteorjson", specifier = "==3.13.0" },
+    { name = "meteorjson", specifier = ">=3.13.0" },
     { name = "websockets", specifier = ">=14" },
 ]
 
