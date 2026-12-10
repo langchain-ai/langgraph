@@ -789,6 +789,10 @@ class StateGraph(Generic[StateT, ContextT, InputT, OutputT]):
                 raise ValueError(
                     "Node name must be provided if action is not a function"
                 )
+        if isinstance(node, str) and action is None:
+            raise ValueError(
+                f"Node `{node}` was added without an action; pass the callable as the second argument, e.g. add_node({node!r}, my_fn)."
+            )
         if self.compiled:
             logger.warning(
                 "Adding a node to a graph that has already been compiled. This will "
@@ -801,8 +805,6 @@ class StateGraph(Generic[StateT, ContextT, InputT, OutputT]):
                 raise ValueError(
                     "Node name must be provided if action is not a function"
                 )
-        if action is None:
-            raise RuntimeError
         if node in self.nodes:
             raise ValueError(f"Node `{node}` already present.")
         if node == END or node == START:
