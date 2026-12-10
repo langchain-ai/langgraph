@@ -226,6 +226,11 @@ class PregelLoop:
         | None
     )
 
+    # The error of the first checkpoint save that failed. Each save waits for
+    # the one before it and fails with its error, so no later save can succeed,
+    # and `tick` raises it instead of running another step.
+    _put_checkpoint_error: BaseException | None = None
+
     _migrate_checkpoint: Callable[[Checkpoint], None] | None
     submit: Submit
     channels: Mapping[str, BaseChannel]
@@ -677,6 +682,8 @@ class PregelLoop:
         Returns:
             True if more iterations are needed.
         """
+        if self._put_checkpoint_error is not None:
+            raise self._put_checkpoint_error
 
         # check if iteration limit is reached
         if self.step > self.stop:
@@ -1444,6 +1451,9 @@ class PregelLoop:
                 self.checkpoint_metadata,
                 new_versions,
             )
+            self._put_checkpoint_fut.add_done_callback(
+                self._record_put_checkpoint_error
+            )
             self.checkpoint_config = {
                 **self.checkpoint_config,
                 CONF: {
@@ -1454,6 +1464,12 @@ class PregelLoop:
         if not exiting:
             # increment step
             self.step += 1
+
+    def _record_put_checkpoint_error(
+        self, fut: concurrent.futures.Future | asyncio.Future
+    ) -> None:
+        if self._put_checkpoint_error is None and not fut.cancelled():
+            self._put_checkpoint_error = fut.exception()
 
     def _put_exit_delta_writes(self) -> None:
         """Stage stub + accumulated delta writes so final_checkpoint's put

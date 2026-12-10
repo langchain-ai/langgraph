@@ -86,8 +86,9 @@ class TranscriptChannel(BaseChannel[list, Any, Any]):
 
     - `"sync"`: before it starts another step, since the run waits for each
       save first.
-    - `"async"`: when the run ends. Its later steps still run, and none of its
-      later checkpoints are saved.
+    - `"async"`: before it starts another step once the failed save is known.
+      Saves run in the background while later steps run, so a step that starts
+      before then still runs, though none of its checkpoints are saved.
     - `"exit"`: when the run ends, after all its work is done, since that is the
       run's only save.
 
