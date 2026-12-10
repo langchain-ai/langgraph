@@ -2,7 +2,7 @@ import operator
 from collections.abc import Sequence
 from typing import Annotated, NotRequired
 
-import orjson
+import meteorjson as orjson
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage
 from langgraph.checkpoint.memory import InMemorySaver

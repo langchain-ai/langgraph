@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import cast
 
 import httpx
-import orjson
+import meteorjson as orjson
 import pytest
 
 from langgraph_sdk.errors import (

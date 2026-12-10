@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import httpx
-import orjson
+import meteorjson as orjson
 
 
 @dataclass
