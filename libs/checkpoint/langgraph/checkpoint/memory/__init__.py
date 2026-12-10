@@ -391,7 +391,9 @@ class InMemorySaver(
                 f"transcript {ref.transcript_id}: {len(entries)} entries through head {ref.head}"
             )
         return _Transcript(
-            sorted(entries, key=lambda e: e.seq), any(seq > ref.head for seq in own)
+            ref.transcript_id,
+            sorted(entries, key=lambda e: e.seq),
+            any(seq > ref.head for seq in own),
         )
 
     async def aget_transcript(

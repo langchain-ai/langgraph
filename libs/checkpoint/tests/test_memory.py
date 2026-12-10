@@ -23,6 +23,7 @@ from langgraph.checkpoint.serde.jsonplus import (
     _warned_unregistered_types,
 )
 from langgraph.checkpoint.serde.types import (
+    _Transcript,
     _TranscriptEntry,
     _TranscriptRef,
     _TranscriptWrite,
@@ -769,7 +770,7 @@ def test_transcript_failed_put_stores_no_entries() -> None:
     with pytest.raises(TypeError):
         saver.put(config, checkpoint, {}, {"messages": 1, "other": 1})
     read = saver.get_transcript(config=config, ref=_TranscriptRef("T", 0))
-    assert read == ([], False)
+    assert read == _Transcript("T", [], False)
 
 
 def test_transcript_bare_ref_is_checked() -> None:
