@@ -25,6 +25,7 @@ from langgraph._internal._config import (
 from langgraph._internal._constants import (
     CONF,
     CONFIG_KEY_CHECKPOINT_ID,
+    CONFIG_KEY_THREAD_ID,
     NS_END,
     NS_SEP,
     NULL_TASK_ID,
@@ -38,6 +39,7 @@ from langgraph.channels.delta import DeltaChannel
 from langgraph.managed.base import ManagedValueMapping, ManagedValueSpec
 
 if TYPE_CHECKING:
+    from langgraph.checkpoint.base import TranscriptConflictError
     from langgraph.checkpoint.serde.types import (
         _Transcript,
         _TranscriptRef,
@@ -47,11 +49,14 @@ if TYPE_CHECKING:
     from langgraph.channels.transcript import TranscriptChannel
 else:
     try:
+        from langgraph.checkpoint.base import TranscriptConflictError
         from langgraph.checkpoint.serde.types import _TranscriptRef, _TranscriptWrite
     except ImportError:
         # The `langgraph-checkpoint>=4.3.0` floor predates transcript storage.
-        # No checkpoint such a release stores holds a transcript, so these
-        # match nothing.
+        # No checkpoint such a release stores holds a transcript, and no saver
+        # of it raises a conflict, so these match nothing.
+        class TranscriptConflictError(Exception): ...
+
         class _TranscriptRef: ...
 
         class _TranscriptWrite: ...
@@ -499,6 +504,26 @@ def mark_transcripts_put(
             cast("TranscriptChannel", channels[k]).after_put(
                 _TranscriptRef(v.transcript_id, v.head)
             )
+
+
+def transcript_conflict(
+    config: RunnableConfig, checkpoint: Checkpoint
+) -> TranscriptConflictError:
+    """The error for a `put` of `checkpoint` that the saver rejected because
+    another run appended to the same transcript since this run loaded it.
+    """
+    names = [
+        repr(k)
+        for k, v in checkpoint["channel_values"].items()
+        if isinstance(v, _TranscriptWrite) and v.entries
+    ]
+    channels = f"channel{'s' if len(names) > 1 else ''} {', '.join(names)}"
+    thread_id = config[CONF].get(CONFIG_KEY_THREAD_ID)
+    return TranscriptConflictError(
+        f"Another run wrote to thread {thread_id!r} after this run loaded it, so "
+        f"this run's checkpoint, which appends to {channels}, was not saved. Run "
+        "one run per thread at a time."
+    )
 
 
 def channels_from_checkpoint(

@@ -77,6 +77,35 @@ class TranscriptChannel(BaseChannel[list, Any, Any]):
     A thread whose checkpoint holds a plain list, or a `DeltaChannel` snapshot,
     keeps behaving like `add_messages` for its whole life and never writes a
     transcript.
+
+    Run one run per thread at a time. Two runs that each load the latest
+    messages of one transcript, such as two runs from the same checkpoint, and
+    both append to them write the same entries, so the run that saves second
+    fails with `TranscriptConflictError` and that checkpoint is not saved. When
+    the losing run fails depends on `durability`:
+
+    - `"sync"`: before it starts another step, since the run waits for each
+      save first.
+    - `"async"`: when the run ends. Its later steps still run, and none of its
+      later checkpoints are saved.
+    - `"exit"`: when the run ends, after all its work is done, since that is the
+      run's only save.
+
+    The thread keeps the winning run's messages, unless the losing run saved a
+    checkpoint after the winning run's last, from a step that appended nothing,
+    which only `"sync"` and `"async"` can do. That checkpoint then stays the
+    thread's latest, and the winning run's appends are only in the history. The
+    losing run's step after it, whose save failed, stays pending on it:
+    `get_state` shows that step's messages, and the next run with new input
+    drops them.
+
+    A `RetryPolicy` never retries the conflict.
+
+    Only appends conflict. Overlapping runs that fork, by starting from a
+    checkpoint whose transcript has grown since, editing or removing a saved
+    message, or starting before the thread holds a transcript, each write their
+    own transcript and do not fail. As with `add_messages`, where no overlap
+    fails, the thread's latest checkpoint then holds one run's messages.
     """
 
     __slots__ = (

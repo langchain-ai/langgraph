@@ -100,6 +100,7 @@ from langgraph.pregel._algo import (
     task_path_str,
 )
 from langgraph.pregel._checkpoint import (
+    TranscriptConflictError,
     achannels_from_checkpoint,
     acheckpoint_superseded,
     channels_from_checkpoint,
@@ -113,6 +114,7 @@ from langgraph.pregel._checkpoint import (
     exit_delta_task_id,
     mark_transcripts_put,
     put_writes_accepts_task_path,
+    transcript_conflict,
 )
 from langgraph.pregel._executor import (
     AsyncBackgroundExecutor,
@@ -1793,9 +1795,12 @@ class SyncPregelLoop(PregelLoop, AbstractContextManager):
             fut.result()
         if prev is not None:
             prev.result()
-        cast(BaseCheckpointSaver, self.checkpointer).put(
-            config, checkpoint, metadata, new_versions
-        )
+        try:
+            cast(BaseCheckpointSaver, self.checkpointer).put(
+                config, checkpoint, metadata, new_versions
+            )
+        except TranscriptConflictError as e:
+            raise transcript_conflict(config, checkpoint) from e
 
     def match_cached_writes(self) -> Sequence[PregelExecutableTask]:
         if self.cache is None:
@@ -2050,9 +2055,12 @@ class AsyncPregelLoop(PregelLoop, AbstractAsyncContextManager):
             await asyncio.gather(*delta_write_futs)
         if prev is not None:
             await prev
-        await cast(BaseCheckpointSaver, self.checkpointer).aput(
-            config, checkpoint, metadata, new_versions
-        )
+        try:
+            await cast(BaseCheckpointSaver, self.checkpointer).aput(
+                config, checkpoint, metadata, new_versions
+            )
+        except TranscriptConflictError as e:
+            raise transcript_conflict(config, checkpoint) from e
 
     async def amatch_cached_writes(self) -> Sequence[PregelExecutableTask]:
         if self.cache is None:
