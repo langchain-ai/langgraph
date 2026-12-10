@@ -559,7 +559,7 @@ def test_v3_streaming_sync_surface_smoke():
                 barrier.wait(timeout=10)
                 return real_reconcile(candidate_filter)
 
-            controller.reconcile_stream = _gated_reconcile  # ty: ignore[invalid-assignment]
+            controller.reconcile_stream = _gated_reconcile
 
             results: dict[str, object] = {}
             errors: list[BaseException] = []
@@ -601,7 +601,7 @@ def test_v3_streaming_sync_surface_smoke():
             for w in workers:
                 w.join(timeout=10)
                 assert not w.is_alive(), "smoke worker thread hung"
-            controller.reconcile_stream = real_reconcile  # ty: ignore[invalid-assignment]
+            controller.reconcile_stream = real_reconcile
             assert not errors, errors
             final = thread.output
 

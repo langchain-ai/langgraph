@@ -422,7 +422,7 @@ async def test_aexit_preserves_original_exception_if_close_raises():
         async def failing_close():
             raise RuntimeError("close failed")
 
-        thread.close = failing_close  # ty:ignore[invalid-assignment]
+        thread.close = failing_close
 
         with pytest.raises(ValueError, match="original"):
             async with thread:
