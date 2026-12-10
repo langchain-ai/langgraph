@@ -12,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import httpx
-import orjson
+import meteorjson as orjson
 import pytest
 
 import langgraph_sdk.stream.sync_controller as _ctrl_mod

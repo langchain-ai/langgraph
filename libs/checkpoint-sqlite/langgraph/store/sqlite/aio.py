@@ -9,7 +9,7 @@ from types import TracebackType
 from typing import Any, cast
 
 import aiosqlite
-import orjson
+import meteorjson as orjson
 import sqlite_vec  # type: ignore[import-untyped]
 from langgraph.store.base import (
     GetOp,

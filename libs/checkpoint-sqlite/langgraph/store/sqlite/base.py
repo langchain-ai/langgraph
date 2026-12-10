@@ -11,7 +11,7 @@ from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from typing import Any, Literal, NamedTuple, cast
 
-import orjson
+import meteorjson as orjson
 import sqlite_vec  # type: ignore[import-untyped]
 from langgraph.store.base import (
     BaseStore,

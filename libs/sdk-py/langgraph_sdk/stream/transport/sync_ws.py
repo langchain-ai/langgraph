@@ -7,7 +7,7 @@ from collections.abc import Callable, Iterator, Mapping
 from typing import Any, cast
 
 import httpx
-import orjson
+import meteorjson as orjson
 from langchain_protocol import Event
 from websockets.sync.client import connect as websocket_connect
 

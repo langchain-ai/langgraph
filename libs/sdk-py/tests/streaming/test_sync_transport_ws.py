@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 import httpx
-import orjson
+import meteorjson as orjson
 import pytest
 
 from langgraph_sdk.stream.sync_controller import SyncStreamController

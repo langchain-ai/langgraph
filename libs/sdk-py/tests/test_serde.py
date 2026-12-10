@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 from typing import Any
 
-import orjson
+import meteorjson as orjson
 import pytest
 from pydantic import BaseModel
 

@@ -58,6 +58,7 @@ test = [
     "langgraph-checkpoint-sqlite",
     "langgraph-checkpoint-postgres",
     "langgraph-sdk",
+    "meteorjson==3.13.0",
     "psycopg[binary]",
     "uvloop==0.23.0",
     "pyperf",
