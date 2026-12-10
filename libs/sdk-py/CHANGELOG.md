@@ -2,6 +2,11 @@
 
 ## 0.4.15
 
+### Removed
+
+- **Python 3.10 support**: langgraph-sdk now requires Python 3.11 or newer.
+  pip keeps Python 3.10 environments on 0.4.14.
+
 ### Added
 
 - **`GapStreamPart`** — the `gap` event in `"v2"` streams is now part of
