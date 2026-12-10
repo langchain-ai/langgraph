@@ -17,8 +17,11 @@ from langchain_core.language_models.chat_model_stream import (
 from langchain_core.messages import (
     AIMessage,
     AIMessageChunk,
+    ChatMessage,
+    ChatMessageChunk,
     HumanMessage,
     RemoveMessage,
+    SystemMessage,
     ToolMessage,
 )
 from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, LLMResult
@@ -327,7 +330,11 @@ class TestWholeMessageFallback:
         "message",
         [
             HumanMessage(content="summary", id="human-msg-1"),
+            SystemMessage(content="notice", id="system-msg-1"),
             RemoveMessage(id="removed-msg-1"),
+            ChatMessage(content="summary", role="user", id="chat-user-1"),
+            ChatMessage(content="notice", role="system", id="chat-system-1"),
+            ChatMessageChunk(content="partial", role="assistant", id="chunk-1"),
         ],
     )
     def test_whole_non_ai_message_is_ignored(self, message: Any) -> None:
@@ -345,6 +352,27 @@ class TestWholeMessageFallback:
         )
         log.close()
         assert _unstamped(log._items) == []
+
+    def test_whole_assistant_chat_message_is_projected(self) -> None:
+        t, log = _make_sync_transformer()
+        t.process(
+            {
+                "type": "event",
+                "method": "messages",
+                "params": {
+                    "namespace": [],
+                    "timestamp": TS,
+                    "data": (
+                        ChatMessage(content="hello", role="assistant", id="chat-1"),
+                        {"langgraph_node": "answer"},
+                    ),
+                },
+            }
+        )
+        log.close()
+        (stream,) = _unstamped(log._items)
+        assert stream.node == "answer"
+        assert stream.output.text == "hello"
 
     def test_whole_message_has_full_lifecycle(self) -> None:
         t, log = _make_sync_transformer()
