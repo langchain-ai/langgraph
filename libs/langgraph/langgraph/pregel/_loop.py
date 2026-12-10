@@ -111,6 +111,7 @@ from langgraph.pregel._checkpoint import (
     empty_checkpoint,
     exit_delta_late_task_id,
     exit_delta_task_id,
+    mark_transcripts_put,
     put_writes_accepts_task_path,
 )
 from langgraph.pregel._executor import (
@@ -1423,6 +1424,7 @@ class PregelLoop:
                 self.checkpoint_previous_versions, channel_versions
             )
             self.checkpoint_previous_versions = channel_versions
+            mark_transcripts_put(self.channels, self.checkpoint)
 
             # Take this checkpoint's writes now: saves run in the background
             # and can start out of order, so a save that took them itself
