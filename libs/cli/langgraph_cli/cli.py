@@ -339,7 +339,7 @@ def _studio_link(
     is_flag=True,
     help="Wait for services to start before returning. Implies --detach",
 )
-@cli.command(help="🚀 Launch Agent Server.")
+@cli.command(help="[Deprecated] 🚀 Launch Agent Server.")
 @log_command
 def up(
     config: pathlib.Path,
@@ -359,6 +359,19 @@ def up(
     image: str | None,
     base_image: str | None,
 ):
+    click.secho(
+        "Warning: `langgraph up` is deprecated and will be removed in a future release. "
+        "For local development, use `langgraph dev` with langgraph-api 0.19.0 or later. "
+        "To run in production, build an image with `langgraph build` and deploy it via "
+        "LangSmith or as a standalone Agent Server.",
+        err=True,
+        fg="yellow",
+    )
+    click.secho(
+        "Starting January 4, 2027, `langgraph up` usage is billed as a self-hosted standalone Agent Server.",
+        err=True,
+        fg="yellow",
+    )
     studio_link = _studio_link(
         port=port,
         studio_url=studio_url,
