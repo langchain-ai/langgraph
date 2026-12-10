@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.16
+
+### Security
+
+- Replace `orjson` with `meteorjson` for JSON handling.
+
 ## 0.4.15
 
 ### Removed
