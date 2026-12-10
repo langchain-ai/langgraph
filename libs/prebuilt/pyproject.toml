@@ -83,16 +83,17 @@ lint.per-file-ignores = { "langgraph/**" = ["PLC0415"] }
 target-version = "py311"
 
 [tool.ty.rules]
-call-non-callable = "ignore"
+not-callable = "ignore"
 deprecated = "ignore"
 invalid-argument-type = "ignore"
 invalid-assignment = "ignore"
 invalid-await = "ignore"
-invalid-return-type = "ignore"
+invalid-explicit-return = "ignore"
 no-matching-overload = "ignore"
 unused-type-ignore-comment = "ignore"
-unresolved-attribute = "ignore"
-unresolved-import = "ignore"
+missing-attribute = "ignore"
+missing-union-attribute = "ignore"
+import-not-found = "ignore"
 unsupported-operator = "ignore"
 
 [tool.pytest-watcher]
