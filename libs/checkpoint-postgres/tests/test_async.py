@@ -448,3 +448,14 @@ async def test_base_saver_serializes_concurrent_calls(test_data) -> None:
             *(saver.aput_writes(config, [("x", i)], str(uuid4())) for i in range(20)),
             *(saver.aget_tuple(config) for _ in range(20)),
         )
+
+
+@pytest.mark.parametrize("saver_cls", [AsyncPostgresSaver, AsyncShallowPostgresSaver])
+async def test_sync_put_and_put_writes_raise_in_event_loop(saver_cls) -> None:
+    # The guard fires before any database access, so a dummy connection is enough.
+    saver = saver_cls(object())  # type: ignore[arg-type]
+    config = {"configurable": {"thread_id": "t1", "checkpoint_ns": ""}}
+    with pytest.raises(asyncio.InvalidStateError):
+        saver.put(config, empty_checkpoint(), {}, {})
+    with pytest.raises(asyncio.InvalidStateError):
+        saver.put_writes(config, [("x", 1)], "task-1")
