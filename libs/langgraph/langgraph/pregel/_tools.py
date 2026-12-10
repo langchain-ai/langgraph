@@ -81,8 +81,12 @@ class StreamToolCallHandler(BaseCallbackHandler, _StreamingCallbackHandler):
         # run_id → (namespace, tool_call_id, ContextVar token)
         # `on_tool_end` does not receive `tool_call_id` in kwargs, so
         # we correlate by `run_id` which is present on every callback.
+        # A `None` namespace marks a suppressed call: it emits nothing,
+        # but its token still has to be reset on end/error so the
+        # enclosing call's writer is restored.
         self._run_to_call: dict[
-            UUID, tuple[tuple[str, ...], str, Token[ToolCallWriter | None]]
+            UUID,
+            tuple[tuple[str, ...] | None, str | None, Token[ToolCallWriter | None]],
         ] = {}
 
     def _ns_for_emit(
@@ -127,6 +131,10 @@ class StreamToolCallHandler(BaseCallbackHandler, _StreamingCallbackHandler):
     ) -> None:
         ns = self._ns_for_emit(metadata, tags)
         if ns is None:
+            # Mask any enclosing call's writer: without this, a
+            # suppressed nested tool would emit its deltas under the
+            # outer call's `tool_call_id` instead of dropping them.
+            self._run_to_call[run_id] = (None, None, _tool_call_writer.set(None))
             return
         tool_call_id = cast("str | None", kwargs.get("tool_call_id")) or str(run_id)
         tool_name = (
@@ -166,6 +174,8 @@ class StreamToolCallHandler(BaseCallbackHandler, _StreamingCallbackHandler):
             return
         ns, tool_call_id, token = info
         self._reset_writer(token)
+        if ns is None:
+            return
         self.stream(
             (
                 ns,
@@ -184,6 +194,8 @@ class StreamToolCallHandler(BaseCallbackHandler, _StreamingCallbackHandler):
             return
         ns, tool_call_id, token = info
         self._reset_writer(token)
+        if ns is None:
+            return
         # An interrupted or drained tool is paused, not failed: it runs again
         # on resume and reports its start and end then.
         if isinstance(error, (GraphInterrupt, GraphDrained)):

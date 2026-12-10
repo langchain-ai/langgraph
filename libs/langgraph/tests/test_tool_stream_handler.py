@@ -514,3 +514,127 @@ class TestSubgraphNamespacePropagation:
         for ns, _ in events:
             assert ns  # non-empty
             assert ns[0].startswith("sub:")
+
+
+def _nested_agent_graph(inner_tool):
+    """Outer tool runs a compiled sub-agent whose tool emits deltas."""
+    inner_agent = _build_graph(
+        _caller_sync("inner", {"x": 7}, "inner_call"), [inner_tool]
+    )
+
+    @tool
+    def outer(q: str, runtime: ToolRuntime) -> str:
+        """runs a sub-agent"""
+        runtime.emit_output_delta("outer-start")
+        inner_agent.invoke({"messages": []})
+        runtime.emit_output_delta("outer-end")
+        return "outer"
+
+    return _build_graph(_caller_sync("outer", {"q": "go"}, "outer_call"), [outer])
+
+
+def _deltas(events) -> list[tuple[str, Any]]:
+    return [
+        (p["tool_call_id"], p["delta"])
+        for _, p in events
+        if p["event"] == "tool-output-delta"
+    ]
+
+
+class TestSuppressedNestedTool:
+    def test_nested_delta_dropped_without_subgraphs(self) -> None:
+        @tool
+        def inner(x: int, runtime: ToolRuntime) -> str:
+            """inner tool"""
+            runtime.emit_output_delta(f"inner-{x}")
+            return "inner"
+
+        graph = _nested_agent_graph(inner)
+        events = [
+            ((), payload)
+            for payload in graph.stream(
+                {"messages": []}, stream_mode="tools", subgraphs=False
+            )
+        ]
+        assert _deltas(events) == [
+            ("outer_call", "outer-start"),
+            ("outer_call", "outer-end"),
+        ]
+
+    def test_nested_delta_attributed_with_subgraphs(self) -> None:
+        @tool
+        def inner(x: int, runtime: ToolRuntime) -> str:
+            """inner tool"""
+            runtime.emit_output_delta(f"inner-{x}")
+            return "inner"
+
+        graph = _nested_agent_graph(inner)
+        events = _tool_events(
+            graph.stream({"messages": []}, stream_mode=["tools"], subgraphs=True)
+        )
+        assert ("inner_call", "inner-7") in _deltas(events)
+
+    def test_outer_writer_restored_after_nested_error(self) -> None:
+        @tool
+        def inner(x: int, runtime: ToolRuntime) -> str:
+            """inner tool"""
+            runtime.emit_output_delta(f"inner-{x}")
+            raise ValueError("inner boom")
+
+        inner_agent = _build_graph(
+            _caller_sync("inner", {"x": 7}, "inner_call"), [inner]
+        )
+
+        @tool
+        def outer(q: str, runtime: ToolRuntime) -> str:
+            """runs a sub-agent"""
+            runtime.emit_output_delta("outer-start")
+            with contextlib.suppress(ValueError):
+                inner_agent.invoke({"messages": []})
+            runtime.emit_output_delta("outer-end")
+            return "outer"
+
+        graph = _build_graph(_caller_sync("outer", {"q": "go"}, "outer_call"), [outer])
+        events = [
+            ((), payload)
+            for payload in graph.stream(
+                {"messages": []}, stream_mode="tools", subgraphs=False
+            )
+        ]
+        assert _deltas(events) == [
+            ("outer_call", "outer-start"),
+            ("outer_call", "outer-end"),
+        ]
+
+    @pytest.mark.anyio
+    async def test_nested_delta_dropped_without_subgraphs_async(self) -> None:
+        @tool
+        async def inner(x: int, runtime: ToolRuntime) -> str:
+            """inner tool"""
+            runtime.emit_output_delta(f"inner-{x}")
+            return "inner"
+
+        # The async inner tool needs an async caller inside the sub-agent.
+        inner_agent = _build_graph(
+            _caller_async("inner", {"x": 7}, "inner_call"), [inner]
+        )
+
+        @tool
+        async def outer(q: str, runtime: ToolRuntime) -> str:
+            """runs a sub-agent"""
+            runtime.emit_output_delta("outer-start")
+            await inner_agent.ainvoke({"messages": []})
+            runtime.emit_output_delta("outer-end")
+            return "outer"
+
+        graph = _build_graph(_caller_async("outer", {"q": "go"}, "outer_call"), [outer])
+        events = [
+            ((), payload)
+            async for payload in graph.astream(
+                {"messages": []}, stream_mode="tools", subgraphs=False
+            )
+        ]
+        assert _deltas(events) == [
+            ("outer_call", "outer-start"),
+            ("outer_call", "outer-end"),
+        ]
