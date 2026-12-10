@@ -918,7 +918,7 @@ def ensure_message_ids(
             new_value = _input_with_message_ids(channels, value, run_id, saved)
         else:
             new_value = _channel_value_with_message_ids(
-                channels.get(ch), value, _input_ids(run_id, ch, saved)
+                channels.get(ch), value, run_id, ch, saved
             )
         if new_value is not value:
             cast(MutableSequence[tuple[str, object]], writes)[i] = (ch, new_value)
@@ -985,15 +985,41 @@ def _dict_id(item: object) -> object:
 
 
 def _channel_value_with_message_ids(
-    spec: object, value: object, input_ids: InputIds | None = None
+    spec: object,
+    value: object,
+    run_id: UUID | None,
+    key: str,
+    saved: Mapping[str, BaseChannel],
 ) -> object:
     if isinstance(spec, DeltaChannel):
-        if spec.reducer is _messages_delta_reducer:
-            return _delta_messages_ids(value, input_ids)
-        return _delta_ids(value, input_ids)
-    if isinstance(spec, BinaryOperatorAggregate) and _is_add_messages(spec.operator):
-        return _add_messages_ids(value, input_ids)
-    return value
+        add = False
+        delta_messages = spec.reducer is _messages_delta_reducer
+    elif isinstance(spec, BinaryOperatorAggregate) and _is_add_messages(spec.operator):
+        add = True
+        delta_messages = False
+    else:
+        return value
+
+    input_ids = _input_ids(run_id, key, saved)
+    is_overwrite, items = _unwrap(value)
+    many = _is_many(items, is_overwrite)
+    keep_empty = add and input_ids is None
+    if add:
+        step = _add_messages_item
+    elif delta_messages:
+        step = _delta_messages_list_item if many and not is_overwrite else _message
+    elif is_overwrite:
+        step = _stamped
+    else:
+        step = _delta_list_item if many else _dict_with_id
+
+    if many:
+        new = _map_messages(items, step, input_ids, keep_empty)
+    else:
+        new = step(items, input_ids, 0, keep_empty)
+        if delta_messages and is_overwrite and isinstance(new, BaseMessage):
+            new = [new]
+    return _rewrap(value, is_overwrite, items, new)
 
 
 def _input_with_message_ids(
@@ -1004,18 +1030,15 @@ def _input_with_message_ids(
 ) -> object:
     if ROOT in channels:
         return _channel_value_with_message_ids(
-            channels[ROOT], value, _input_ids(run_id, ROOT, saved)
+            channels[ROOT], value, run_id, ROOT, saved
         )
-    changed = {
-        name: new
-        for name, old in _state_items(value)
-        if (
-            new := _channel_value_with_message_ids(
-                channels.get(name), old, _input_ids(run_id, name, saved)
-            )
+    changed = {}
+    for name, old in _state_items(value):
+        new = _channel_value_with_message_ids(
+            channels.get(name), old, run_id, name, saved
         )
-        is not old
-    }
+        if new is not old:
+            changed[name] = new
     if not changed:
         return value
     if isinstance(value, dict):
@@ -1042,45 +1065,6 @@ def _is_add_messages(operator: object) -> bool:
     if isinstance(operator, partial):
         return operator.func is func
     return operator is add_messages
-
-
-def _add_messages_ids(value: object, input_ids: InputIds | None) -> object:
-    is_overwrite, items = _unwrap(value)
-    # The reducer keys an empty id like any other; an input id replaces it.
-    step = partial(_add_messages_item, keep_empty=input_ids is None)
-    if _is_many(items, is_overwrite):
-        new = _map_messages(items, step, input_ids)
-    else:
-        new = step(items, _id_at(input_ids, 0))
-    return _rewrap(value, is_overwrite, items, new)
-
-
-def _delta_messages_ids(value: object, input_ids: InputIds | None) -> object:
-    is_overwrite, items = _unwrap(value)
-    if not _is_many(items, is_overwrite):
-        new = _message(items, _id_at(input_ids, 0))
-        if is_overwrite and isinstance(new, BaseMessage):
-            new = [new]
-    elif is_overwrite:
-        new = _map_messages(items, _message, input_ids)
-    else:
-        new = _map_messages(items, _delta_messages_list_item, input_ids)
-    return _rewrap(value, is_overwrite, items, new)
-
-
-def _delta_ids(value: object, input_ids: InputIds | None) -> object:
-    """Other DeltaChannels may hold other data, so less is converted."""
-    is_overwrite, items = _unwrap(value)
-    if is_overwrite:
-        if _is_many(items, is_overwrite):
-            new = _map_messages(items, _stamped, input_ids)
-        else:
-            new = _stamped(items, _id_at(input_ids, 0))
-    elif isinstance(items, list):
-        new = _map_messages(items, _delta_list_item, input_ids)
-    else:
-        new = _dict_with_id(items, _id_at(input_ids, 0))
-    return _rewrap(value, is_overwrite, items, new)
 
 
 def _unwrap(value: object) -> tuple[bool, object]:
@@ -1119,21 +1103,32 @@ def _is_message_pair(items: tuple[object, ...]) -> bool:
 
 def _map_messages(
     items: list[object] | tuple[object, ...],
-    step: Callable[[object, Callable[[], str]], object],
+    step: Callable[[object, InputIds | None, int, bool], object],
     input_ids: InputIds | None,
+    keep_empty: bool,
 ) -> list[object] | tuple[object, ...]:
-    mapped = [step(item, _id_at(input_ids, i)) for i, item in enumerate(items)]
-    if all(new is old for new, old in zip(mapped, items)):
+    mapped: list[object] | None = None
+    for i, item in enumerate(items):
+        if isinstance(item, BaseMessage):
+            id = item.id
+            if id is None or (not keep_empty and not id):
+                item.id = _new_id(input_ids, i)
+            if mapped is not None:
+                mapped.append(item)
+            continue
+        new = step(item, input_ids, i, keep_empty)
+        if mapped is not None:
+            mapped.append(new)
+        elif new is not item:
+            mapped = list(items[:i]) if isinstance(items, tuple) else items[:i]
+            mapped.append(new)
+    if mapped is None:
         return items
-    return mapped if isinstance(items, list) else tuple(mapped)
+    return tuple(mapped) if isinstance(items, tuple) else mapped
 
 
-def _new_id() -> str:
-    return str(uuid.uuid4())
-
-
-def _id_at(input_ids: InputIds | None, index: int) -> Callable[[], str]:
-    return _new_id if input_ids is None else partial(input_ids, index)
+def _new_id(input_ids: InputIds | None = None, index: int = 0) -> str:
+    return str(uuid.uuid4()) if input_ids is None else input_ids(index)
 
 
 def _needs_id(id: object, *, keep_empty: bool) -> bool:
@@ -1141,35 +1136,40 @@ def _needs_id(id: object, *, keep_empty: bool) -> bool:
 
 
 def _stamped(
-    item: T, new_id: Callable[[], str] = _new_id, *, keep_empty: bool = False
+    item: T,
+    input_ids: InputIds | None,
+    index: int,
+    keep_empty: bool,
 ) -> T:
     if isinstance(item, BaseMessage) and _needs_id(item.id, keep_empty=keep_empty):
-        item.id = new_id()
+        item.id = _new_id(input_ids, index)
     return item
 
 
 def _dict_with_id(
     item: object,
-    new_id: Callable[[], str] = _new_id,
+    input_ids: InputIds | None,
+    index: int,
+    keep_empty: bool,
     *,
-    keep_empty: bool = False,
     messages_channel: bool = False,
 ) -> object:
     if not isinstance(item, dict):
-        return _stamped(item, new_id, keep_empty=keep_empty)
+        return _stamped(item, input_ids, index, keep_empty)
     if _is_message_dict(item, messages_channel=messages_channel) and _needs_id(
         item.get("id"), keep_empty=keep_empty
     ):
-        return {**item, "id": new_id()}
+        return {**item, "id": _new_id(input_ids, index)}
     return item
 
 
 def _message(
     item: object,
-    new_id: Callable[[], str] = _new_id,
+    input_ids: InputIds | None,
+    index: int,
+    keep_empty: bool,
     *,
     strict: bool = False,
-    keep_empty: bool = False,
 ) -> object:
     if not isinstance(item, BaseMessage):
         try:
@@ -1178,7 +1178,7 @@ def _message(
             if strict:
                 raise
             return item
-    return _stamped(item, new_id, keep_empty=keep_empty)
+    return _stamped(item, input_ids, index, keep_empty)
 
 
 def _is_list_message_dict(
@@ -1190,20 +1190,33 @@ def _is_list_message_dict(
     )
 
 
-def _delta_messages_list_item(item: object, new_id: Callable[[], str]) -> object:
+def _delta_messages_list_item(
+    item: object,
+    input_ids: InputIds | None,
+    index: int,
+    keep_empty: bool,
+) -> object:
     strict = _is_list_message_dict(item, messages_channel=True)
-    return _message(item, new_id, strict=strict)
+    return _message(item, input_ids, index, keep_empty, strict=strict)
 
 
-def _delta_list_item(item: object, new_id: Callable[[], str]) -> object:
+def _delta_list_item(
+    item: object,
+    input_ids: InputIds | None,
+    index: int,
+    keep_empty: bool,
+) -> object:
     if _is_list_message_dict(item):
-        return _message(item, new_id, strict=True)
-    return _dict_with_id(item, new_id)
+        return _message(item, input_ids, index, keep_empty, strict=True)
+    return _dict_with_id(item, input_ids, index, keep_empty)
 
 
 def _add_messages_item(
-    item: object, new_id: Callable[[], str], *, keep_empty: bool
+    item: object,
+    input_ids: InputIds | None,
+    index: int,
+    keep_empty: bool,
 ) -> object:
     if isinstance(item, dict):
-        return _dict_with_id(item, new_id, keep_empty=keep_empty, messages_channel=True)
-    return _message(item, new_id, keep_empty=keep_empty)
+        return _dict_with_id(item, input_ids, index, keep_empty, messages_channel=True)
+    return _message(item, input_ids, index, keep_empty)
