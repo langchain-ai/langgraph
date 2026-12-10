@@ -52,6 +52,15 @@ try:
 except ImportError:
     _V2StreamingCallbackHandler = object  # type: ignore
 
+try:
+    from langgraph.channels.transcript import TranscriptChannel
+except ImportError:
+    # The `langgraph-checkpoint>=4.3.0` floor predates transcript storage, and
+    # without it no graph can have the channel.
+    class TranscriptChannel:
+        pass
+
+
 T = TypeVar("T")
 Meta = tuple[tuple[str, ...], dict[str, Any]]
 _MAX_SUBGRAPH_SCANNED = 32
@@ -994,7 +1003,9 @@ def _channel_value_with_message_ids(
     if isinstance(spec, DeltaChannel):
         add = False
         delta_messages = spec.reducer is _messages_delta_reducer
-    elif isinstance(spec, BinaryOperatorAggregate) and _is_add_messages(spec.operator):
+    elif isinstance(spec, TranscriptChannel) or (
+        isinstance(spec, BinaryOperatorAggregate) and _is_add_messages(spec.operator)
+    ):
         add = True
         delta_messages = False
     else:
