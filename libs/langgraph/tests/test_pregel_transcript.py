@@ -329,6 +329,30 @@ async def test_async_update_state_and_history_read_like_add_messages() -> None:
     assert_each_entry_sent_once(saver)
 
 
+def test_resending_a_saved_message_returns_and_streams_like_add_messages(
+    durability: Durability,
+) -> None:
+    def resend(schema: type) -> tuple[Any, list[Any]]:
+        quiet = (
+            StateGraph(schema)
+            .add_node("quiet", lambda state: {})
+            .add_edge(START, "quiet")
+            .compile(checkpointer=InMemorySaver())
+        )
+        replying = two_replies(schema, InMemorySaver())
+        hi = {"messages": [HumanMessage("hi", id="h")]}
+        for graph in (quiet, replying):
+            graph.invoke(hi, CONFIG, durability=durability)
+
+        returned = quiet.invoke(hi, CONFIG, durability=durability)
+        streamed = list(
+            replying.stream(hi, CONFIG, stream_mode="values", durability=durability)
+        )
+        return returned, streamed
+
+    assert resend(State) == resend(PlainState)
+
+
 @pytest.mark.parametrize(
     "message",
     [

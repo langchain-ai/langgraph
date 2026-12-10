@@ -182,13 +182,13 @@ def test_append_writes_only_the_tail() -> None:
     assert entries(second) == [(3, "h1", "h1")]
 
 
-def test_resend_unchanged_is_a_no_op() -> None:
+def test_resend_unchanged_makes_a_version_but_stores_nothing() -> None:
     thread = Thread()
     first = thread.step([[h("h0"), a("a0")]])
     ch = thread.load()
 
-    assert ch.update([[h("h0"), a("a0")]]) is False
-    write = thread.put(ch, changed=False)
+    assert ch.update([[h("h0"), a("a0")]]) is True
+    write = thread.put(ch, changed=True)
     assert (write.transcript_id, write.base, write.head) == (first.transcript_id, 2, 2)
     assert list(write.entries) == []
 
@@ -372,7 +372,7 @@ def test_has_later_entries_forks_once_on_first_change() -> None:
     thread.step([[a("a0")]])
 
     ch = thread.load(at_first)
-    assert ch.update([[h("h0")]]) is False
+    ch.update([[h("h0")]])
     assert ch.checkpoint().transcript_id == first.transcript_id
 
     ch.update([[h("x")]])
@@ -452,7 +452,7 @@ def test_equal_copy_written_back_then_changed_in_place_is_not_stored() -> None:
     original = thread.step([[h("h0"), a("a0")]])
     ch = thread.load()
     resent = ch.get()[-1].model_copy(deep=True)
-    assert ch.update([[resent]]) is False
+    ch.update([[resent]])
     resent.content = "unwritten"
 
     ch.update([[h("h1")]])
@@ -467,8 +467,9 @@ def test_write_that_undoes_an_in_place_change_restores_the_list() -> None:
     ch = thread.load()
     last = ch.get().pop()
 
-    assert ch.update([[last]]) is False
+    ch.update([[last]])
     assert ch.get() == [h("h0"), a("a0")]
+    assert ch.checkpoint().entries == []
 
 
 def test_message_edited_in_place_and_written_back_forks() -> None:

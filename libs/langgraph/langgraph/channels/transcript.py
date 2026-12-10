@@ -53,9 +53,8 @@ class TranscriptChannel(BaseChannel[list, Any, Any]):
     compares the new list with its entries by position, and at the first
     difference, index `k`:
 
-    - No difference: no new version, where `add_messages` makes one on every
-      write. A step whose only write leaves the list as it was then sends no
-      `values` stream event.
+    - No difference: nothing new is stored, but the write still makes a new
+      version, as with `add_messages`.
     - `k` at or past the stored head: nothing stored changes, so the next
       checkpoint appends the entries past the stored head to the same
       transcript. Appends, and edits of messages added since the last save,
@@ -197,7 +196,7 @@ class TranscriptChannel(BaseChannel[list, Any, Any]):
             if resent:
                 self._record(new, len(new), resent, written)
             self._value = new
-            return False
+            return True
         for m in new[k:]:
             if not (isinstance(mid := getattr(m, "id", None), str) and mid):
                 raise InvalidUpdateError(
