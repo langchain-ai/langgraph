@@ -454,10 +454,10 @@ class _ParallelState(TypedDict, total=False):
 def _breakpoint_beside_drain_builder(
     runs: list[str], *, is_async: bool
 ) -> StateGraph[_ParallelState]:
-    """``gated`` stops at its breakpoint while ``drainer`` drains, in one step.
+    """`gated` stops at its breakpoint while `drainer` drains, in one step.
 
-    ``drainer`` requests the drain only once ``gated`` has started its first
-    node, so ``gated`` reaches its breakpoint rather than draining before it.
+    `drainer` requests the drain only once `gated` has started its first
+    node, so `gated` reaches its breakpoint rather than draining before it.
     """
     if is_async:
         started = asyncio.Event()
