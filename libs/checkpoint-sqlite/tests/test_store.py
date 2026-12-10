@@ -391,6 +391,10 @@ class TestSqliteStore:
             depth_2_namespaces = store.list_namespaces(max_depth=2)
             assert all(len(ns) <= 2 for ns in depth_2_namespaces)
 
+            # A max depth of zero truncates to the empty path, matching
+            # InMemoryStore, rather than a path with one empty label.
+            assert store.list_namespaces(max_depth=0) == [()]
+
             # Test pagination
             paginated_namespaces = store.list_namespaces(limit=3)
             assert len(paginated_namespaces) == 3

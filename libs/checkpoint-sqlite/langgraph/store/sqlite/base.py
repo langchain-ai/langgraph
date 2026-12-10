@@ -167,6 +167,11 @@ def _namespace_to_text(namespace: tuple[str, ...]) -> str:
 
 def _decode_ns_text(namespace: str) -> tuple[str, ...]:
     """Convert namespace string to tuple."""
+    if not namespace:
+        # `list_namespaces(max_depth=0)` truncates every namespace to zero
+        # labels, which the query represents as an empty string. Empty labels
+        # are invalid in a stored namespace, so this is unambiguous.
+        return ()
     return tuple(namespace.split("."))
 
 

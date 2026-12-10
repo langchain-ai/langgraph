@@ -639,6 +639,8 @@ async def test_list_namespaces(
         max_depth_result = await store.alist_namespaces(max_depth=3)
         assert all(len(ns) <= 3 for ns in max_depth_result)
 
+        assert await store.alist_namespaces(max_depth=0) == [()]
+
         max_depth_result = await store.alist_namespaces(
             max_depth=4, prefix=(test_pref, "*", "documents")
         )
