@@ -505,6 +505,35 @@ def test_message_changed_inside_a_field_and_written_back_forks(
     assert [c["id"] for c in write.entries[0].value.tool_calls] == ["c1"]
 
 
+class ArrayLike:
+    def __eq__(self, other: object) -> bool:
+        raise ValueError("The truth value of an array is ambiguous")
+
+
+@pytest.mark.parametrize(
+    "write_back",
+    [
+        lambda ch: [ch.get()],
+        lambda ch: [[ch.get()[-1]]],
+        lambda ch: [[ch.get()[-1].model_copy(deep=True)]],
+    ],
+    ids=["the list", "itself", "copy"],
+)
+def test_message_that_cannot_be_compared_counts_as_changed_when_written_back(
+    write_back: Callable[[TranscriptChannel], Step],
+) -> None:
+    ch = TranscriptChannel(list).from_checkpoint(MISSING)
+    tool = ToolMessage("r", tool_call_id="c1", id="t0", artifact=ArrayLike())
+    ch.update([[h("h0"), tool]])
+    stored = ch.checkpoint()
+    ch.after_put(_TranscriptRef(stored.transcript_id, stored.head))
+
+    assert ch.update(write_back(ch)) is True
+    write = ch.checkpoint()
+    assert (write.parent_transcript_id, write.fork_seq) == (stored.transcript_id, 1)
+    assert [e.message_id for e in write.entries] == ["t0"]
+
+
 def test_change_in_place_before_the_put_runs_is_not_stored() -> None:
     thread = Thread()
     ch = thread.load()

@@ -71,8 +71,9 @@ class TranscriptChannel(BaseChannel[list, Any, Any]):
     written back, as itself or as a copy. The channel keeps a deep copy of each
     message as it was last written or loaded, and a message written back counts
     as changed when it differs from that copy, including inside a field's value
-    such as `tool_calls`. Entries hold the copies, so a change made in place
-    before a background `put` serializes them does not reach the transcript.
+    such as `tool_calls`, or when comparing them fails, as with a NumPy array in
+    a field. Entries hold the copies, so a change made in place before a
+    background `put` serializes them does not reach the transcript.
 
     A thread whose checkpoint holds a plain list, or a `DeltaChannel` snapshot,
     keeps behaving like `add_messages` for its whole life and never writes a
@@ -333,7 +334,15 @@ class TranscriptChannel(BaseChannel[list, Any, Any]):
     def _differs(self, old: Any, new: Any) -> bool:
         """Whether `new` differs from `old` as it was last written or loaded."""
         before = self._recorded(old)
-        return before.id != getattr(new, "id", None) or before != new
+        if before.id != getattr(new, "id", None):
+            return True
+        try:
+            return before != new
+        except Exception:
+            # A field whose `==` gives no single bool, such as a NumPy array,
+            # makes a message incomparable with its copy. Storing the message
+            # again is safe, since it was written; failing the step is not.
+            return True
 
 
 def _written(values: Sequence[Any]) -> dict[int, Any]:
