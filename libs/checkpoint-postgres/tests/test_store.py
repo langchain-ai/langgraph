@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from typing import Any
 from uuid import uuid4
 
+import meteorjson
 import pytest
 from langchain_core.embeddings import Embeddings
 from langgraph.store.base import (
@@ -24,6 +25,7 @@ from psycopg import Connection
 from langgraph.store.postgres import PostgresStore
 from langgraph.store.postgres.base import (
     _escape_like_literal,
+    _json_loads,
     _namespace_match_pattern,
 )
 from tests.conftest import (
@@ -354,6 +356,11 @@ def test_list_namespaces(store) -> None:
     # Cleanup
     for namespace in test_namespaces:
         store.delete(namespace, "dummy")
+
+
+@pytest.mark.parametrize("raw", [b'{"name":"cafe"}', '{"name":"cafe"}'])
+def test_json_loads_fragment(raw: bytes | str) -> None:
+    assert _json_loads(meteorjson.Fragment(raw)) == {"name": "cafe"}
 
 
 def test_escape_like_literal() -> None:

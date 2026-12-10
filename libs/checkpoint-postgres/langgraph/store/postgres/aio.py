@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 from types import TracebackType
 from typing import Any, cast
 
-import orjson
+import meteorjson as orjson
 from langgraph.store.base import (
     GetOp,
     ListNamespacesOp,
