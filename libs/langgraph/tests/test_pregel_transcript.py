@@ -2,8 +2,11 @@ import asyncio
 import itertools
 import subprocess
 import sys
+import threading
+import time
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from typing import Annotated, Any
 
 import pytest
@@ -15,7 +18,11 @@ from langchain_core.messages import (
     ToolMessage,
 )
 from langchain_core.runnables import RunnableConfig
-from langgraph.checkpoint.base import Checkpoint, CheckpointMetadata
+from langgraph.checkpoint.base import (
+    Checkpoint,
+    CheckpointMetadata,
+    TranscriptConflictError,
+)
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.serde.types import _TranscriptRef, _TranscriptWrite
 from typing_extensions import TypedDict
@@ -1139,11 +1146,13 @@ def test_a_node_message_streams_the_id_it_is_saved_with() -> None:
 
 def test_graphs_run_with_a_checkpoint_package_without_transcripts() -> None:
     script = """
+import langgraph.checkpoint.base as base
 import langgraph.checkpoint.memory
 import langgraph.checkpoint.serde.types as types
 
 for name in ("_Transcript", "_TranscriptEntry", "_TranscriptRef", "_TranscriptWrite"):
     delattr(types, name)
+delattr(base, "TranscriptConflictError")
 
 from typing import Annotated
 from typing_extensions import TypedDict
@@ -1152,14 +1161,360 @@ from langgraph.graph import START, StateGraph, add_messages
 class State(TypedDict):
     messages: Annotated[list, add_messages]
 
-graph = (
-    StateGraph(State)
-    .add_node("reply", lambda state: {"messages": [("ai", "hi")]})
-    .add_edge(START, "reply")
-    .compile(checkpointer=langgraph.checkpoint.memory.InMemorySaver())
-)
+class FailingSaver(langgraph.checkpoint.memory.InMemorySaver):
+    def put(self, *args):
+        raise ConnectionError("the save failed")
+
+def build(saver):
+    return (
+        StateGraph(State)
+        .add_node("reply", lambda state: {"messages": [("ai", "hi")]})
+        .add_edge(START, "reply")
+        .compile(checkpointer=saver)
+    )
+
 config = {"configurable": {"thread_id": "t"}}
+graph = build(langgraph.checkpoint.memory.InMemorySaver())
 graph.invoke({"messages": [("user", "hi")]}, config)
 assert len(graph.get_state(config).values["messages"]) == 2
+
+try:
+    build(FailingSaver()).invoke({"messages": [("user", "hi")]}, config)
+except ConnectionError:
+    pass
+else:
+    raise AssertionError("the failed save raised nothing")
 """
     subprocess.run([sys.executable, "-c", script], check=True)
+
+
+class RaceState(TypedDict):
+    messages: Annotated[list[AnyMessage], TranscriptChannel]
+    approved: str
+
+
+class PlainRaceState(TypedDict):
+    messages: Annotated[list[AnyMessage], add_messages]
+    approved: str
+
+
+class LaggingSaver(InMemorySaver):
+    def __init__(self) -> None:
+        super().__init__()
+        self.conflicts = 0
+
+    def put(
+        self,
+        config: RunnableConfig,
+        checkpoint: Checkpoint,
+        metadata: CheckpointMetadata,
+        new_versions: dict[str, Any],
+    ) -> RunnableConfig:
+        time.sleep(0.01)
+        return self._put(config, checkpoint, metadata, new_versions)
+
+    async def aput(
+        self,
+        config: RunnableConfig,
+        checkpoint: Checkpoint,
+        metadata: CheckpointMetadata,
+        new_versions: dict[str, Any],
+    ) -> RunnableConfig:
+        await asyncio.sleep(0.01)
+        return self._put(config, checkpoint, metadata, new_versions)
+
+    def _put(
+        self,
+        config: RunnableConfig,
+        checkpoint: Checkpoint,
+        metadata: CheckpointMetadata,
+        new_versions: dict[str, Any],
+    ) -> RunnableConfig:
+        try:
+            return super().put(config, checkpoint, metadata, new_versions)
+        except TranscriptConflictError:
+            self.conflicts += 1
+            raise
+
+
+class HoldsUpdates(LaggingSaver):
+    def __init__(self) -> None:
+        super().__init__()
+        self.held = threading.Event()
+        self.released = threading.Event()
+
+    def put(
+        self,
+        config: RunnableConfig,
+        checkpoint: Checkpoint,
+        metadata: CheckpointMetadata,
+        new_versions: dict[str, Any],
+    ) -> RunnableConfig:
+        if metadata.get("source") == "update":
+            self._wait()
+        return super().put(config, checkpoint, metadata, new_versions)
+
+    async def aput(
+        self,
+        config: RunnableConfig,
+        checkpoint: Checkpoint,
+        metadata: CheckpointMetadata,
+        new_versions: dict[str, Any],
+    ) -> RunnableConfig:
+        if metadata.get("source") == "update":
+            await asyncio.to_thread(self._wait)
+        return await super().aput(config, checkpoint, metadata, new_versions)
+
+    def _wait(self) -> None:
+        self.held.set()
+        assert self.released.wait(5), "the update's save was never released"
+
+
+class Overlap:
+    def __init__(self) -> None:
+        self.entered = threading.Event()
+        self.released = threading.Event()
+
+    def hold(self, answer: str) -> None:
+        if answer == "late":
+            self.entered.set()
+            assert self.released.wait(5), "the late run was never released"
+
+
+def ask(overlap: Overlap) -> Callable[[dict], dict]:
+    def ask(state: dict) -> dict:
+        answer = interrupt("approve?")
+        overlap.hold(answer)
+        return {"messages": [HumanMessage(answer, id=answer)], "approved": answer}
+
+    return ask
+
+
+def approve(overlap: Overlap) -> Callable[[dict], dict]:
+    def approve(state: dict) -> dict:
+        answer = interrupt("approve?")
+        overlap.hold(answer)
+        return {"approved": answer}
+
+    return approve
+
+
+def reply(state: dict) -> dict:
+    return {"messages": [AIMessage("ok", id=f"ok-{state['approved']}")]}
+
+
+def edit_the_answer(state: dict) -> dict:
+    answer = state["approved"]
+    return {"messages": [HumanMessage(f"{answer}, edited", id=answer)]}
+
+
+def ask_then_reply(
+    schema: type, saver: InMemorySaver, overlap: Overlap
+) -> CompiledStateGraph:
+    return (
+        StateGraph(schema)
+        .add_sequence([("ask", ask(overlap)), ("reply", reply)])
+        .add_edge(START, "ask")
+        .compile(checkpointer=saver)
+    )
+
+
+def approve_then_reply(
+    schema: type, saver: InMemorySaver, overlap: Overlap
+) -> CompiledStateGraph:
+    return (
+        StateGraph(schema)
+        .add_sequence([("approve", approve(overlap)), ("reply", reply)])
+        .add_edge(START, "approve")
+        .compile(checkpointer=saver)
+    )
+
+
+def ask_reply_then_edit_the_answer(
+    schema: type, saver: InMemorySaver, overlap: Overlap
+) -> CompiledStateGraph:
+    return (
+        StateGraph(schema)
+        .add_sequence(
+            [
+                ("ask", ask(overlap)),
+                ("reply", reply),
+                ("check", lambda state: None),
+                ("edit", edit_the_answer),
+            ]
+        )
+        .add_edge(START, "ask")
+        .compile(checkpointer=saver)
+    )
+
+
+Race = Callable[[type, InMemorySaver, Overlap], CompiledStateGraph]
+
+# Each graph runs twice from one interrupt. The "late" run waits in its first
+# step until the "early" run has finished, so both append to the messages they
+# loaded and the late run's save comes second. `approve_then_reply` saves a
+# step with no messages before its append, and `ask_reply_then_edit_the_answer`
+# goes on after the append with a step with no messages and an edit of the
+# message it appended. Saves lag 10 ms, so with "async" the late run makes its
+# later checkpoints before its conflict is known.
+RACES: dict[str, Race] = {
+    "ask_then_reply": ask_then_reply,
+    "approve_then_reply": approve_then_reply,
+    "ask_reply_then_edit_the_answer": ask_reply_then_edit_the_answer,
+}
+
+
+def race(
+    build: Race, schema: type, durability: Durability
+) -> tuple[CompiledStateGraph, LaggingSaver]:
+    saver = LaggingSaver()
+    overlap = Overlap()
+    graph = build(schema, saver, overlap)
+    graph.invoke({"messages": [HumanMessage("hi", id="hi")]}, CONFIG)
+
+    with ThreadPoolExecutor(1) as pool:
+        late = pool.submit(
+            graph.invoke, Command(resume="late"), CONFIG, durability=durability
+        )
+        assert overlap.entered.wait(5)
+        graph.invoke(Command(resume="early"), CONFIG, durability=durability)
+        overlap.released.set()
+        late.result(timeout=5)
+
+    graph.invoke({"messages": [HumanMessage("next", id="next")]}, CONFIG)
+    return graph, saver
+
+
+async def arace(
+    build: Race, schema: type, durability: Durability
+) -> tuple[CompiledStateGraph, LaggingSaver]:
+    saver = LaggingSaver()
+    overlap = Overlap()
+    graph = build(schema, saver, overlap)
+    await graph.ainvoke({"messages": [HumanMessage("hi", id="hi")]}, CONFIG)
+
+    late = asyncio.create_task(
+        graph.ainvoke(Command(resume="late"), CONFIG, durability=durability)
+    )
+    assert await asyncio.to_thread(overlap.entered.wait, 5)
+    await graph.ainvoke(Command(resume="early"), CONFIG, durability=durability)
+    overlap.released.set()
+    await asyncio.wait_for(late, 5)
+
+    await graph.ainvoke({"messages": [HumanMessage("next", id="next")]}, CONFIG)
+    return graph, saver
+
+
+@pytest.mark.parametrize("name", RACES)
+def test_two_runs_appending_to_one_thread_both_finish_as_with_add_messages(
+    name: str, durability: Durability
+) -> None:
+    graph, saver = race(RACES[name], RaceState, durability)
+    plain, _ = race(RACES[name], PlainRaceState, durability)
+
+    assert saver.conflicts == 1, "the late run's save never conflicted"
+    assert history(graph) == history(plain)
+
+
+@pytest.mark.parametrize("name", RACES)
+async def test_async_two_runs_appending_to_one_thread_both_finish_as_with_add_messages(
+    name: str, durability: Durability
+) -> None:
+    graph, saver = await arace(RACES[name], RaceState, durability)
+    plain, _ = await arace(RACES[name], PlainRaceState, durability)
+
+    assert saver.conflicts == 1, "the late run's save never conflicted"
+    assert await ahistory(graph) == await ahistory(plain)
+
+
+def reply_to_last(state: dict) -> dict:
+    return {"messages": [AIMessage("ok", id=f"ok-{state['messages'][-1].id}")]}
+
+
+def update(graph: CompiledStateGraph, bulk: bool) -> None:
+    first = {"messages": [HumanMessage("first", id="first")]}
+    if bulk:
+        second = {"messages": [HumanMessage("second", id="second")]}
+        graph.bulk_update_state(CONFIG, [[StateUpdate(first)], [StateUpdate(second)]])
+    else:
+        graph.update_state(CONFIG, first)
+
+
+async def aupdate(graph: CompiledStateGraph, bulk: bool) -> None:
+    first = {"messages": [HumanMessage("first", id="first")]}
+    if bulk:
+        second = {"messages": [HumanMessage("second", id="second")]}
+        await graph.abulk_update_state(
+            CONFIG, [[StateUpdate(first)], [StateUpdate(second)]]
+        )
+    else:
+        await graph.aupdate_state(CONFIG, first)
+
+
+def race_an_update(schema: type, bulk: bool) -> tuple[CompiledStateGraph, HoldsUpdates]:
+    saver = HoldsUpdates()
+    graph = (
+        StateGraph(schema)
+        .add_node("reply", reply_to_last)
+        .add_edge(START, "reply")
+        .compile(checkpointer=saver)
+    )
+    graph.invoke({"messages": [HumanMessage("hi", id="hi")]}, CONFIG)
+
+    with ThreadPoolExecutor(1) as pool:
+        updating = pool.submit(update, graph, bulk)
+        assert saver.held.wait(5)
+        graph.invoke({"messages": [HumanMessage("run", id="run")]}, CONFIG)
+        saver.released.set()
+        updating.result(timeout=5)
+
+    graph.invoke({"messages": [HumanMessage("next", id="next")]}, CONFIG)
+    return graph, saver
+
+
+async def arace_an_update(
+    schema: type, bulk: bool
+) -> tuple[CompiledStateGraph, HoldsUpdates]:
+    saver = HoldsUpdates()
+    graph = (
+        StateGraph(schema)
+        .add_node("reply", reply_to_last)
+        .add_edge(START, "reply")
+        .compile(checkpointer=saver)
+    )
+    await graph.ainvoke({"messages": [HumanMessage("hi", id="hi")]}, CONFIG)
+
+    updating = asyncio.create_task(aupdate(graph, bulk))
+    assert await asyncio.to_thread(saver.held.wait, 5)
+    await graph.ainvoke({"messages": [HumanMessage("run", id="run")]}, CONFIG)
+    saver.released.set()
+    await asyncio.wait_for(updating, 5)
+
+    await graph.ainvoke({"messages": [HumanMessage("next", id="next")]}, CONFIG)
+    return graph, saver
+
+
+@pytest.mark.parametrize(
+    "bulk", [False, True], ids=["update_state", "bulk_update_state"]
+)
+def test_an_update_saved_after_a_run_appended_keeps_both_as_with_add_messages(
+    bulk: bool,
+) -> None:
+    graph, saver = race_an_update(State, bulk)
+    plain, _ = race_an_update(PlainState, bulk)
+
+    assert saver.conflicts == 1, "the update's save never conflicted"
+    assert history(graph) == history(plain)
+
+
+@pytest.mark.parametrize(
+    "bulk", [False, True], ids=["update_state", "bulk_update_state"]
+)
+async def test_async_an_update_saved_after_a_run_appended_keeps_both_as_with_add_messages(
+    bulk: bool,
+) -> None:
+    graph, saver = await arace_an_update(State, bulk)
+    plain, _ = await arace_an_update(PlainState, bulk)
+
+    assert saver.conflicts == 1, "the update's save never conflicted"
+    assert await ahistory(graph) == await ahistory(plain)

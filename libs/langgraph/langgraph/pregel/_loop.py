@@ -100,6 +100,7 @@ from langgraph.pregel._algo import (
     task_path_str,
 )
 from langgraph.pregel._checkpoint import (
+    TranscriptForks,
     achannels_from_checkpoint,
     acheckpoint_superseded,
     channels_from_checkpoint,
@@ -223,6 +224,7 @@ class PregelLoop:
         ]
         | None
     )
+    _transcript_forks: TranscriptForks
 
     # The error of the first checkpoint save that failed. Each save waits for
     # the one before it and fails with its error, so no later save can succeed,
@@ -1809,8 +1811,12 @@ class SyncPregelLoop(PregelLoop, AbstractContextManager):
             fut.result()
         if prev is not None:
             prev.result()
-        cast(BaseCheckpointSaver, self.checkpointer).put(
-            config, checkpoint, metadata, new_versions
+        self._transcript_forks.put(
+            cast(BaseCheckpointSaver, self.checkpointer),
+            config,
+            checkpoint,
+            metadata,
+            new_versions,
         )
 
     def match_cached_writes(self) -> Sequence[PregelExecutableTask]:
@@ -1950,6 +1956,7 @@ class SyncPregelLoop(PregelLoop, AbstractContextManager):
         self.prev_checkpoint_config = saved.parent_config
         self.checkpoint_id_saved = saved.checkpoint["id"]
         self.checkpoint = saved.checkpoint
+        self._transcript_forks = TranscriptForks(saved.checkpoint)
         self.checkpoint_metadata = saved.metadata
         self.checkpoint_pending_writes = (
             [(str(tid), k, v) for tid, k, v in saved.pending_writes]
@@ -2066,8 +2073,12 @@ class AsyncPregelLoop(PregelLoop, AbstractAsyncContextManager):
             await asyncio.gather(*delta_write_futs)
         if prev is not None:
             await prev
-        await cast(BaseCheckpointSaver, self.checkpointer).aput(
-            config, checkpoint, metadata, new_versions
+        await self._transcript_forks.aput(
+            cast(BaseCheckpointSaver, self.checkpointer),
+            config,
+            checkpoint,
+            metadata,
+            new_versions,
         )
 
     async def amatch_cached_writes(self) -> Sequence[PregelExecutableTask]:
@@ -2207,6 +2218,7 @@ class AsyncPregelLoop(PregelLoop, AbstractAsyncContextManager):
         self.prev_checkpoint_config = saved.parent_config
         self.checkpoint_id_saved = saved.checkpoint["id"]
         self.checkpoint = saved.checkpoint
+        self._transcript_forks = TranscriptForks(saved.checkpoint)
         self.checkpoint_metadata = saved.metadata
         self.checkpoint_pending_writes = (
             [(str(tid), k, v) for tid, k, v in saved.pending_writes]

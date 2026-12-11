@@ -132,6 +132,7 @@ from langgraph.pregel._algo import (
 )
 from langgraph.pregel._call import identifier
 from langgraph.pregel._checkpoint import (
+    TranscriptForks,
     achannels_from_checkpoint,
     acheckpoint_superseded,
     channels_from_checkpoint,
@@ -1691,6 +1692,7 @@ class Pregel(
             checkpoint = (
                 copy_checkpoint(saved.checkpoint) if saved else empty_checkpoint()
             )
+            transcripts = TranscriptForks(saved.checkpoint if saved else None)
             checkpoint_previous_versions = (
                 saved.checkpoint["channel_versions"].copy() if saved else {}
             )
@@ -1788,7 +1790,8 @@ class Pregel(
                     stored_versions=checkpoint_previous_versions,
                     trigger_to_nodes=self.trigger_to_nodes,
                 )
-                next_config = checkpointer.put(
+                next_config = transcripts.put(
+                    checkpointer,
                     checkpoint_config,
                     next_checkpoint,
                     checkpoint_metadata,
@@ -1864,7 +1867,8 @@ class Pregel(
                         stored_versions=checkpoint_previous_versions,
                         trigger_to_nodes=self.trigger_to_nodes,
                     )
-                    next_config = checkpointer.put(
+                    next_config = transcripts.put(
+                        checkpointer,
                         checkpoint_config,
                         next_checkpoint,
                         checkpoint_metadata,
@@ -2114,7 +2118,8 @@ class Pregel(
                 stored_versions=checkpoint_previous_versions,
                 trigger_to_nodes=self.trigger_to_nodes,
             )
-            next_config = checkpointer.put(
+            next_config = transcripts.put(
+                checkpointer,
                 checkpoint_config,
                 checkpoint,
                 checkpoint_metadata,
@@ -2194,6 +2199,7 @@ class Pregel(
             checkpoint = (
                 copy_checkpoint(saved.checkpoint) if saved else empty_checkpoint()
             )
+            transcripts = TranscriptForks(saved.checkpoint if saved else None)
             checkpoint_previous_versions = (
                 saved.checkpoint["channel_versions"].copy() if saved else {}
             )
@@ -2289,7 +2295,8 @@ class Pregel(
                     stored_versions=checkpoint_previous_versions,
                     trigger_to_nodes=self.trigger_to_nodes,
                 )
-                next_config = await checkpointer.aput(
+                next_config = await transcripts.aput(
+                    checkpointer,
                     checkpoint_config,
                     next_checkpoint,
                     checkpoint_metadata,
@@ -2365,7 +2372,8 @@ class Pregel(
                         stored_versions=checkpoint_previous_versions,
                         trigger_to_nodes=self.trigger_to_nodes,
                     )
-                    next_config = await checkpointer.aput(
+                    next_config = await transcripts.aput(
+                        checkpointer,
                         checkpoint_config,
                         next_checkpoint,
                         checkpoint_metadata,
@@ -2614,7 +2622,8 @@ class Pregel(
                 stored_versions=checkpoint_previous_versions,
                 trigger_to_nodes=self.trigger_to_nodes,
             )
-            next_config = await checkpointer.aput(
+            next_config = await transcripts.aput(
+                checkpointer,
                 checkpoint_config,
                 checkpoint,
                 checkpoint_metadata,

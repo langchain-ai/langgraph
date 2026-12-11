@@ -77,6 +77,14 @@ class TranscriptChannel(BaseChannel[list, Any, Any]):
     A thread whose checkpoint holds a plain list, or a `DeltaChannel` snapshot,
     keeps behaving like `add_messages` for its whole life and never writes a
     transcript.
+
+    Runs that overlap on one thread each keep their own messages. When two runs
+    load the same messages and both append to them, the run whose save comes
+    second moves its appends to a new transcript forked off the shared one, as
+    an edit does, and goes on. Both runs finish, the thread's latest checkpoint
+    is the last one either run made, and the other run's messages stay in the
+    history, as with `add_messages`. `update_state` and `bulk_update_state` fork
+    the same way when their save comes second.
     """
 
     __slots__ = (
