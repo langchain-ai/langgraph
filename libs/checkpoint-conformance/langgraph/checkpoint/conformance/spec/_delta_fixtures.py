@@ -6,7 +6,7 @@ direct `aput` / `aput_writes` calls. No langgraph or Pregel dependency.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from typing import Any
 from uuid import uuid4
 
@@ -15,6 +15,17 @@ from langgraph.checkpoint.base import BaseCheckpointSaver, Checkpoint
 from langgraph.checkpoint.base.id import uuid6
 
 from langgraph.checkpoint.conformance.test_utils import generate_metadata
+
+
+def bump_versions(versions: dict[str, int], updated: Iterable[str]) -> dict[str, int]:
+    """Bump `updated` in `versions` in place and return the bumped entries.
+
+    Mirrors Pregel: a channel keeps its version on every later checkpoint, and
+    the version moves only on the step that applies a write or stores a value.
+    """
+    for ch in updated:
+        versions[ch] = versions.get(ch, 0) + 1
+    return {ch: versions[ch] for ch in updated}
 
 
 async def build_delta_chain(
@@ -53,6 +64,7 @@ async def build_delta_chain(
     snapshot_set = set(snapshots_at_steps)
     stored: list[RunnableConfig] = []
     parent_cfg: RunnableConfig | None = None
+    versions: dict[str, int] = {}
 
     for step in range(total_steps):
         config: RunnableConfig = {
@@ -67,23 +79,23 @@ async def build_delta_chain(
             ]
 
         channel_values: dict[str, Any] = {}
-        channel_versions: dict[str, int] = {}
         if step in snapshot_set:
             channel_values[channel] = _DeltaSnapshot(
                 write_value_fn(step),
             )
-            channel_versions[channel] = step + 1
+        # The previous step's write lands here, as does a snapshot.
+        written = step in snapshot_set or (step > 0 and step - 1 not in snapshot_set)
+        new_versions = bump_versions(versions, [channel] if written else [])
 
         cp = Checkpoint(
             v=1,
             id=str(uuid6(clock_seq=-1)),
             ts="",
             channel_values=channel_values,
-            channel_versions=channel_versions,
+            channel_versions=dict(versions),
             versions_seen={},
             updated_channels=None,
         )
-        new_versions = dict(channel_versions)
         parent_cfg = await saver.aput(
             config, cp, generate_metadata(step=step), new_versions
         )
