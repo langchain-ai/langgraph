@@ -250,6 +250,49 @@ def test_checkpoint_errors() -> None:
         )
 
 
+def test_a_run_stops_once_an_async_save_has_failed() -> None:
+    class State(TypedDict):
+        ran: Annotated[list[str], operator.add]
+
+    failed = threading.Event()
+    calls: list[str] = []
+
+    class FailsTheSaveAfterOne(InMemorySaver):
+        def put(
+            self, config: Any, checkpoint: Any, metadata: Any, new_versions: Any
+        ) -> Any:
+            if checkpoint["channel_values"].get("ran") == ["one"]:
+                failed.set()
+                raise ConnectionError("the save after one failed")
+            return super().put(config, checkpoint, metadata, new_versions)
+
+    def one(state: State) -> dict:
+        calls.append("one")
+        return {"ran": ["one"]}
+
+    def two(state: State) -> dict:
+        assert failed.wait(5), "the save after one never failed"
+        calls.append("two")
+        return {"ran": ["two"]}
+
+    def three(state: State) -> dict:
+        calls.append("three")
+        return {"ran": ["three"]}
+
+    graph = (
+        StateGraph(State)
+        .add_sequence([one, two, three])
+        .add_edge(START, "one")
+        .compile(checkpointer=FailsTheSaveAfterOne())
+    )
+
+    with pytest.raises(ConnectionError, match="the save after one failed"):
+        graph.invoke(
+            {"ran": []}, {"configurable": {"thread_id": "1"}}, durability="async"
+        )
+    assert "three" not in calls, calls
+
+
 def test_context_json_schema() -> None:
     """Test that config json schema is generated properly."""
     chain = NodeBuilder().subscribe_only("input").write_to("output")
