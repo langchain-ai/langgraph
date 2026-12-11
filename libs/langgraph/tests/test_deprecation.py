@@ -7,6 +7,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from langchain_core.runnables import RunnableConfig
+from langgraph_sdk import get_client, get_sync_client
 from pytest_mock import MockerFixture
 from typing_extensions import TypedDict
 
@@ -439,12 +440,13 @@ async def test_astream_events_v3_deprecation() -> None:
 
 
 def test_remote_graph_stream_events_v3_deprecation() -> None:
-    remote = RemoteGraph("agent", client=MagicMock(), sync_client=MagicMock())
+    with get_sync_client(url="https://example.com", api_key=None) as sync_client:
+        remote = RemoteGraph("agent", client=MagicMock(), sync_client=sync_client)
 
-    with pytest.warns(
-        LangGraphDeprecatedSinceV13, match=_STREAM_EVENTS_V3_DEPRECATION
-    ) as record:
-        remote.stream_events({"value": "hi"}, version="v3")
+        with pytest.warns(
+            LangGraphDeprecatedSinceV13, match=_STREAM_EVENTS_V3_DEPRECATION
+        ) as record:
+            remote.stream_events({"value": "hi"}, version="v3")
 
     assert [(w.category, w.filename) for w in record] == [
         (LangGraphDeprecatedSinceV13, __file__)
@@ -453,12 +455,13 @@ def test_remote_graph_stream_events_v3_deprecation() -> None:
 
 @pytest.mark.anyio
 async def test_remote_graph_astream_events_v3_deprecation() -> None:
-    remote = RemoteGraph("agent", client=MagicMock(), sync_client=MagicMock())
+    async with get_client(url="https://example.com", api_key=None) as client:
+        remote = RemoteGraph("agent", client=client, sync_client=MagicMock())
 
-    with pytest.warns(
-        LangGraphDeprecatedSinceV13, match=_ASTREAM_EVENTS_V3_DEPRECATION
-    ) as record:
-        await remote.astream_events({"value": "hi"}, version="v3")
+        with pytest.warns(
+            LangGraphDeprecatedSinceV13, match=_ASTREAM_EVENTS_V3_DEPRECATION
+        ) as record:
+            await remote.astream_events({"value": "hi"}, version="v3")
 
     assert [(w.category, w.filename) for w in record] == [
         (LangGraphDeprecatedSinceV13, __file__)
