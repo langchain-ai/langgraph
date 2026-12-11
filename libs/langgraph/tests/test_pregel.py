@@ -29,6 +29,7 @@ from langchain_core.messages import (
     BaseMessage,
     HumanMessage,
     RemoveMessage,
+    SystemMessage,
 )
 from langchain_core.prompts import ChatPromptTemplate, PromptTemplate
 from langchain_core.runnables import (
@@ -5805,6 +5806,31 @@ def test_multiple_interrupts_functional(sync_checkpointer: BaseCheckpointSaver):
         "values": [2, "a", 4, "b", 6, "c"],
     }
     assert counter == 3
+
+
+def test_task_cache_ignores_message_ids(cache: BaseCache) -> None:
+    calls = 0
+
+    @task(cache_policy=CachePolicy())
+    def summarize(messages: list[BaseMessage]) -> int:
+        nonlocal calls
+        calls += 1
+        return len(messages)
+
+    @entrypoint(cache=cache)
+    def graph(text: str) -> int:
+        prompt = [
+            SystemMessage("Summarize.", id=str(uuid.uuid4())),
+            HumanMessage(text, id=str(uuid.uuid4())),
+        ]
+        return summarize(prompt).result()
+
+    graph.invoke("same input")
+    graph.invoke("same input")
+    assert calls == 1
+
+    graph.invoke("other input")
+    assert calls == 2
 
 
 def test_multiple_interrupts_functional_cache(
