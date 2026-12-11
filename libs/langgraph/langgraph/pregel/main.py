@@ -31,7 +31,6 @@ from typing import (
 )
 from uuid import UUID, uuid5
 
-from langchain_core._api import beta
 from langchain_core.globals import get_debug
 from langchain_core.runnables import (
     RunnableSequence,
@@ -203,7 +202,7 @@ from langgraph.types import (
     ensure_valid_checkpointer,
 )
 from langgraph.typing import ContextT, InputT, OutputT, StateT
-from langgraph.warnings import LangGraphDeprecatedSinceV10
+from langgraph.warnings import LangGraphDeprecatedSinceV10, LangGraphDeprecatedSinceV13
 
 __all__ = ("NodeBuilder", "Pregel")
 
@@ -3612,7 +3611,6 @@ class Pregel(
                 await asyncio.shield(run_manager.on_chain_error(e))
             raise
 
-    @beta(message="The v3 streaming protocol on Pregel is experimental.")
     def _pregel_stream_v3(
         self,
         input: InputT | Command | None,
@@ -3631,10 +3629,6 @@ class Pregel(
         ``subgraphs`` since v3 owns them (``stream_mode`` is derived from the
         transformer mux; ``subgraphs`` is always True so nested namespaces
         flow through scoped muxes).
-
-        !!! warning
-
-            The v3 streaming protocol is experimental and may change.
         """
         parent_ns = _resolve_parent_ns(self.config, config)
         compiled_factories = _normalize_stream_transformer_factories(
@@ -3668,7 +3662,6 @@ class Pregel(
         )
         return GraphRunStream(graph_iter, mux)
 
-    @beta(message="The v3 streaming protocol on Pregel is experimental.")
     async def _apregel_stream_v3(
         self,
         input: InputT | Command | None,
@@ -3687,10 +3680,6 @@ class Pregel(
         ``subgraphs`` since v3 owns them (``stream_mode`` is derived from the
         transformer mux; ``subgraphs`` is always True so nested namespaces
         flow through scoped muxes).
-
-        !!! warning
-
-            The v3 streaming protocol is experimental and may change.
         """
         parent_ns = _resolve_parent_ns(self.config, config)
         compiled_factories = _normalize_stream_transformer_factories(
@@ -3764,9 +3753,12 @@ class Pregel(
         `GraphRunStream` whose typed projections the caller drives by
         iterating — no background thread.
 
-        !!! warning
+        !!! warning "Deprecated v3 streaming API"
 
-            The `version="v3"` API is experimental and may change.
+            `version="v3"` is deprecated and will be removed in LangGraph
+            1.4.0. Use `stream()` with `stream_mode` and `version="v2"`
+            instead. See the
+            [migration guide](https://docs.langchain.com/oss/python/migrate/event-streaming).
 
         Builds a `StreamMux` from the built-in transformers, this
         graph's compile-time `stream_transformers`, and any additional
@@ -3781,9 +3773,8 @@ class Pregel(
             `BaseChatModel.invoke` through the v2 event protocol, so
             the inner v1 handler does not see `on_llm_new_token`
             chunks. The inner stream still yields a finalized message
-            via `on_llm_end`. Use `stream_events(version="v3")` for the
-            inner graph as well, or call `chat_model.stream(...)`
-            explicitly, to get token-level streaming.
+            via `on_llm_end`. Call `chat_model.stream(...)` explicitly
+            to get token-level streaming.
 
         Args:
             input: Graph input.
@@ -3823,6 +3814,13 @@ class Pregel(
             v1/v2 path is not implemented in langchain-core.
         """
         if version == "v3":
+            warnings.warn(
+                '`stream_events(version="v3")` is deprecated. Use `stream()` with '
+                '`stream_mode` and `version="v2"` instead. See '
+                "https://docs.langchain.com/oss/python/migrate/event-streaming",
+                category=LangGraphDeprecatedSinceV13,
+                stacklevel=2,
+            )
             _reject_v3_invariant_kwargs(kwargs)
             return self._pregel_stream_v3(
                 input,
@@ -3873,13 +3871,23 @@ class Pregel(
         limitation as the sync path applies — see `stream_events` for
         details.
 
-        !!! warning
+        !!! warning "Deprecated v3 streaming API"
 
-            The `version="v3"` API is experimental and may change.
+            `version="v3"` is deprecated and will be removed in LangGraph
+            1.4.0. Use `astream()` with `stream_mode` and `version="v2"`
+            instead. See the
+            [migration guide](https://docs.langchain.com/oss/python/migrate/event-streaming).
 
         See `stream_events` for full argument and return documentation.
         """
         if version == "v3":
+            warnings.warn(
+                '`astream_events(version="v3")` is deprecated. Use `astream()` with '
+                '`stream_mode` and `version="v2"` instead. See '
+                "https://docs.langchain.com/oss/python/migrate/event-streaming",
+                category=LangGraphDeprecatedSinceV13,
+                stacklevel=2,
+            )
             _reject_v3_invariant_kwargs(kwargs)
             return self._apregel_stream_v3(
                 input,

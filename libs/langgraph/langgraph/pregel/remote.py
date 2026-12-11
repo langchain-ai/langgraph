@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import warnings
 from collections.abc import AsyncIterator, Iterator, Sequence
 from dataclasses import asdict
 from typing import (
@@ -71,6 +72,7 @@ from langgraph.types import (
     StreamMode,
     StreamPart,
 )
+from langgraph.warnings import LangGraphDeprecatedSinceV13
 
 logger = logging.getLogger(__name__)
 
@@ -1050,9 +1052,23 @@ class RemoteGraph(PregelProtocol):
         For `version="v3"`, returns a `_RemoteGraphRunStream` whose surface
         matches the local `GraphRunStream`. For other versions, delegates to
         `Runnable.stream_events`.
+
+        !!! warning "Deprecated v3 streaming API"
+
+            `version="v3"` is deprecated and will be removed in LangGraph
+            1.4.0. Use `stream()` with `stream_mode` and `version="v2"`
+            instead. See the
+            [migration guide](https://docs.langchain.com/oss/python/migrate/event-streaming).
         """
         if version != "v3":
             return super().stream_events(input, config, version=version, **kwargs)
+        warnings.warn(
+            '`stream_events(version="v3")` is deprecated. Use `stream()` with '
+            '`stream_mode` and `version="v2"` instead. See '
+            "https://docs.langchain.com/oss/python/migrate/event-streaming",
+            category=LangGraphDeprecatedSinceV13,
+            stacklevel=2,
+        )
         self._reject_v3_unsupported(
             control=control,
             transformers=transformers,
@@ -1098,13 +1114,26 @@ class RemoteGraph(PregelProtocol):
         the local `Pregel.astream_events(version="v3")` awaitable contract:
         `async with await rg.astream_events(..., version="v3") as run`. For
         `version="v1"`/`"v2"`, raises NotImplementedError (use `astream`).
+
+        !!! warning "Deprecated v3 streaming API"
+
+            `version="v3"` is deprecated and will be removed in LangGraph
+            1.4.0. Use `astream()` with `stream_mode` and `version="v2"`
+            instead. See the
+            [migration guide](https://docs.langchain.com/oss/python/migrate/event-streaming).
         """
         if version != "v3":
             raise NotImplementedError(
                 f"RemoteGraph.astream_events(version={version!r}) is not "
-                "implemented; use astream() for v1/v2 streaming or "
-                "version='v3'."
+                "implemented; use astream() for v1/v2 streaming."
             )
+        warnings.warn(
+            '`astream_events(version="v3")` is deprecated. Use `astream()` with '
+            '`stream_mode` and `version="v2"` instead. See '
+            "https://docs.langchain.com/oss/python/migrate/event-streaming",
+            category=LangGraphDeprecatedSinceV13,
+            stacklevel=2,
+        )
         self._reject_v3_unsupported(
             control=control,
             transformers=transformers,
