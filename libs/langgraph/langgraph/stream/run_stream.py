@@ -5,8 +5,6 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mappin
 from types import MappingProxyType, TracebackType
 from typing import TYPE_CHECKING, Any, NoReturn
 
-from langchain_core._api import beta
-
 from langgraph.stream._convert import convert_to_protocol_event
 from langgraph.stream._mux import StreamMux
 from langgraph.stream._types import ProtocolEvent
@@ -53,7 +51,6 @@ def _raise_missing_projection(run: object, name: str) -> NoReturn:
     )
 
 
-@beta(message="The v3 streaming protocol on Pregel is experimental.")
 class GraphRunStream:
     """Sync run stream with caller-driven pumping.
 
@@ -68,10 +65,12 @@ class GraphRunStream:
     projections (those with `_native = True`) are also set as direct
     attributes on this instance (e.g. `run.values`, `run.messages`).
 
-    !!! warning
+    !!! warning "Deprecated v3 streaming API"
 
         Returned by `Pregel.stream_events(version="v3")`, which is
-        experimental and may change.
+        deprecated and will be removed in LangGraph 1.4.0. Use `stream()`
+        with `stream_mode` and `version="v2"` instead. See the
+        [migration guide](https://docs.langchain.com/oss/python/migrate/event-streaming).
     """
 
     # Native projections, attached dynamically by the `setattr` loop in
@@ -353,7 +352,6 @@ class GraphRunStream:
                 ch._subscribed = False
 
 
-@beta(message="The v3 streaming protocol on Pregel is experimental.")
 class AsyncGraphRunStream:
     """Async run stream with caller-driven pumping.
 
@@ -376,10 +374,12 @@ class AsyncGraphRunStream:
             ...
     ```
 
-    !!! warning
+    !!! warning "Deprecated v3 streaming API"
 
         Awaited from `Pregel.astream_events(version="v3")`, which is
-        experimental and may change.
+        deprecated and will be removed in LangGraph 1.4.0. Use `astream()`
+        with `stream_mode` and `version="v2"` instead. See the
+        [migration guide](https://docs.langchain.com/oss/python/migrate/event-streaming).
     """
 
     # Native projections, attached dynamically by the `setattr` loop in

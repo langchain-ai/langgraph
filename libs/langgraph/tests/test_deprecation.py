@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import re
 import warnings
 from typing import Any, NotRequired, Optional
+from unittest.mock import MagicMock
 
 import pytest
 from langchain_core.runnables import RunnableConfig
+from langgraph_sdk import get_client, get_sync_client
 from pytest_mock import MockerFixture
 from typing_extensions import TypedDict
 
@@ -14,15 +17,43 @@ from langgraph.func import entrypoint, task
 from langgraph.graph import StateGraph
 from langgraph.graph.message import MessageGraph
 from langgraph.pregel import NodeBuilder, Pregel
+from langgraph.pregel.remote import RemoteGraph
+from langgraph.stream import UpdatesTransformer
 from langgraph.types import GraphOutput, Interrupt, RetryPolicy
 from langgraph.warnings import (
     LangGraphDeprecatedSinceV05,
     LangGraphDeprecatedSinceV10,
     LangGraphDeprecatedSinceV11,
+    LangGraphDeprecatedSinceV13,
 )
 
 
 class PlainState(TypedDict): ...
+
+
+class ValueState(TypedDict):
+    value: str
+
+
+_STREAM_EVENTS_V3_DEPRECATION = re.escape(
+    '`stream_events(version="v3")` is deprecated. Use `stream()` with '
+    '`stream_mode` and `version="v2"` instead. See '
+    "https://docs.langchain.com/oss/python/migrate/event-streaming. "
+    "Deprecated in LangGraph V1.3 to be removed in V1.4."
+)
+_ASTREAM_EVENTS_V3_DEPRECATION = re.escape(
+    '`astream_events(version="v3")` is deprecated. Use `astream()` with '
+    '`stream_mode` and `version="v2"` instead. See '
+    "https://docs.langchain.com/oss/python/migrate/event-streaming. "
+    "Deprecated in LangGraph V1.3 to be removed in V1.4."
+)
+
+
+def _shout_graph_builder() -> StateGraph[ValueState, None, ValueState, ValueState]:
+    builder = StateGraph(ValueState)
+    builder.add_node("shout", lambda state: {"value": state["value"] + "!"})
+    builder.set_entry_point("shout")
+    return builder
 
 
 def test_add_node_retry_arg() -> None:
@@ -377,3 +408,69 @@ def test_graph_output_getitem_interrupt_deprecation() -> None:
         match=r"Accessing GraphOutput via `result\[key\]` is deprecated",
     ):
         assert output["__interrupt__"] == interrupts
+
+
+def test_stream_events_v3_deprecation() -> None:
+    graph = _shout_graph_builder().compile()
+
+    with pytest.warns(
+        LangGraphDeprecatedSinceV13, match=_STREAM_EVENTS_V3_DEPRECATION
+    ) as record:
+        run = graph.stream_events({"value": "hi"}, version="v3")
+
+    assert [(w.category, w.filename) for w in record] == [
+        (LangGraphDeprecatedSinceV13, __file__)
+    ]
+    assert run.output == {"value": "hi!"}
+
+
+@pytest.mark.anyio
+async def test_astream_events_v3_deprecation() -> None:
+    graph = _shout_graph_builder().compile()
+
+    with pytest.warns(
+        LangGraphDeprecatedSinceV13, match=_ASTREAM_EVENTS_V3_DEPRECATION
+    ) as record:
+        run = await graph.astream_events({"value": "hi"}, version="v3")
+
+    assert [(w.category, w.filename) for w in record] == [
+        (LangGraphDeprecatedSinceV13, __file__)
+    ]
+    assert await run.output() == {"value": "hi!"}
+
+
+def test_remote_graph_stream_events_v3_deprecation() -> None:
+    with get_sync_client(url="https://example.com", api_key=None) as sync_client:
+        remote = RemoteGraph("agent", client=MagicMock(), sync_client=sync_client)
+
+        with pytest.warns(
+            LangGraphDeprecatedSinceV13, match=_STREAM_EVENTS_V3_DEPRECATION
+        ) as record:
+            remote.stream_events({"value": "hi"}, version="v3")
+
+    assert [(w.category, w.filename) for w in record] == [
+        (LangGraphDeprecatedSinceV13, __file__)
+    ]
+
+
+@pytest.mark.anyio
+async def test_remote_graph_astream_events_v3_deprecation() -> None:
+    async with get_client(url="https://example.com", api_key=None) as client:
+        remote = RemoteGraph("agent", client=client, sync_client=MagicMock())
+
+        with pytest.warns(
+            LangGraphDeprecatedSinceV13, match=_ASTREAM_EVENTS_V3_DEPRECATION
+        ) as record:
+            await remote.astream_events({"value": "hi"}, version="v3")
+
+    assert [(w.category, w.filename) for w in record] == [
+        (LangGraphDeprecatedSinceV13, __file__)
+    ]
+
+
+def test_compile_with_transformers_does_not_warn() -> None:
+    builder = _shout_graph_builder()
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        builder.compile(transformers=[UpdatesTransformer])

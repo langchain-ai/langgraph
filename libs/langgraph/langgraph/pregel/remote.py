@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import logging
+import warnings
 from collections.abc import AsyncIterator, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import asdict
 from typing import (
     Any,
@@ -71,6 +73,7 @@ from langgraph.types import (
     StreamMode,
     StreamPart,
 )
+from langgraph.warnings import LangGraphDeprecatedSinceV13
 
 logger = logging.getLogger(__name__)
 
@@ -1050,9 +1053,23 @@ class RemoteGraph(PregelProtocol):
         For `version="v3"`, returns a `_RemoteGraphRunStream` whose surface
         matches the local `GraphRunStream`. For other versions, delegates to
         `Runnable.stream_events`.
+
+        !!! warning "Deprecated v3 streaming API"
+
+            `version="v3"` is deprecated and will be removed in LangGraph
+            1.4.0. Use `stream()` with `stream_mode` and `version="v2"`
+            instead. See the
+            [migration guide](https://docs.langchain.com/oss/python/migrate/event-streaming).
         """
         if version != "v3":
             return super().stream_events(input, config, version=version, **kwargs)
+        warnings.warn(
+            '`stream_events(version="v3")` is deprecated. Use `stream()` with '
+            '`stream_mode` and `version="v2"` instead. See '
+            "https://docs.langchain.com/oss/python/migrate/event-streaming",
+            category=LangGraphDeprecatedSinceV13,
+            stacklevel=2,
+        )
         self._reject_v3_unsupported(
             control=control,
             transformers=transformers,
@@ -1066,11 +1083,12 @@ class RemoteGraph(PregelProtocol):
         merged_headers = (
             _merge_tracing_headers(headers) if self.distributed_tracing else headers
         )
-        sdk_thread = sync_client.threads.stream(
-            thread_id=thread_id,
-            assistant_id=self.assistant_id,
-            headers=merged_headers,
-        )
+        with _hide_sdk_threads_stream_warning():
+            sdk_thread = sync_client.threads.stream(
+                thread_id=thread_id,
+                assistant_id=self.assistant_id,
+                headers=merged_headers,
+            )
         return _RemoteGraphRunStream(
             sync_client=sync_client,
             sdk_thread=sdk_thread,
@@ -1098,13 +1116,26 @@ class RemoteGraph(PregelProtocol):
         the local `Pregel.astream_events(version="v3")` awaitable contract:
         `async with await rg.astream_events(..., version="v3") as run`. For
         `version="v1"`/`"v2"`, raises NotImplementedError (use `astream`).
+
+        !!! warning "Deprecated v3 streaming API"
+
+            `version="v3"` is deprecated and will be removed in LangGraph
+            1.4.0. Use `astream()` with `stream_mode` and `version="v2"`
+            instead. See the
+            [migration guide](https://docs.langchain.com/oss/python/migrate/event-streaming).
         """
         if version != "v3":
             raise NotImplementedError(
                 f"RemoteGraph.astream_events(version={version!r}) is not "
-                "implemented; use astream() for v1/v2 streaming or "
-                "version='v3'."
+                "implemented; use astream() for v1/v2 streaming."
             )
+        warnings.warn(
+            '`astream_events(version="v3")` is deprecated. Use `astream()` with '
+            '`stream_mode` and `version="v2"` instead. See '
+            "https://docs.langchain.com/oss/python/migrate/event-streaming",
+            category=LangGraphDeprecatedSinceV13,
+            stacklevel=2,
+        )
         self._reject_v3_unsupported(
             control=control,
             transformers=transformers,
@@ -1118,11 +1149,12 @@ class RemoteGraph(PregelProtocol):
         merged_headers = (
             _merge_tracing_headers(headers) if self.distributed_tracing else headers
         )
-        sdk_thread = client.threads.stream(
-            thread_id=thread_id,
-            assistant_id=self.assistant_id,
-            headers=merged_headers,
-        )
+        with _hide_sdk_threads_stream_warning():
+            sdk_thread = client.threads.stream(
+                thread_id=thread_id,
+                assistant_id=self.assistant_id,
+                headers=merged_headers,
+            )
         return _AsyncRemoteGraphRunStream(
             client=client,
             sdk_thread=sdk_thread,
@@ -1294,6 +1326,20 @@ class RemoteGraph(PregelProtocol):
         except UnboundLocalError:
             logger.warning("No events received from remote graph")
             return None
+
+
+@contextmanager
+def _hide_sdk_threads_stream_warning() -> Iterator[None]:
+    # RemoteGraph raises its own v3 warning, which names the way off v3. The
+    # SDK's would point the caller at a `client.threads.stream()` call they
+    # never made.
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message=r"`client\.threads\.stream\(\)` is deprecated",
+            category=DeprecationWarning,
+        )
+        yield
 
 
 def _merge_tracing_headers(headers: dict[str, str] | None) -> dict[str, str] | None:
