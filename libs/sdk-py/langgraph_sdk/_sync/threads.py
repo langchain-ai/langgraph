@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+import warnings
 from collections.abc import Iterator, Mapping, Sequence
 from typing import Any, Literal, overload
 
@@ -761,6 +762,13 @@ class SyncThreadsClient:
     ) -> SyncThreadStream:
         """Open a v3 thread-centric streaming session.
 
+        !!! warning "Deprecated"
+            `client.threads.stream()` is deprecated and will be removed in
+            langgraph-sdk 0.5.0. Use `client.runs.stream()` to start a run and
+            stream it, `client.runs.join_stream()` to rejoin a run's stream, or
+            `client.threads.join_stream()` to follow every run on a thread. See
+            the [migration guide](https://docs.langchain.com/oss/python/migrate/event-streaming).
+
         Args:
             thread_id: optional explicit thread identifier. Defaults to a
                 fresh UUIDv4.
@@ -773,6 +781,15 @@ class SyncThreadsClient:
         Returns:
             A `SyncThreadStream` to use as a context manager.
         """
+        warnings.warn(
+            "`client.threads.stream()` is deprecated and will be removed in "
+            "langgraph-sdk 0.5.0. Use `client.runs.stream()` to start a run and "
+            "stream it, `client.runs.join_stream()` to rejoin a run's stream, or "
+            "`client.threads.join_stream()` to follow every run on a thread. "
+            "See https://docs.langchain.com/oss/python/migrate/event-streaming",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         if transport not in ("sse", "websocket"):
             raise ValueError("transport must be 'sse' or 'websocket'.")
         return SyncThreadStream(

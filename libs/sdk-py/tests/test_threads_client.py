@@ -182,3 +182,35 @@ def test_sync_threads_get_history_select():
         threads_client.get_history("thread_123")
 
     assert bodies == [{"limit": 10, "select": ["values.messages"]}, {"limit": 10}]
+
+
+def _assert_threads_stream_deprecation(record: pytest.WarningsRecorder) -> None:
+    assert [w.category for w in record] == [DeprecationWarning]
+    warning = record[0]
+    assert str(warning.message).startswith(
+        "`client.threads.stream()` is deprecated and will be removed in "
+        "langgraph-sdk 0.5.0. Use `client.runs.stream()`"
+    )
+    assert str(warning.message).endswith(
+        "https://docs.langchain.com/oss/python/migrate/event-streaming"
+    )
+    assert warning.filename == __file__
+
+
+@pytest.mark.asyncio
+async def test_async_threads_stream_warns_deprecation():
+    async with httpx.AsyncClient(base_url="https://example.com") as client:
+        threads_client = ThreadsClient(HttpClient(client))
+        with pytest.warns(DeprecationWarning) as record:
+            threads_client.stream(assistant_id="agent")
+
+    _assert_threads_stream_deprecation(record)
+
+
+def test_sync_threads_stream_warns_deprecation():
+    with httpx.Client(base_url="https://example.com") as client:
+        threads_client = SyncThreadsClient(SyncHttpClient(client))
+        with pytest.warns(DeprecationWarning) as record:
+            threads_client.stream(assistant_id="agent")
+
+    _assert_threads_stream_deprecation(record)

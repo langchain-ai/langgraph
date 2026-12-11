@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+import warnings
 from collections.abc import AsyncIterator, Mapping, Sequence
 from typing import Any, Literal, overload
 
@@ -774,6 +775,13 @@ class ThreadsClient:
     ) -> AsyncThreadStream:
         """Open a v3 thread-centric streaming session.
 
+        !!! warning "Deprecated"
+            `client.threads.stream()` is deprecated and will be removed in
+            langgraph-sdk 0.5.0. Use `client.runs.stream()` to start a run and
+            stream it, `client.runs.join_stream()` to rejoin a run's stream, or
+            `client.threads.join_stream()` to follow every run on a thread. See
+            the [migration guide](https://docs.langchain.com/oss/python/migrate/event-streaming).
+
         When `thread_id` is None, a fresh UUIDv4 is minted client-side and
         included in the URL of subsequent `POST /threads/{thread_id}/...`
         calls. The server creates the thread row lazily on the first
@@ -797,6 +805,15 @@ class ThreadsClient:
         Returns:
             An `AsyncThreadStream` to use as an async context manager.
         """
+        warnings.warn(
+            "`client.threads.stream()` is deprecated and will be removed in "
+            "langgraph-sdk 0.5.0. Use `client.runs.stream()` to start a run and "
+            "stream it, `client.runs.join_stream()` to rejoin a run's stream, or "
+            "`client.threads.join_stream()` to follow every run on a thread. "
+            "See https://docs.langchain.com/oss/python/migrate/event-streaming",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         if transport not in ("sse", "websocket"):
             raise ValueError("transport must be 'sse' or 'websocket'.")
         return AsyncThreadStream(
