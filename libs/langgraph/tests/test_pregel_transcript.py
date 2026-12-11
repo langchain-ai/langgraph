@@ -413,15 +413,29 @@ from langgraph.graph import START, StateGraph, add_messages
 class State(TypedDict):
     messages: Annotated[list, add_messages]
 
-graph = (
-    StateGraph(State)
-    .add_node("reply", lambda state: {"messages": [("ai", "hi")]})
-    .add_edge(START, "reply")
-    .compile(checkpointer=langgraph.checkpoint.memory.InMemorySaver())
-)
+class FailingSaver(langgraph.checkpoint.memory.InMemorySaver):
+    def put(self, *args):
+        raise ConnectionError("the save failed")
+
+def build(saver):
+    return (
+        StateGraph(State)
+        .add_node("reply", lambda state: {"messages": [("ai", "hi")]})
+        .add_edge(START, "reply")
+        .compile(checkpointer=saver)
+    )
+
 config = {"configurable": {"thread_id": "t"}}
+graph = build(langgraph.checkpoint.memory.InMemorySaver())
 graph.invoke({"messages": [("user", "hi")]}, config)
 assert len(graph.get_state(config).values["messages"]) == 2
+
+try:
+    build(FailingSaver()).invoke({"messages": [("user", "hi")]}, config)
+except ConnectionError:
+    pass
+else:
+    raise AssertionError("the failed save raised nothing")
 """
     subprocess.run([sys.executable, "-c", script], check=True)
 
@@ -593,7 +607,8 @@ Race = Callable[[type, InMemorySaver, Overlap], CompiledStateGraph]
 # loaded and the late run's save comes second. `approve_then_reply` saves a
 # step with no messages before its append, and `ask_reply_then_edit_the_answer`
 # goes on after the append with a step with no messages and an edit of the
-# message it appended.
+# message it appended. Saves lag 10 ms, so with "async" the late run makes its
+# later checkpoints before its conflict is known.
 RACES: dict[str, Race] = {
     "ask_then_reply": ask_then_reply,
     "approve_then_reply": approve_then_reply,

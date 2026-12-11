@@ -517,8 +517,9 @@ class TranscriptForks:
     its own messages, as it would with `add_messages`.
 
     The channels never learn of the fork. Their later checkpoints still name the
-    old transcript, some made before the conflict was known, so each `put` moves
-    them onto the fork.
+    old transcript, some made before the conflict was known, so each `put`
+    rewrites the writes of the checkpoint it is given, in place, to name the
+    fork.
     """
 
     def __init__(self, parent: Checkpoint | None) -> None:
