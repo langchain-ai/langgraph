@@ -81,11 +81,12 @@ async def test_get_tuple_config_structure(saver: BaseCheckpointSaver) -> None:
     tup = await saver.aget_tuple(stored)
     assert tup is not None
     conf = tup.config["configurable"]
-    assert conf["thread_id"] == tid
+    # str(): savers may return ids as UUID objects.
+    assert str(conf["thread_id"]) == tid
     assert conf.get("checkpoint_ns", "") == "", (
         f"Expected checkpoint_ns='', got {conf.get('checkpoint_ns')!r}"
     )
-    assert conf["checkpoint_id"] == cp["id"]
+    assert str(conf["checkpoint_id"]) == cp["id"]
 
 
 async def test_get_tuple_checkpoint_fields(saver: BaseCheckpointSaver) -> None:
@@ -143,9 +144,8 @@ async def test_get_tuple_parent_config(saver: BaseCheckpointSaver) -> None:
     tup2 = await saver.aget_tuple(stored2)
     assert tup2 is not None
     assert tup2.parent_config is not None
-    assert (
-        tup2.parent_config["configurable"]["checkpoint_id"]
-        == stored1["configurable"]["checkpoint_id"]
+    assert str(tup2.parent_config["configurable"]["checkpoint_id"]) == str(
+        stored1["configurable"]["checkpoint_id"]
     )
 
 
