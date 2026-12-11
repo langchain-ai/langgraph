@@ -1,8 +1,9 @@
+import asyncio
 import itertools
 import subprocess
 import sys
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Annotated, Any
 
 import pytest
@@ -11,6 +12,7 @@ from langchain_core.messages import (
     AnyMessage,
     HumanMessage,
     RemoveMessage,
+    ToolMessage,
 )
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import Checkpoint, CheckpointMetadata
@@ -20,9 +22,17 @@ from typing_extensions import TypedDict
 
 from langgraph.channels.transcript import TranscriptChannel
 from langgraph.graph import START, StateGraph
-from langgraph.graph.message import add_messages, input_message_id
+from langgraph.graph.message import REMOVE_ALL_MESSAGES, add_messages, input_message_id
 from langgraph.graph.state import CompiledStateGraph
-from langgraph.types import Command, Durability, StateUpdate, interrupt
+from langgraph.types import (
+    Command,
+    Durability,
+    Overwrite,
+    Send,
+    StateSnapshot,
+    StateUpdate,
+    interrupt,
+)
 
 pytestmark = pytest.mark.anyio
 
@@ -351,6 +361,745 @@ def test_resending_a_saved_message_returns_and_streams_like_add_messages(
         return returned, streamed
 
     assert resend(State) == resend(PlainState)
+
+
+class Api:
+    """Drives a graph through its sync or its async methods."""
+
+    def __init__(self, compiled: CompiledStateGraph, *, use_async: bool) -> None:
+        self.compiled = compiled
+        self.use_async = use_async
+
+    async def invoke(
+        self, input: Any, config: RunnableConfig = CONFIG, **kwargs: Any
+    ) -> Any:
+        if self.use_async:
+            return await self.compiled.ainvoke(input, config, **kwargs)
+        return self.compiled.invoke(input, config, **kwargs)
+
+    async def get_state(self, config: RunnableConfig = CONFIG) -> StateSnapshot:
+        if self.use_async:
+            return await self.compiled.aget_state(config)
+        return self.compiled.get_state(config)
+
+    async def update_state(
+        self, config: RunnableConfig, values: Any, as_node: str
+    ) -> RunnableConfig:
+        if self.use_async:
+            return await self.compiled.aupdate_state(config, values, as_node)
+        return self.compiled.update_state(config, values, as_node)
+
+    async def bulk_update_state(
+        self, config: RunnableConfig, supersteps: Sequence[Sequence[StateUpdate]]
+    ) -> RunnableConfig:
+        if self.use_async:
+            return await self.compiled.abulk_update_state(config, supersteps)
+        return self.compiled.bulk_update_state(config, supersteps)
+
+    async def history(self) -> list[tuple[Any, ...]]:
+        if self.use_async:
+            return await ahistory(self.compiled)
+        return history(self.compiled)
+
+    async def latest(self, before: str | None = None) -> RunnableConfig:
+        if self.use_async:
+            snapshots = [s async for s in self.compiled.aget_state_history(CONFIG)]
+        else:
+            snapshots = list(self.compiled.get_state_history(CONFIG))
+        return next(
+            s.config for s in snapshots if before is None or s.next == (before,)
+        )
+
+
+@pytest.fixture(params=[False, True], ids=["invoke", "ainvoke"])
+def use_async(request: pytest.FixtureRequest) -> bool:
+    return request.param
+
+
+async def assert_api_matches_add_messages(
+    use_async: bool,
+    build: Graph,
+    scenario: Callable[[Api], Awaitable[Any]],
+    saver: RecordingSaver | None = None,
+    plain_saver: InMemorySaver | None = None,
+) -> RecordingSaver:
+    saver = RecordingSaver() if saver is None else saver
+    plain_saver = InMemorySaver() if plain_saver is None else plain_saver
+    graph = Api(build(State, saver), use_async=use_async)
+    plain = Api(build(PlainState, plain_saver), use_async=use_async)
+
+    assert await scenario(graph) == await scenario(plain)
+    assert await graph.history() == await plain.history()
+    return saver
+
+
+@pytest.mark.parametrize("replay", [False, True], ids=["new_input", "replay"])
+async def test_a_run_from_an_older_checkpoint_forks_and_both_branches_keep_appending(
+    use_async: bool, durability: Durability, replay: bool
+) -> None:
+    async def scenario(graph: Api) -> list[Any]:
+        await graph.invoke({"messages": [HumanMessage("hi", id="h")]})
+        end_of_first_run = await graph.latest()
+        await graph.invoke({"messages": [HumanMessage("again", id="h-1")]})
+        old_branch = await graph.latest()
+        if replay:
+            middle_of_second_run = await graph.latest(before="second")
+            await graph.invoke(None, middle_of_second_run, durability=durability)
+        else:
+            instead = {"messages": [HumanMessage("instead", id="h-2")]}
+            await graph.invoke(instead, end_of_first_run, durability=durability)
+        new_branch = await graph.latest()
+        read_back = [
+            (await graph.get_state(head)).values for head in (old_branch, new_branch)
+        ]
+        for head in (old_branch, new_branch):
+            more = {"messages": [HumanMessage("more", id="more")]}
+            await graph.invoke(more, head, durability=durability)
+        return read_back
+
+    saver = await assert_api_matches_add_messages(use_async, two_replies, scenario)
+
+    assert_each_entry_sent_once(saver)
+    assert len(saver.transcript_ids) == 2
+
+
+# Each row is the messages of one `update_state` call as node `first`, then a
+# run. The count is how many transcripts the thread ends with when the update
+# is on the latest checkpoint: 1 if the update kept its messages, 2 if it
+# forked. On the older checkpoint before `second`, whose transcript already
+# holds a later message, every row ends with 2.
+UPDATES = [
+    pytest.param(lambda saved: [HumanMessage("note", id="note")], 1, id="append"),
+    pytest.param(lambda saved: [AIMessage("fixed", id="ai-0")], 2, id="edit"),
+    pytest.param(lambda saved: [RemoveMessage(id="ai-0")], 2, id="remove"),
+    pytest.param(lambda saved: [RemoveMessage(id=saved[-1].id)], 2, id="remove_last"),
+    pytest.param(
+        lambda saved: [
+            RemoveMessage(id=REMOVE_ALL_MESSAGES),
+            HumanMessage("summary", id="summary"),
+        ],
+        2,
+        id="remove_all",
+    ),
+    pytest.param(
+        lambda saved: Overwrite([HumanMessage("only", id="only")]), 2, id="overwrite"
+    ),
+    pytest.param(
+        lambda saved: Overwrite([*saved, HumanMessage("more", id="more")]),
+        1,
+        id="overwrite_with_more",
+    ),
+    pytest.param(lambda saved: Overwrite(saved), 1, id="overwrite_unchanged"),
+    pytest.param(lambda saved: saved, 1, id="resend_unchanged"),
+]
+
+
+@pytest.mark.parametrize("older", [False, True], ids=["latest", "older"])
+@pytest.mark.parametrize(("update", "transcripts"), UPDATES)
+async def test_a_thread_forks_after_update_state_unless_it_kept_the_latest_messages(
+    use_async: bool,
+    older: bool,
+    update: Callable[[list[AnyMessage]], Any],
+    transcripts: int,
+) -> None:
+    async def scenario(graph: Api) -> None:
+        await graph.invoke({"messages": [HumanMessage("hi", id="h")]})
+        target = await graph.latest(before="second" if older else None)
+        saved = (await graph.get_state(target)).values["messages"]
+        await graph.update_state(target, {"messages": update(saved)}, "first")
+        await graph.invoke({"messages": [HumanMessage("next", id="h-1")]})
+
+    saver = await assert_api_matches_add_messages(use_async, two_replies, scenario)
+
+    assert_each_entry_sent_once(saver)
+    assert len(saver.transcript_ids) == (2 if older else transcripts)
+
+
+@pytest.mark.parametrize("older", [False, True], ids=["latest", "older"])
+async def test_a_copied_checkpoint_points_at_its_sources_messages_without_new_entries(
+    use_async: bool, older: bool
+) -> None:
+    saver = RecordingSaver()
+    graph = Api(two_replies(State, saver), use_async=use_async)
+    await graph.invoke({"messages": [HumanMessage("hi", id="h")]})
+    source = await graph.latest(before="second" if older else None)
+
+    copy = await graph.update_state(source, None, "__copy__")
+
+    assert saver.puts[-1] == []
+    assert saver.ref(copy) == saver.ref(source)
+    copied, original = [await graph.get_state(c) for c in (copy, source)]
+    assert copied.values == original.values
+
+
+def as_node(name: str, *messages: AnyMessage) -> StateUpdate:
+    return StateUpdate({"messages": list(messages)}, name)
+
+
+def human(name: str) -> HumanMessage:
+    return HumanMessage(name, id=name)
+
+
+# Each row is the supersteps of one `bulk_update_state` call, then a run. The
+# counts are how many transcripts the thread ends with when the call is on the
+# latest checkpoint and on the older one before `second`. Each superstep is
+# saved, so each one that changes a message saved before it forks again.
+BULK_UPDATES = [
+    pytest.param(
+        [[as_node("first", human("a"))], [as_node("second", human("b"))]],
+        1,
+        2,
+        id="appends",
+    ),
+    pytest.param(
+        [
+            [as_node("first", human("a")), as_node("second", human("b"))],
+            [as_node("first", human("c"))],
+        ],
+        1,
+        2,
+        id="two_updates_in_one_superstep",
+    ),
+    pytest.param(
+        [
+            [as_node("first", human("a"))],
+            [as_node("second", AIMessage("fixed", id="ai-0"))],
+            [as_node("first", RemoveMessage(id="a"))],
+        ],
+        3,
+        4,
+        id="append_edit_remove",
+    ),
+    pytest.param(
+        [
+            [as_node("first", RemoveMessage(id=REMOVE_ALL_MESSAGES), human("summary"))],
+            [as_node("first", human("c"))],
+        ],
+        2,
+        2,
+        id="remove_all_then_append",
+    ),
+    pytest.param(
+        [
+            [StateUpdate({"messages": Overwrite([human("only")])}, "first")],
+            [as_node("second", human("c"))],
+        ],
+        2,
+        2,
+        id="overwrite_then_append",
+    ),
+    pytest.param([[StateUpdate(None, "__copy__")]], 1, 2, id="copy"),
+    pytest.param(
+        [
+            [StateUpdate(None, "__copy__")],
+            [as_node("first", AIMessage("fixed", id="ai-0"))],
+        ],
+        2,
+        2,
+        id="copy_then_edit",
+    ),
+]
+
+
+@pytest.mark.parametrize("older", [False, True], ids=["latest", "older"])
+@pytest.mark.parametrize(("supersteps", "on_latest", "on_older"), BULK_UPDATES)
+async def test_bulk_update_state_forks_at_each_superstep_that_changes_a_saved_message(
+    use_async: bool,
+    older: bool,
+    supersteps: list[list[StateUpdate]],
+    on_latest: int,
+    on_older: int,
+) -> None:
+    async def scenario(graph: Api) -> None:
+        await graph.invoke({"messages": [HumanMessage("hi", id="h")]})
+        target = await graph.latest(before="second" if older else None)
+        await graph.bulk_update_state(target, supersteps)
+        await graph.invoke({"messages": [HumanMessage("next", id="h-1")]})
+
+    saver = await assert_api_matches_add_messages(use_async, two_replies, scenario)
+
+    assert_each_entry_sent_once(saver)
+    assert len(saver.transcript_ids) == (on_older if older else on_latest)
+
+
+class RollbackSaver(RecordingSaver):
+    """Adds the `delete_for_runs` a rollback calls, which `InMemorySaver` lacks.
+
+    With `drop_entries` it also drops every transcript entry that no remaining
+    checkpoint reads.
+    """
+
+    def __init__(self, *, drop_entries: bool = False) -> None:
+        super().__init__()
+        self.drop_entries = drop_entries
+
+    def delete_for_runs(self, run_ids: Sequence[str]) -> None:
+        for run_id in run_ids:
+            for saved in list(self.list(None, filter={"run_id": run_id})):
+                c = saved.config["configurable"]
+                key = (c["thread_id"], c["checkpoint_ns"], c["checkpoint_id"])
+                del self.storage[key[0]][key[1]][key[2]]
+                self.writes.pop(key, None)
+        if self.drop_entries:
+            self.drop_unread_entries()
+
+    def drop_unread_entries(self) -> None:
+        read: dict[tuple[str, str, str], int] = {}
+        for saved in self.list(None):
+            ref = saved.checkpoint["channel_values"].get("messages")
+            if ref is None:
+                continue
+            c = saved.config["configurable"]
+            transcript_id, head = ref.transcript_id, ref.head
+            while transcript_id is not None:
+                key = (c["thread_id"], c["checkpoint_ns"], transcript_id)
+                read[key] = max(read.get(key, 0), head)
+                fork = self.transcripts[key]
+                transcript_id, head = (
+                    (fork[0], min(head, fork[1])) if fork else (None, 0)
+                )
+        for key, entries in self.transcript_entries.items():
+            for seq in [s for s in entries if s > read.get(key, 0)]:
+                del entries[seq]
+
+
+class Stopped(Exception):
+    pass
+
+
+def reply_as(name: str) -> Callable[[dict], dict]:
+    def reply(state: dict) -> dict:
+        return {"messages": [AIMessage(name, id=f"{name}-{len(state['messages'])}")]}
+
+    return reply
+
+
+def first_then(second: Callable[..., Any]) -> Graph:
+    def build(schema: type, saver: InMemorySaver) -> CompiledStateGraph:
+        return (
+            StateGraph(schema)
+            .add_node("first", reply_as("first"))
+            .add_node("second", second)
+            .add_edge(START, "first")
+            .add_edge("first", "second")
+            .compile(checkpointer=saver)
+        )
+
+    return build
+
+
+def in_run(run_id: str) -> RunnableConfig:
+    return {**CONFIG, "metadata": {"run_id": run_id}}
+
+
+async def stop_the_second_run_then_run_again(
+    graph: Api,
+    durability: Durability,
+    stop: Callable[[Awaitable[Any]], Awaitable[None]],
+    rollback: str,
+) -> None:
+    hi = {"messages": [HumanMessage("hi", id="h")]}
+    await graph.invoke(hi, in_run("r1"), durability=durability)
+    again = {"messages": [HumanMessage("again", id="h-1")]}
+    await stop(graph.invoke(again, in_run("r2"), durability=durability))
+    if rollback != "none":
+        graph.compiled.checkpointer.delete_for_runs(["r2"])
+    more = {"messages": [HumanMessage("more", id="h-2")]}
+    await graph.invoke(more, in_run("r3"), durability=durability)
+
+
+# A run stops partway. The thread then keeps what it saved, or rolls the run
+# back by deleting its checkpoints, leaving or dropping the transcript entries
+# they pointed at. The count is how many transcripts the thread ends with after
+# one more run, which forks rather than overwrite entries left past its head.
+ROLLBACKS = [
+    pytest.param("none", 1, id="no_rollback"),
+    pytest.param("keep_entries", 2, id="rollback_keeping_entries"),
+    pytest.param("drop_entries", 1, id="rollback_dropping_entries"),
+]
+
+
+@pytest.mark.parametrize(("rollback", "transcripts"), ROLLBACKS)
+async def test_the_run_after_a_failed_run_continues_from_what_the_thread_kept(
+    use_async: bool, durability: Durability, rollback: str, transcripts: int
+) -> None:
+    def second(state: dict, config: RunnableConfig) -> dict:
+        if config["metadata"]["run_id"] == "r2":
+            raise Stopped
+        return reply_as("second")(state)
+
+    async def fail(run: Awaitable[Any]) -> None:
+        with pytest.raises(Stopped):
+            await run
+
+    saver = await assert_api_matches_add_messages(
+        use_async,
+        first_then(second),
+        lambda graph: stop_the_second_run_then_run_again(
+            graph, durability, fail, rollback
+        ),
+        saver=RollbackSaver(drop_entries=rollback == "drop_entries"),
+        plain_saver=RollbackSaver(),
+    )
+
+    assert len(saver.transcript_ids) == transcripts
+
+
+@pytest.mark.parametrize(("rollback", "transcripts"), ROLLBACKS)
+async def test_the_run_after_a_cancelled_run_continues_from_what_the_thread_kept(
+    durability: Durability, rollback: str, transcripts: int
+) -> None:
+    started = asyncio.Event()
+
+    async def second(state: dict, config: RunnableConfig) -> dict:
+        if config["metadata"]["run_id"] == "r2":
+            started.set()
+            await asyncio.Event().wait()
+        return reply_as("second")(state)
+
+    async def cancel(run: Awaitable[Any]) -> None:
+        started.clear()
+        task = asyncio.ensure_future(run)
+        await asyncio.wait_for(started.wait(), timeout=10)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    saver = await assert_api_matches_add_messages(
+        use_async=True,
+        build=first_then(second),
+        scenario=lambda graph: stop_the_second_run_then_run_again(
+            graph, durability, cancel, rollback
+        ),
+        saver=RollbackSaver(drop_entries=rollback == "drop_entries"),
+        plain_saver=RollbackSaver(),
+    )
+
+    assert len(saver.transcript_ids) == transcripts
+
+
+async def two_turns(graph: Api, durability: Durability, content: Any = "hi") -> None:
+    for turn in range(2):
+        message = HumanMessage(content, id=f"h-{turn}")
+        await graph.invoke({"messages": [message]}, durability=durability)
+        if (await graph.get_state()).next:
+            await graph.invoke(Command(resume="yes"), durability=durability)
+
+
+def three_writers(schema: type, saver: InMemorySaver) -> CompiledStateGraph:
+    builder = StateGraph(schema)
+    for name in ("a", "b", "c"):
+        builder.add_node(name, reply_as(name)).add_edge(START, name)
+    return builder.compile(checkpointer=saver)
+
+
+def fan_out(schema: type, saver: InMemorySaver) -> CompiledStateGraph:
+    def send(state: dict) -> list[Send]:
+        seen = len(state["messages"])
+        return [Send("worker", {"n": n, "seen": seen}) for n in range(3)]
+
+    def worker(task: dict) -> dict:
+        name = f"worker-{task['n']}"
+        return {"messages": [AIMessage(name, id=f"{name}-{task['seen']}")]}
+
+    return (
+        StateGraph(schema)
+        .add_node("worker", worker)
+        .add_conditional_edges(START, send, ["worker"])
+        .compile(checkpointer=saver)
+    )
+
+
+def ask_beside_a_reply(schema: type, saver: InMemorySaver) -> CompiledStateGraph:
+    def ask(state: dict) -> dict:
+        answer = interrupt("anything else?")
+        n = len(state["messages"])
+        return {"messages": [HumanMessage(answer, id=f"answer-{n}")]}
+
+    return (
+        StateGraph(schema)
+        .add_node("reply", reply_as("reply"))
+        .add_node("ask", ask)
+        .add_edge(START, "reply")
+        .add_edge(START, "ask")
+        .compile(checkpointer=saver)
+    )
+
+
+def edit_and_remove_beside_a_reply(
+    schema: type, saver: InMemorySaver
+) -> CompiledStateGraph:
+    def edit_first(state: dict) -> dict:
+        messages = state["messages"]
+        if len(messages) < 3:
+            return {}
+        return {"messages": [messages[0].model_copy(update={"content": "edited"})]}
+
+    def remove_second(state: dict) -> dict:
+        messages = state["messages"]
+        if len(messages) < 3:
+            return {}
+        return {"messages": [RemoveMessage(id=messages[1].id)]}
+
+    return (
+        StateGraph(schema)
+        .add_node("reply", reply_as("reply"))
+        .add_node(edit_first)
+        .add_node(remove_second)
+        .add_edge(START, "reply")
+        .add_edge(START, "edit_first")
+        .add_edge(START, "remove_second")
+        .compile(checkpointer=saver)
+    )
+
+
+# Graphs where several nodes write messages in one step, over two turns. The
+# count is how many transcripts the thread ends with: only the step that edits
+# a saved message forks.
+ONE_STEP_WRITERS = [
+    pytest.param(three_writers, 1, id="three_nodes"),
+    pytest.param(fan_out, 1, id="send_fan_out"),
+    pytest.param(ask_beside_a_reply, 1, id="interrupt_beside_a_reply"),
+    pytest.param(
+        edit_and_remove_beside_a_reply, 2, id="edit_and_remove_beside_a_reply"
+    ),
+]
+
+
+@pytest.mark.parametrize(("build", "transcripts"), ONE_STEP_WRITERS)
+async def test_writers_in_one_step_store_messages_in_add_messages_order(
+    use_async: bool, durability: Durability, build: Graph, transcripts: int
+) -> None:
+    saver = await assert_api_matches_add_messages(
+        use_async, build, lambda graph: two_turns(graph, durability)
+    )
+
+    assert_each_entry_sent_once(saver)
+    assert len(saver.transcript_ids) == transcripts
+
+
+def tool_agent(
+    rewrite: Callable[[list[AnyMessage]], list[AnyMessage]] = lambda messages: [],
+) -> Graph:
+    def build(schema: type, saver: InMemorySaver) -> CompiledStateGraph:
+        ids = itertools.count()
+
+        def model(state: dict) -> dict:
+            n = next(ids)
+            call = {"name": "read_file", "args": {}, "id": f"call-{n}"}
+            return {"messages": [AIMessage("", id=f"ai-{n}", tool_calls=[call])]}
+
+        def tool(state: dict) -> dict:
+            [call] = state["messages"][-1].tool_calls
+            result_id = f"result-{call['id']}"
+            result = ToolMessage("contents", tool_call_id=call["id"], id=result_id)
+            return {"messages": [result]}
+
+        def reply(state: dict) -> dict:
+            done = AIMessage("done", id=f"ai-{next(ids)}")
+            return {"messages": [*rewrite(state["messages"]), done]}
+
+        return (
+            StateGraph(schema)
+            .add_node(model)
+            .add_node(tool)
+            .add_node(reply)
+            .add_edge(START, "model")
+            .add_edge("model", "tool")
+            .add_edge("tool", "reply")
+            .compile(checkpointer=saver)
+        )
+
+    return build
+
+
+def replacing_last(kind: type, change: Callable[[Any], dict[str, Any]]) -> Graph:
+    def rewrite(messages: list[AnyMessage]) -> list[AnyMessage]:
+        last = next(m for m in reversed(messages) if isinstance(m, kind))
+        return [last.model_copy(update=change(last))]
+
+    return tool_agent(rewrite)
+
+
+def answering_unanswered_tool_calls(
+    schema: type, saver: InMemorySaver
+) -> CompiledStateGraph:
+    ids = itertools.count()
+
+    def patch(state: dict) -> dict:
+        messages = state["messages"]
+        answered = {m.tool_call_id for m in messages if isinstance(m, ToolMessage)}
+        patched: list[AnyMessage] = []
+        for m in messages:
+            patched.append(m)
+            for call in m.tool_calls if isinstance(m, AIMessage) else []:
+                if call["id"] not in answered:
+                    patched.append(
+                        ToolMessage(
+                            f"{call['name']} did not complete",
+                            tool_call_id=call["id"],
+                            id=f"placeholder-{call['id']}",
+                        )
+                    )
+        if len(patched) == len(messages):
+            return {}
+        return {"messages": [RemoveMessage(id=REMOVE_ALL_MESSAGES), *patched]}
+
+    def model(state: dict) -> dict:
+        n = next(ids)
+        call = {"name": "send_email", "args": {}, "id": f"call-{n}"}
+        return {"messages": [AIMessage("", id=f"ai-{n}", tool_calls=[call])]}
+
+    return (
+        StateGraph(schema)
+        .add_node(patch)
+        .add_node(model)
+        .add_edge(START, "patch")
+        .add_edge("patch", "model")
+        .compile(checkpointer=saver)
+    )
+
+
+def summarizing(schema: type, saver: InMemorySaver) -> CompiledStateGraph:
+    ids = itertools.count()
+
+    def summarize(state: dict) -> dict:
+        messages = state["messages"]
+        if len(messages) < 3:
+            return {}
+        summary = HumanMessage(
+            "summary",
+            id=f"summary-{len(messages)}",
+            additional_kwargs={"lc_source": "summarization"},
+        )
+        return {
+            "messages": [
+                RemoveMessage(id=REMOVE_ALL_MESSAGES),
+                summary,
+                *messages[-2:],
+            ]
+        }
+
+    def model(state: dict) -> dict:
+        return {"messages": [AIMessage("ok", id=f"ai-{next(ids)}")]}
+
+    return (
+        StateGraph(schema)
+        .add_node(summarize)
+        .add_node(model)
+        .add_edge(START, "summarize")
+        .add_edge("summarize", "model")
+        .compile(checkpointer=saver)
+    )
+
+
+def reviewing_tool_calls(schema: type, saver: InMemorySaver) -> CompiledStateGraph:
+    ids = itertools.count()
+
+    def model(state: dict) -> dict:
+        n = next(ids)
+        calls = [
+            {"name": "send_email", "args": {"to": "a"}, "id": f"send-{n}"},
+            {"name": "delete_file", "args": {}, "id": f"delete-{n}"},
+        ]
+        return {"messages": [AIMessage("", id=f"ai-{n}", tool_calls=calls)]}
+
+    def review(state: dict) -> dict:
+        call = state["messages"][-1]
+        to = interrupt("review")
+        send, delete = call.tool_calls
+        # Edits the saved call in place and writes the same object back, which
+        # the channel must still store as a change.
+        call.tool_calls = [{**send, "args": {"to": to}}]
+        rejected = ToolMessage(
+            "rejected", tool_call_id=delete["id"], id=f"rejected-{delete['id']}"
+        )
+        return {"messages": [call, rejected]}
+
+    return (
+        StateGraph(schema)
+        .add_node(model)
+        .add_node(review)
+        .add_edge(START, "model")
+        .add_edge("model", "review")
+        .compile(checkpointer=saver)
+    )
+
+
+SCREENSHOT = [
+    {"type": "text", "text": "what's wrong here?"},
+    {"type": "image", "base64": "aGk=", "mime_type": "image/png"},
+]
+
+# Each row but the first rewrites messages the way an agent middleware does,
+# over two turns. The first rewrites nothing, which is all the channel sees of a
+# middleware that trims a tool's output before it is saved. A rewrite forks
+# where it changes a message an earlier put saved. "sync" and "async" put every
+# step, so they have saved the turn's own messages by the time it rewrites
+# them. "exit" puts once per run, so it saves them already rewritten.
+MIDDLEWARE = [
+    pytest.param(tool_agent(), 1, 1, id="no_rewrite"),
+    pytest.param(
+        replacing_last(
+            ToolMessage,
+            lambda m: {"content": f"saved to /large_tool_results/{m.tool_call_id}"},
+        ),
+        3,
+        1,
+        id="tool_output_replaced_on_context_overflow",
+    ),
+    pytest.param(
+        replacing_last(
+            HumanMessage,
+            lambda m: {"additional_kwargs": {"lc_evicted_to": f"/history/{m.id}.md"}},
+        ),
+        3,
+        1,
+        id="large_user_message_tagged",
+    ),
+    pytest.param(
+        replacing_last(
+            HumanMessage,
+            lambda m: {
+                "content": [m.content[0], {"type": "image", "blob": "sha256:0"}]
+            },
+        ),
+        3,
+        1,
+        id="image_replaced_with_a_reference",
+    ),
+    pytest.param(
+        replacing_last(ToolMessage, lambda m: {"content": "Unsupported content."}),
+        3,
+        1,
+        id="rejected_file_replaced_with_a_note",
+    ),
+    pytest.param(
+        answering_unanswered_tool_calls,
+        2,
+        1,
+        id="placeholder_result_for_an_unanswered_tool_call",
+    ),
+    pytest.param(summarizing, 2, 2, id="older_messages_replaced_by_a_summary"),
+    pytest.param(reviewing_tool_calls, 3, 3, id="reviewed_tool_call_edited_in_place"),
+]
+
+
+@pytest.mark.parametrize(("build", "put_each_step", "put_at_exit"), MIDDLEWARE)
+async def test_middleware_rewrites_fork_where_they_change_a_saved_message(
+    use_async: bool,
+    durability: Durability,
+    build: Graph,
+    put_each_step: int,
+    put_at_exit: int,
+) -> None:
+    saver = await assert_api_matches_add_messages(
+        use_async, build, lambda graph: two_turns(graph, durability, SCREENSHOT)
+    )
+
+    assert_each_entry_sent_once(saver)
+    expected = put_at_exit if durability == "exit" else put_each_step
+    assert len(saver.transcript_ids) == expected
 
 
 @pytest.mark.parametrize(
