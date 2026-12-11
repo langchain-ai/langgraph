@@ -272,7 +272,7 @@ def configure_loopback_transports(app: Any) -> None:
 @functools.lru_cache(maxsize=1)
 def get_asgi_transport() -> type[httpx.ASGITransport]:
     try:
-        from langgraph_api import asgi_transport  # ty: ignore[unresolved-import]
+        from langgraph_api import asgi_transport  # ty: ignore[import-not-found]
 
         return asgi_transport.ASGITransport
     except ImportError:
