@@ -208,7 +208,7 @@ class PregelLoop:
                 CheckpointMetadata,
                 ChannelVersions,
             ],
-            RunnableConfig,
+            None,
         ]
         | Callable[
             [
@@ -219,7 +219,7 @@ class PregelLoop:
                 CheckpointMetadata,
                 ChannelVersions,
             ],
-            Awaitable[RunnableConfig],
+            Awaitable[None],
         ]
         | None
     )
@@ -1804,7 +1804,7 @@ class SyncPregelLoop(PregelLoop, AbstractContextManager):
         checkpoint: Checkpoint,
         metadata: CheckpointMetadata,
         new_versions: ChannelVersions,
-    ) -> RunnableConfig:
+    ) -> None:
         for fut in delta_write_futs:
             fut.result()
         if prev is not None:
@@ -2061,7 +2061,7 @@ class AsyncPregelLoop(PregelLoop, AbstractAsyncContextManager):
         checkpoint: Checkpoint,
         metadata: CheckpointMetadata,
         new_versions: ChannelVersions,
-    ) -> RunnableConfig:
+    ) -> None:
         if delta_write_futs:
             await asyncio.gather(*delta_write_futs)
         if prev is not None:
