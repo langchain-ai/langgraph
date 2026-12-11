@@ -4,14 +4,14 @@ build-backend = "hatchling.build"
 
 [project]
 name = "langgraph-checkpoint-conformance"
-version = "0.0.2"
+version = "0.1.0"
 description = "Conformance test suite for LangGraph checkpointer implementations."
 authors = [{name = "William FH", email = "13333726+hinthornw@users.noreply.github.com"}]
 requires-python = ">=3.11"
 readme = "README.md"
 license = "MIT"
 dependencies = [
-    "langgraph-checkpoint>=2.0.0",
+    "langgraph-checkpoint>=4.4.0,<5.0.0",
 ]
 
 [project.urls]
