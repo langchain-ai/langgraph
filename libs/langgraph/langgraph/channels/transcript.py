@@ -78,35 +78,13 @@ class TranscriptChannel(BaseChannel[list, Any, Any]):
     keeps behaving like `add_messages` for its whole life and never writes a
     transcript.
 
-    Run one run per thread at a time. Two runs that each load the latest
-    messages of one transcript, such as two runs from the same checkpoint, and
-    both append to them write the same entries, so the run that saves second
-    fails with `TranscriptConflictError` and that checkpoint is not saved. When
-    the losing run fails depends on `durability`:
-
-    - `"sync"`: before it starts another step, since the run waits for each
-      save first.
-    - `"async"`: before it starts another step once the failed save is known.
-      Saves run in the background while later steps run, so a step that starts
-      before then still runs, though none of its checkpoints are saved.
-    - `"exit"`: when the run ends, after all its work is done, since that is the
-      run's only save.
-
-    The thread keeps the winning run's messages, unless the losing run saved a
-    checkpoint after the winning run's last, from a step that appended nothing,
-    which only `"sync"` and `"async"` can do. That checkpoint then stays the
-    thread's latest, and the winning run's appends are only in the history. The
-    losing run's step after it, whose save failed, stays pending on it:
-    `get_state` shows that step's messages, and the next run with new input
-    drops them.
-
-    A `RetryPolicy` never retries the conflict.
-
-    Only appends conflict. Overlapping runs that fork, by starting from a
-    checkpoint whose transcript has grown since, editing or removing a saved
-    message, or starting before the thread holds a transcript, each write their
-    own transcript and do not fail. As with `add_messages`, where no overlap
-    fails, the thread's latest checkpoint then holds one run's messages.
+    Runs that overlap on one thread each keep their own messages. When two runs
+    load the same messages and both append to them, the run whose save comes
+    second moves its appends to a new transcript forked off the shared one, as
+    an edit does, and goes on. Both runs finish, the thread's latest checkpoint
+    is the last one either run made, and the other run's messages stay in the
+    history, as with `add_messages`. `update_state` and `bulk_update_state` fork
+    the same way when their save comes second.
     """
 
     __slots__ = (

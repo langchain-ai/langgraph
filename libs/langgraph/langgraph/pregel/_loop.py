@@ -100,7 +100,7 @@ from langgraph.pregel._algo import (
     task_path_str,
 )
 from langgraph.pregel._checkpoint import (
-    TranscriptConflictError,
+    TranscriptForks,
     achannels_from_checkpoint,
     acheckpoint_superseded,
     channels_from_checkpoint,
@@ -114,7 +114,6 @@ from langgraph.pregel._checkpoint import (
     exit_delta_task_id,
     mark_transcripts_put,
     put_writes_accepts_task_path,
-    transcript_conflict,
 )
 from langgraph.pregel._executor import (
     AsyncBackgroundExecutor,
@@ -225,11 +224,7 @@ class PregelLoop:
         ]
         | None
     )
-
-    # The error of the first checkpoint save that failed. Each save waits for
-    # the one before it and fails with its error, so no later save can succeed,
-    # and `tick` raises it instead of running another step.
-    _put_checkpoint_error: BaseException | None = None
+    _transcript_forks: TranscriptForks
 
     _migrate_checkpoint: Callable[[Checkpoint], None] | None
     submit: Submit
@@ -682,8 +677,6 @@ class PregelLoop:
         Returns:
             True if more iterations are needed.
         """
-        if self._put_checkpoint_error is not None:
-            raise self._put_checkpoint_error
 
         # check if iteration limit is reached
         if self.step > self.stop:
@@ -1451,9 +1444,6 @@ class PregelLoop:
                 self.checkpoint_metadata,
                 new_versions,
             )
-            self._put_checkpoint_fut.add_done_callback(
-                self._record_put_checkpoint_error
-            )
             self.checkpoint_config = {
                 **self.checkpoint_config,
                 CONF: {
@@ -1464,12 +1454,6 @@ class PregelLoop:
         if not exiting:
             # increment step
             self.step += 1
-
-    def _record_put_checkpoint_error(
-        self, fut: concurrent.futures.Future | asyncio.Future
-    ) -> None:
-        if self._put_checkpoint_error is None and not fut.cancelled():
-            self._put_checkpoint_error = fut.exception()
 
     def _put_exit_delta_writes(self) -> None:
         """Stage stub + accumulated delta writes so final_checkpoint's put
@@ -1811,12 +1795,13 @@ class SyncPregelLoop(PregelLoop, AbstractContextManager):
             fut.result()
         if prev is not None:
             prev.result()
-        try:
-            cast(BaseCheckpointSaver, self.checkpointer).put(
-                config, checkpoint, metadata, new_versions
-            )
-        except TranscriptConflictError as e:
-            raise transcript_conflict(config, checkpoint) from e
+        self._transcript_forks.put(
+            cast(BaseCheckpointSaver, self.checkpointer),
+            config,
+            checkpoint,
+            metadata,
+            new_versions,
+        )
 
     def match_cached_writes(self) -> Sequence[PregelExecutableTask]:
         if self.cache is None:
@@ -1955,6 +1940,7 @@ class SyncPregelLoop(PregelLoop, AbstractContextManager):
         self.prev_checkpoint_config = saved.parent_config
         self.checkpoint_id_saved = saved.checkpoint["id"]
         self.checkpoint = saved.checkpoint
+        self._transcript_forks = TranscriptForks(saved.checkpoint)
         self.checkpoint_metadata = saved.metadata
         self.checkpoint_pending_writes = (
             [(str(tid), k, v) for tid, k, v in saved.pending_writes]
@@ -2071,12 +2057,13 @@ class AsyncPregelLoop(PregelLoop, AbstractAsyncContextManager):
             await asyncio.gather(*delta_write_futs)
         if prev is not None:
             await prev
-        try:
-            await cast(BaseCheckpointSaver, self.checkpointer).aput(
-                config, checkpoint, metadata, new_versions
-            )
-        except TranscriptConflictError as e:
-            raise transcript_conflict(config, checkpoint) from e
+        await self._transcript_forks.aput(
+            cast(BaseCheckpointSaver, self.checkpointer),
+            config,
+            checkpoint,
+            metadata,
+            new_versions,
+        )
 
     async def amatch_cached_writes(self) -> Sequence[PregelExecutableTask]:
         if self.cache is None:
@@ -2215,6 +2202,7 @@ class AsyncPregelLoop(PregelLoop, AbstractAsyncContextManager):
         self.prev_checkpoint_config = saved.parent_config
         self.checkpoint_id_saved = saved.checkpoint["id"]
         self.checkpoint = saved.checkpoint
+        self._transcript_forks = TranscriptForks(saved.checkpoint)
         self.checkpoint_metadata = saved.metadata
         self.checkpoint_pending_writes = (
             [(str(tid), k, v) for tid, k, v in saved.pending_writes]

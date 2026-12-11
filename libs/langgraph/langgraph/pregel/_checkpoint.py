@@ -11,6 +11,7 @@ from langgraph.checkpoint.base import (
     BaseCheckpointSaver,
     ChannelVersions,
     Checkpoint,
+    CheckpointMetadata,
     CheckpointTuple,
     DeltaChannelHistory,
     PendingWrite,
@@ -25,7 +26,6 @@ from langgraph._internal._config import (
 from langgraph._internal._constants import (
     CONF,
     CONFIG_KEY_CHECKPOINT_ID,
-    CONFIG_KEY_THREAD_ID,
     NS_END,
     NS_SEP,
     NULL_TASK_ID,
@@ -506,24 +506,116 @@ def mark_transcripts_put(
             )
 
 
-def transcript_conflict(
-    config: RunnableConfig, checkpoint: Checkpoint
-) -> TranscriptConflictError:
-    """The error for a `put` of `checkpoint` that the saver rejected because
-    another run appended to the same transcript since this run loaded it.
+class TranscriptForks:
+    """Saves one chain of checkpoints, moving an append onto a fork of its
+    transcript when another run appended there first.
+
+    Two runs that load the same messages of a transcript and both append to
+    them write the same seqs, so the saver rejects the second `put` with
+    `TranscriptConflictError`. That run's appends then go to a new fork of the
+    transcript, as an edit of a saved message does, and the run goes on with
+    its own messages, as it would with `add_messages`.
+
+    The channels never learn of the fork. Their later checkpoints still name the
+    old transcript, some made before the conflict was known, so each `put` moves
+    them onto the fork.
     """
-    names = [
-        repr(k)
+
+    def __init__(self, parent: Checkpoint | None) -> None:
+        """`parent` is the checkpoint the first `put` names as its parent."""
+        self._forks: dict[str, str] = {}
+        self._parent = _transcript_ids(parent)
+
+    def put(
+        self,
+        saver: BaseCheckpointSaver,
+        config: RunnableConfig,
+        checkpoint: Checkpoint,
+        metadata: CheckpointMetadata,
+        new_versions: ChannelVersions,
+    ) -> RunnableConfig:
+        self._move_onto_forks(checkpoint)
+        try:
+            next_config = saver.put(config, checkpoint, metadata, new_versions)
+        except TranscriptConflictError:
+            if not self._fork_appends(checkpoint):
+                raise
+            # The saver stored nothing of the rejected put, so the same
+            # checkpoint id goes again.
+            next_config = saver.put(config, checkpoint, metadata, new_versions)
+        self._parent = _transcript_ids(checkpoint)
+        return next_config
+
+    async def aput(
+        self,
+        saver: BaseCheckpointSaver,
+        config: RunnableConfig,
+        checkpoint: Checkpoint,
+        metadata: CheckpointMetadata,
+        new_versions: ChannelVersions,
+    ) -> RunnableConfig:
+        self._move_onto_forks(checkpoint)
+        try:
+            next_config = await saver.aput(config, checkpoint, metadata, new_versions)
+        except TranscriptConflictError:
+            if not self._fork_appends(checkpoint):
+                raise
+            next_config = await saver.aput(config, checkpoint, metadata, new_versions)
+        self._parent = _transcript_ids(checkpoint)
+        return next_config
+
+    def _move_onto_forks(self, checkpoint: Checkpoint) -> None:
+        if not self._forks:
+            return
+        values = checkpoint["channel_values"]
+        for k, v in values.items():
+            if isinstance(v, _TranscriptWrite):
+                values[k] = v._replace(
+                    transcript_id=self._latest(v.transcript_id),
+                    parent_transcript_id=self._latest(v.parent_transcript_id),
+                )
+
+    def _latest(self, transcript_id: str | None) -> str | None:
+        while transcript_id in self._forks:
+            transcript_id = self._forks[transcript_id]
+        return transcript_id
+
+    def _fork_appends(self, checkpoint: Checkpoint) -> bool:
+        """Move each write that appends to the transcript its parent checkpoint
+        points at onto a new fork of it, and say whether there was one.
+
+        The saver does not say which transcript conflicted, so every append
+        moves. A fork reads the same as the transcript it leaves. Any other write
+        with entries creates its transcript under a new id, which no other run
+        can have written to.
+        """
+        values = checkpoint["channel_values"]
+        forked = False
+        for k, v in values.items():
+            if (
+                isinstance(v, _TranscriptWrite)
+                and v.entries
+                and v.transcript_id == self._parent.get(k)
+            ):
+                fork_id = str(uuid.uuid4())
+                self._forks[v.transcript_id] = fork_id
+                values[k] = v._replace(
+                    transcript_id=fork_id,
+                    parent_transcript_id=v.transcript_id,
+                    fork_seq=v.base,
+                )
+                forked = True
+        return forked
+
+
+def _transcript_ids(checkpoint: Checkpoint | None) -> dict[str, str]:
+    if checkpoint is None:
+        return {}
+    return {
+        k: v.transcript_id
         for k, v in checkpoint["channel_values"].items()
-        if isinstance(v, _TranscriptWrite) and v.entries
-    ]
-    channels = f"channel{'s' if len(names) > 1 else ''} {', '.join(names)}"
-    thread_id = config[CONF].get(CONFIG_KEY_THREAD_ID)
-    return TranscriptConflictError(
-        f"Another run wrote to thread {thread_id!r} after this run loaded it, so "
-        f"this run's checkpoint, which appends to {channels}, was not saved. Run "
-        "one run per thread at a time."
-    )
+        if isinstance(v, (_TranscriptRef, _TranscriptWrite))
+    }
 
 
 def channels_from_checkpoint(

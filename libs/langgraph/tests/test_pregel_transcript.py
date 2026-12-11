@@ -3,6 +3,7 @@ import itertools
 import subprocess
 import sys
 import threading
+import time
 import uuid
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -29,7 +30,7 @@ from langgraph.channels.transcript import TranscriptChannel
 from langgraph.graph import START, StateGraph
 from langgraph.graph.message import add_messages, input_message_id
 from langgraph.graph.state import CompiledStateGraph
-from langgraph.types import Command, Durability, RetryPolicy, StateUpdate, interrupt
+from langgraph.types import Command, Durability, StateUpdate, interrupt
 
 pytestmark = pytest.mark.anyio
 
@@ -44,16 +45,10 @@ class PlainState(TypedDict):
     messages: Annotated[list[AnyMessage], add_messages]
 
 
-class ApprovalState(TypedDict):
-    messages: Annotated[list[AnyMessage], TranscriptChannel]
-    approved: str
-
-
 class RecordingSaver(InMemorySaver):
     def __init__(self) -> None:
         super().__init__()
         self.puts: list[list[tuple[str, int]]] = []
-        self.conflicted = threading.Event()
 
     def put(
         self,
@@ -70,11 +65,7 @@ class RecordingSaver(InMemorySaver):
                 for e in v.entries
             ]
         )
-        try:
-            return super().put(config, checkpoint, metadata, new_versions)
-        except TranscriptConflictError:
-            self.conflicted.set()
-            raise
+        return super().put(config, checkpoint, metadata, new_versions)
 
     def sent(self) -> list[tuple[str, int]]:
         return [entry for put in self.puts for entry in put]
@@ -435,117 +426,187 @@ assert len(graph.get_state(config).values["messages"]) == 2
     subprocess.run([sys.executable, "-c", script], check=True)
 
 
+class RaceState(TypedDict):
+    messages: Annotated[list[AnyMessage], TranscriptChannel]
+    approved: str
+
+
+class PlainRaceState(TypedDict):
+    messages: Annotated[list[AnyMessage], add_messages]
+    approved: str
+
+
+class LaggingSaver(InMemorySaver):
+    def __init__(self) -> None:
+        super().__init__()
+        self.conflicts = 0
+
+    def put(
+        self,
+        config: RunnableConfig,
+        checkpoint: Checkpoint,
+        metadata: CheckpointMetadata,
+        new_versions: dict[str, Any],
+    ) -> RunnableConfig:
+        time.sleep(0.01)
+        return self._put(config, checkpoint, metadata, new_versions)
+
+    async def aput(
+        self,
+        config: RunnableConfig,
+        checkpoint: Checkpoint,
+        metadata: CheckpointMetadata,
+        new_versions: dict[str, Any],
+    ) -> RunnableConfig:
+        await asyncio.sleep(0.01)
+        return self._put(config, checkpoint, metadata, new_versions)
+
+    def _put(
+        self,
+        config: RunnableConfig,
+        checkpoint: Checkpoint,
+        metadata: CheckpointMetadata,
+        new_versions: dict[str, Any],
+    ) -> RunnableConfig:
+        try:
+            return super().put(config, checkpoint, metadata, new_versions)
+        except TranscriptConflictError:
+            self.conflicts += 1
+            raise
+
+
+class HoldsUpdates(LaggingSaver):
+    def __init__(self) -> None:
+        super().__init__()
+        self.held = threading.Event()
+        self.released = threading.Event()
+
+    def put(
+        self,
+        config: RunnableConfig,
+        checkpoint: Checkpoint,
+        metadata: CheckpointMetadata,
+        new_versions: dict[str, Any],
+    ) -> RunnableConfig:
+        if metadata.get("source") == "update":
+            self._wait()
+        return super().put(config, checkpoint, metadata, new_versions)
+
+    async def aput(
+        self,
+        config: RunnableConfig,
+        checkpoint: Checkpoint,
+        metadata: CheckpointMetadata,
+        new_versions: dict[str, Any],
+    ) -> RunnableConfig:
+        if metadata.get("source") == "update":
+            await asyncio.to_thread(self._wait)
+        return await super().aput(config, checkpoint, metadata, new_versions)
+
+    def _wait(self) -> None:
+        self.held.set()
+        assert self.released.wait(5), "the update's save was never released"
+
+
 class Overlap:
-    def __init__(self, held: str | None) -> None:
-        self.held = held
+    def __init__(self) -> None:
         self.entered = threading.Event()
         self.released = threading.Event()
-        self.replied_to: list[str] = []
-        self.followed: list[str] = []
 
-    def hold(self, message_id: str | None) -> None:
-        if message_id == self.held:
+    def hold(self, answer: str) -> None:
+        if answer == "late":
             self.entered.set()
-            assert self.released.wait(5), "the held run was never released"
+            assert self.released.wait(5), "the late run was never released"
 
-    def ask_then_reply(self, saver: InMemorySaver) -> CompiledStateGraph:
-        return (
-            StateGraph(State)
-            .add_node("ask", self._ask)
-            .add_node("reply", self._reply)
-            .add_edge(START, "ask")
-            .add_edge("ask", "reply")
-            .compile(checkpointer=saver)
-        )
 
-    def ask_reply_then_follow(self, saver: RecordingSaver) -> CompiledStateGraph:
-        def reply(state: State) -> dict:
-            last = state["messages"][-1].id
-            if last == self.held:
-                assert saver.conflicted.wait(5), "the held run's save never failed"
-            return {"messages": [AIMessage("ok", id=f"ok-{last}")]}
-
-        def follow(state: State) -> None:
-            self.followed.append(state["messages"][-1].id)
-
-        return (
-            StateGraph(State)
-            .add_node("ask", self._ask)
-            .add_node("reply", reply)
-            .add_node("follow", follow)
-            .add_edge(START, "ask")
-            .add_edge("ask", "reply")
-            .add_edge("reply", "follow")
-            .compile(checkpointer=saver)
-        )
-
-    def approve_then_reply(self, saver: InMemorySaver) -> CompiledStateGraph:
-        def approve(state: ApprovalState) -> dict:
-            answer = interrupt("approve?")
-            self.hold(answer)
-            return {"approved": answer}
-
-        def reply(state: ApprovalState) -> dict:
-            return {"messages": [AIMessage("ok", id=f"ok-{state['approved']}")]}
-
-        return (
-            StateGraph(ApprovalState)
-            .add_node("approve", approve)
-            .add_node("reply", reply)
-            .add_edge(START, "approve")
-            .add_edge("approve", "reply")
-            .compile(checkpointer=saver)
-        )
-
-    def reply_only(self, saver: InMemorySaver) -> CompiledStateGraph:
-        return (
-            StateGraph(State)
-            .add_node("reply", self._reply)
-            .add_edge(START, "reply")
-            .compile(checkpointer=saver)
-        )
-
-    def _ask(self, state: State) -> dict:
+def ask(overlap: Overlap) -> Callable[[dict], dict]:
+    def ask(state: dict) -> dict:
         answer = interrupt("approve?")
-        self.hold(answer)
-        return {"messages": [HumanMessage(answer, id=answer)]}
+        overlap.hold(answer)
+        return {"messages": [HumanMessage(answer, id=answer)], "approved": answer}
 
-    def _reply(self, state: State) -> dict:
-        last = state["messages"][-1].id
-        self.hold(last)
-        self.replied_to.append(last)
-        return {"messages": [AIMessage("ok", id=f"ok-{last}")]}
+    return ask
 
 
-def winner_only_history(durability: Durability) -> list[tuple[Any, ...]]:
-    graph = Overlap(held=None).ask_then_reply(InMemorySaver())
-    graph.invoke({"messages": [HumanMessage("hi", id="hi")]}, CONFIG)
-    graph.invoke(Command(resume="early"), CONFIG, durability=durability)
-    return history(graph)
+def approve(overlap: Overlap) -> Callable[[dict], dict]:
+    def approve(state: dict) -> dict:
+        answer = interrupt("approve?")
+        overlap.hold(answer)
+        return {"approved": answer}
+
+    return approve
 
 
-def assert_names_the_thread_and_channel(error: TranscriptConflictError) -> None:
-    assert str(error) == (
-        "Another run wrote to thread 't' after this run loaded it, so this run's "
-        "checkpoint, which appends to channel 'messages', was not saved. Run one "
-        "run per thread at a time."
+def reply(state: dict) -> dict:
+    return {"messages": [AIMessage("ok", id=f"ok-{state['approved']}")]}
+
+
+def edit_the_answer(state: dict) -> dict:
+    answer = state["approved"]
+    return {"messages": [HumanMessage(f"{answer}, edited", id=answer)]}
+
+
+def ask_then_reply(
+    schema: type, saver: InMemorySaver, overlap: Overlap
+) -> CompiledStateGraph:
+    return (
+        StateGraph(schema)
+        .add_sequence([("ask", ask(overlap)), ("reply", reply)])
+        .add_edge(START, "ask")
+        .compile(checkpointer=saver)
     )
-    assert isinstance(error.__cause__, TranscriptConflictError), "the saver's error"
 
 
-# Whether the losing run's `reply` can run. "sync" waits for each save, so it
-# fails before `reply`. "async" fails before the first step that starts after
-# its failed save is known, and `reply` may start before then. "exit" saves
-# only when the run ends.
-LOSER_REPLIES = {"sync": {False}, "async": {False, True}, "exit": {True}}
+def approve_then_reply(
+    schema: type, saver: InMemorySaver, overlap: Overlap
+) -> CompiledStateGraph:
+    return (
+        StateGraph(schema)
+        .add_sequence([("approve", approve(overlap)), ("reply", reply)])
+        .add_edge(START, "approve")
+        .compile(checkpointer=saver)
+    )
 
 
-def test_the_second_of_two_runs_appending_to_one_thread_fails_and_the_first_stays(
-    durability: Durability,
-) -> None:
-    saver = RecordingSaver()
-    overlap = Overlap(held="late")
-    graph = overlap.ask_then_reply(saver)
+def ask_reply_then_edit_the_answer(
+    schema: type, saver: InMemorySaver, overlap: Overlap
+) -> CompiledStateGraph:
+    return (
+        StateGraph(schema)
+        .add_sequence(
+            [
+                ("ask", ask(overlap)),
+                ("reply", reply),
+                ("check", lambda state: None),
+                ("edit", edit_the_answer),
+            ]
+        )
+        .add_edge(START, "ask")
+        .compile(checkpointer=saver)
+    )
+
+
+Race = Callable[[type, InMemorySaver, Overlap], CompiledStateGraph]
+
+# Each graph runs twice from one interrupt. The "late" run waits in its first
+# step until the "early" run has finished, so both append to the messages they
+# loaded and the late run's save comes second. `approve_then_reply` saves a
+# step with no messages before its append, and `ask_reply_then_edit_the_answer`
+# goes on after the append with a step with no messages and an edit of the
+# message it appended.
+RACES: dict[str, Race] = {
+    "ask_then_reply": ask_then_reply,
+    "approve_then_reply": approve_then_reply,
+    "ask_reply_then_edit_the_answer": ask_reply_then_edit_the_answer,
+}
+
+
+def race(
+    build: Race, schema: type, durability: Durability
+) -> tuple[CompiledStateGraph, LaggingSaver]:
+    saver = LaggingSaver()
+    overlap = Overlap()
+    graph = build(schema, saver, overlap)
     graph.invoke({"messages": [HumanMessage("hi", id="hi")]}, CONFIG)
 
     with ThreadPoolExecutor(1) as pool:
@@ -555,25 +616,18 @@ def test_the_second_of_two_runs_appending_to_one_thread_fails_and_the_first_stay
         assert overlap.entered.wait(5)
         graph.invoke(Command(resume="early"), CONFIG, durability=durability)
         overlap.released.set()
-        error = late.exception(timeout=5)
+        late.result(timeout=5)
 
-    assert isinstance(error, TranscriptConflictError), error
-    assert_names_the_thread_and_channel(error)
-    assert ("late" in overlap.replied_to) in LOSER_REPLIES[durability]
-    assert history(graph) == winner_only_history(durability)
-
-    transcript_id = saver.ref(CONFIG).transcript_id
-    out = graph.invoke({"messages": [HumanMessage("next", id="next")]}, CONFIG)
-    assert [m.id for m in out["messages"]] == ["hi", "early", "ok-early", "next"]
-    assert saver.ref(CONFIG) == (transcript_id, 4)
+    graph.invoke({"messages": [HumanMessage("next", id="next")]}, CONFIG)
+    return graph, saver
 
 
-async def test_async_the_second_of_two_runs_appending_to_one_thread_fails_and_the_first_stays(
-    durability: Durability,
-) -> None:
-    saver = RecordingSaver()
-    overlap = Overlap(held="late")
-    graph = overlap.ask_then_reply(saver)
+async def arace(
+    build: Race, schema: type, durability: Durability
+) -> tuple[CompiledStateGraph, LaggingSaver]:
+    saver = LaggingSaver()
+    overlap = Overlap()
+    graph = build(schema, saver, overlap)
     await graph.ainvoke({"messages": [HumanMessage("hi", id="hi")]}, CONFIG)
 
     late = asyncio.create_task(
@@ -582,156 +636,122 @@ async def test_async_the_second_of_two_runs_appending_to_one_thread_fails_and_th
     assert await asyncio.to_thread(overlap.entered.wait, 5)
     await graph.ainvoke(Command(resume="early"), CONFIG, durability=durability)
     overlap.released.set()
-    with pytest.raises(TranscriptConflictError) as error:
-        await asyncio.wait_for(late, 5)
+    await asyncio.wait_for(late, 5)
 
-    assert_names_the_thread_and_channel(error.value)
-    assert ("late" in overlap.replied_to) in LOSER_REPLIES[durability]
-    assert await ahistory(graph) == winner_only_history(durability)
-
-    transcript_id = saver.ref(CONFIG).transcript_id
-    out = await graph.ainvoke({"messages": [HumanMessage("next", id="next")]}, CONFIG)
-    assert [m.id for m in out["messages"]] == ["hi", "early", "ok-early", "next"]
-    assert saver.ref(CONFIG) == (transcript_id, 4)
+    await graph.ainvoke({"messages": [HumanMessage("next", id="next")]}, CONFIG)
+    return graph, saver
 
 
-def test_the_losing_run_stops_once_its_async_save_has_failed() -> None:
-    saver = RecordingSaver()
-    overlap = Overlap(held="late")
-    graph = overlap.ask_reply_then_follow(saver)
+@pytest.mark.parametrize("name", RACES)
+def test_two_runs_appending_to_one_thread_both_finish_as_with_add_messages(
+    name: str, durability: Durability
+) -> None:
+    graph, saver = race(RACES[name], RaceState, durability)
+    plain, _ = race(RACES[name], PlainRaceState, durability)
+
+    assert saver.conflicts == 1, "the late run's save never conflicted"
+    assert history(graph) == history(plain)
+
+
+@pytest.mark.parametrize("name", RACES)
+async def test_async_two_runs_appending_to_one_thread_both_finish_as_with_add_messages(
+    name: str, durability: Durability
+) -> None:
+    graph, saver = await arace(RACES[name], RaceState, durability)
+    plain, _ = await arace(RACES[name], PlainRaceState, durability)
+
+    assert saver.conflicts == 1, "the late run's save never conflicted"
+    assert await ahistory(graph) == await ahistory(plain)
+
+
+def reply_to_last(state: dict) -> dict:
+    return {"messages": [AIMessage("ok", id=f"ok-{state['messages'][-1].id}")]}
+
+
+def update(graph: CompiledStateGraph, bulk: bool) -> None:
+    first = {"messages": [HumanMessage("first", id="first")]}
+    if bulk:
+        second = {"messages": [HumanMessage("second", id="second")]}
+        graph.bulk_update_state(CONFIG, [[StateUpdate(first)], [StateUpdate(second)]])
+    else:
+        graph.update_state(CONFIG, first)
+
+
+async def aupdate(graph: CompiledStateGraph, bulk: bool) -> None:
+    first = {"messages": [HumanMessage("first", id="first")]}
+    if bulk:
+        second = {"messages": [HumanMessage("second", id="second")]}
+        await graph.abulk_update_state(
+            CONFIG, [[StateUpdate(first)], [StateUpdate(second)]]
+        )
+    else:
+        await graph.aupdate_state(CONFIG, first)
+
+
+def race_an_update(schema: type, bulk: bool) -> tuple[CompiledStateGraph, HoldsUpdates]:
+    saver = HoldsUpdates()
+    graph = (
+        StateGraph(schema)
+        .add_node("reply", reply_to_last)
+        .add_edge(START, "reply")
+        .compile(checkpointer=saver)
+    )
     graph.invoke({"messages": [HumanMessage("hi", id="hi")]}, CONFIG)
 
     with ThreadPoolExecutor(1) as pool:
-        late = pool.submit(
-            graph.invoke, Command(resume="late"), CONFIG, durability="async"
-        )
-        assert overlap.entered.wait(5)
-        graph.invoke(Command(resume="early"), CONFIG, durability="async")
-        overlap.released.set()
-        error = late.exception(timeout=5)
+        updating = pool.submit(update, graph, bulk)
+        assert saver.held.wait(5)
+        graph.invoke({"messages": [HumanMessage("run", id="run")]}, CONFIG)
+        saver.released.set()
+        updating.result(timeout=5)
 
-    assert isinstance(error, TranscriptConflictError), error
-    assert_names_the_thread_and_channel(error)
-    assert overlap.followed == ["ok-early"], "the losing run went on to `follow`"
+    graph.invoke({"messages": [HumanMessage("next", id="next")]}, CONFIG)
+    return graph, saver
 
 
-async def test_async_the_losing_run_stops_once_its_async_save_has_failed() -> None:
-    saver = RecordingSaver()
-    overlap = Overlap(held="late")
-    graph = overlap.ask_reply_then_follow(saver)
+async def arace_an_update(
+    schema: type, bulk: bool
+) -> tuple[CompiledStateGraph, HoldsUpdates]:
+    saver = HoldsUpdates()
+    graph = (
+        StateGraph(schema)
+        .add_node("reply", reply_to_last)
+        .add_edge(START, "reply")
+        .compile(checkpointer=saver)
+    )
     await graph.ainvoke({"messages": [HumanMessage("hi", id="hi")]}, CONFIG)
 
-    late = asyncio.create_task(
-        graph.ainvoke(Command(resume="late"), CONFIG, durability="async")
-    )
-    assert await asyncio.to_thread(overlap.entered.wait, 5)
-    await graph.ainvoke(Command(resume="early"), CONFIG, durability="async")
-    overlap.released.set()
-    with pytest.raises(TranscriptConflictError) as error:
-        await asyncio.wait_for(late, 5)
+    updating = asyncio.create_task(aupdate(graph, bulk))
+    assert await asyncio.to_thread(saver.held.wait, 5)
+    await graph.ainvoke({"messages": [HumanMessage("run", id="run")]}, CONFIG)
+    saver.released.set()
+    await asyncio.wait_for(updating, 5)
 
-    assert_names_the_thread_and_channel(error.value)
-    assert overlap.followed == ["ok-early"], "the losing run went on to `follow`"
-
-
-def test_overlapping_runs_from_an_older_checkpoint_each_branch(
-    durability: Durability,
-) -> None:
-    saver = RecordingSaver()
-    overlap = Overlap(held="late")
-    graph = overlap.reply_only(saver)
-    graph.invoke({"messages": [HumanMessage("hi", id="hi")]}, CONFIG)
-    older = graph.get_state(CONFIG).config
-    graph.invoke({"messages": [HumanMessage("newer", id="newer")]}, CONFIG)
-
-    with ThreadPoolExecutor(1) as pool:
-        late = pool.submit(
-            graph.invoke,
-            {"messages": [HumanMessage("late", id="late")]},
-            older,
-            durability=durability,
-        )
-        assert overlap.entered.wait(5)
-        other = graph.invoke(
-            {"messages": [HumanMessage("other", id="other")]},
-            older,
-            durability=durability,
-        )
-        overlap.released.set()
-        late_out = late.result(timeout=5)
-
-    assert [m.id for m in late_out["messages"]] == ["hi", "ok-hi", "late", "ok-late"]
-    assert [m.id for m in other["messages"]] == ["hi", "ok-hi", "other", "ok-other"]
-    assert graph.get_state(CONFIG).values == late_out
-    assert len(saver.transcript_ids) == 3, "the thread's first, and one per branch"
-
-
-# The losing run saves its `approve` step, which appends nothing, before its
-# `reply` step conflicts. With "sync" and "async" that save comes after the
-# winning run's last, so it is the thread's latest, and `reply`, whose save
-# failed, is pending on it. With "exit" the losing run saves nothing before the
-# conflict. Each case is what `get_state` shows, then what the next run returns.
-AFTER_THE_OVERLAP = {
-    "sync": (["hi", "ok-late"], ["hi", "next"]),
-    "async": (["hi", "ok-late"], ["hi", "next"]),
-    "exit": (["hi", "ok-early"], ["hi", "ok-early", "next"]),
-}
-
-
-def test_a_step_the_losing_run_saved_before_its_conflict_can_be_the_latest(
-    durability: Durability,
-) -> None:
-    overlap = Overlap(held="late")
-    graph = overlap.approve_then_reply(InMemorySaver())
-    graph.invoke({"messages": [HumanMessage("hi", id="hi")]}, CONFIG)
-
-    with ThreadPoolExecutor(1) as pool:
-        late = pool.submit(
-            graph.invoke, Command(resume="late"), CONFIG, durability=durability
-        )
-        assert overlap.entered.wait(5)
-        graph.invoke(Command(resume="early"), CONFIG, durability=durability)
-        overlap.released.set()
-        error = late.exception(timeout=5)
-
-    assert isinstance(error, TranscriptConflictError), error
-    assert_names_the_thread_and_channel(error)
-    shown, next_run = AFTER_THE_OVERLAP[durability]
-    assert [m.id for m in graph.get_state(CONFIG).values["messages"]] == shown
-    assert any(
-        m.id == "ok-early"
-        for s in graph.get_state_history(CONFIG)
-        for m in s.values.get("messages", [])
-    ), "the winning run's reply stays in the history"
-
-    out = graph.invoke({"messages": [HumanMessage("next", id="next")]}, CONFIG)
-    assert [m.id for m in out["messages"]] == next_run
+    await graph.ainvoke({"messages": [HumanMessage("next", id="next")]}, CONFIG)
+    return graph, saver
 
 
 @pytest.mark.parametrize(
-    "policy",
-    [
-        pytest.param(RetryPolicy(max_attempts=3, initial_interval=0), id="default"),
-        pytest.param(
-            RetryPolicy(max_attempts=3, initial_interval=0, retry_on=Exception),
-            id="any-exception",
-        ),
-    ],
+    "bulk", [False, True], ids=["update_state", "bulk_update_state"]
 )
-def test_a_retry_policy_does_not_retry_a_conflict(policy: RetryPolicy) -> None:
-    attempts: list[str] = []
+def test_an_update_saved_after_a_run_appended_keeps_both_as_with_add_messages(
+    bulk: bool,
+) -> None:
+    graph, saver = race_an_update(State, bulk)
+    plain, _ = race_an_update(PlainState, bulk)
 
-    def write(state: State) -> dict:
-        attempts.append("write")
-        raise TranscriptConflictError("another run wrote")
+    assert saver.conflicts == 1, "the update's save never conflicted"
+    assert history(graph) == history(plain)
 
-    graph = (
-        StateGraph(State)
-        .add_node("write", write, retry_policy=policy)
-        .add_edge(START, "write")
-        .compile(checkpointer=InMemorySaver())
-    )
 
-    with pytest.raises(TranscriptConflictError):
-        graph.invoke({"messages": [HumanMessage("hi", id="hi")]}, CONFIG)
-    assert attempts == ["write"]
+@pytest.mark.parametrize(
+    "bulk", [False, True], ids=["update_state", "bulk_update_state"]
+)
+async def test_async_an_update_saved_after_a_run_appended_keeps_both_as_with_add_messages(
+    bulk: bool,
+) -> None:
+    graph, saver = await arace_an_update(State, bulk)
+    plain, _ = await arace_an_update(PlainState, bulk)
+
+    assert saver.conflicts == 1, "the update's save never conflicted"
+    assert await ahistory(graph) == await ahistory(plain)

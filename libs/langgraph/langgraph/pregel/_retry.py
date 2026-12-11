@@ -45,7 +45,6 @@ from langgraph.errors import (
     ParentCommand,
 )
 from langgraph.pregel._algo import LazyAtomicCounter
-from langgraph.pregel._checkpoint import TranscriptConflictError
 from langgraph.pregel.protocol import StreamProtocol
 from langgraph.runtime import ExecutionInfo, Runtime
 from langgraph.types import Command, PregelExecutableTask, RetryPolicy, TimeoutPolicy
@@ -848,11 +847,6 @@ def _return_value(task: PregelExecutableTask) -> Any:
 
 def _should_retry_on(retry_policy: RetryPolicy, exc: Exception) -> bool:
     """Check if the given exception should be retried based on the retry policy."""
-    # A node sees this only from a graph it runs, such as a subgraph. Running
-    # the node again would let the losing run end without its messages and
-    # without an error, whatever `retry_on` says.
-    if isinstance(exc, TranscriptConflictError):
-        return False
     if isinstance(retry_policy.retry_on, Sequence):
         return isinstance(exc, tuple(retry_policy.retry_on))
     elif isinstance(retry_policy.retry_on, type) and issubclass(
