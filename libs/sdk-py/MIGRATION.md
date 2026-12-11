@@ -1,12 +1,32 @@
-# Migration Guide: v2 → v3 Streaming
+# Migration Guide: `client.threads.stream()` to `client.runs.stream()`
 
-`client.runs.stream()` (v2) remains fully supported. This guide covers how to
-adopt the new `client.threads.stream()` (v3) surface when you want typed
-projections, shared SSE fan-out, or WebSocket transport.
+`client.threads.stream()`, the thread-centric (v3) streaming session, is
+deprecated and will be removed in langgraph-sdk 0.5.0. Move to
+`client.runs.stream()`, which starts a run and streams it in the stream modes
+you ask for. To rejoin a run's stream, use `client.runs.join_stream()`, and to
+follow every run on a thread, use `client.threads.join_stream()`. For the full
+guide, see
+[Move from event streaming to stream()](https://docs.langchain.com/oss/python/migrate/event-streaming).
 
 ## Minimal before/after
 
-**v2 — `client.runs.stream()`**
+**Before: `client.threads.stream()`**
+
+```python
+from langgraph_sdk import get_client
+
+client = get_client()
+
+async with client.threads.stream(assistant_id="agent") as thread:
+    await thread.run.start(input={"messages": [{"role": "user", "content": "hello"}]})
+
+    async for stream in thread.messages:
+        print(await stream.text)
+
+    final_state = await thread.output
+```
+
+**After: `client.runs.stream()`**
 
 ```python
 from langgraph_sdk import get_client
@@ -18,103 +38,61 @@ async for chunk in client.runs.stream(
     thread["thread_id"],
     "agent",
     input={"messages": [{"role": "user", "content": "hello"}]},
-    stream_mode="messages",
+    stream_mode=["messages-tuple", "values"],
 ):
-    print(chunk.event, chunk.data)
+    if chunk.event == "messages":
+        message_chunk, metadata = chunk.data
+        print(message_chunk["content"], end="", flush=True)
+    elif chunk.event == "values":
+        final_state = chunk.data
 ```
 
-**v3 — `client.threads.stream()`**
+## What replaces what
+
+| `client.threads.stream()` | Replacement |
+|---|---|
+| A thread ID minted client-side | `client.threads.create()`, or `if_not_exists="create"` on `client.runs.stream()` |
+| `thread.run.start(input=...)` | `client.runs.stream(thread_id, assistant_id, input=...)` |
+| `thread.messages` | `stream_mode="messages-tuple"`, events named `messages` |
+| `thread.values`, `thread.output` | `stream_mode="values"`, the last `values` event |
+| `thread.tool_calls` | `stream_mode="tools"` |
+| `thread.extensions[name]` | `stream_mode="custom"`, written in the graph with `get_stream_writer()` |
+| `thread.subgraphs`, `thread.subagents` | `stream_subgraphs=True`. A subgraph's events carry its namespace after a `\|` in the event name |
+| `thread.interrupted`, `thread.interrupts` | An `__interrupt__` key in a `values` event |
+| `thread.run.respond(...)` | `client.runs.stream(thread_id, assistant_id, command={"resume": ...})` |
+| `client.threads.stream(thread_id=...)` to reattach | `client.runs.join_stream(thread_id, run_id)`, or `client.threads.join_stream(thread_id)` |
+| `thread.agent.get_tree()` | `client.assistants.get_graph(assistant_id)` |
+| `transport="websocket"` | None. `client.runs.stream()` streams over HTTP with SSE |
+
+## Interrupts
+
+A run ends when the graph stops at an interrupt. In place of
+`thread.run.respond()`, start a new run on the same thread with
+`command={"resume": ...}`:
 
 ```python
-from langgraph_sdk import get_client
-import asyncio
+interrupts = []
+async for chunk in client.runs.stream(
+    thread["thread_id"],
+    "agent",
+    input={"messages": [{"role": "user", "content": "book a flight"}]},
+    stream_mode="values",
+):
+    if chunk.event == "values" and "__interrupt__" in chunk.data:
+        interrupts = chunk.data["__interrupt__"]
 
-client = get_client()
-
-async with client.threads.stream(assistant_id="agent") as thread:
-    await thread.run.start(input={"messages": [{"role": "user", "content": "hello"}]})
-
-    async for stream in thread.messages:
-        print(await stream.text)
-```
-
-## Key differences
-
-| | v2 `client.runs.stream()` | v3 `client.threads.stream()` |
-|---|---|---|
-| Thread creation | Explicit `client.threads.create()` | Lazy (minted client-side if omitted) |
-| Connection per run | Yes | No — shared SSE for the session |
-| Typed projections | No (raw `StreamPart`) | Yes (`messages`, `tool_calls`, `values`, …) |
-| Subgraph streaming | Not supported | `thread.subgraphs` / `thread.subagents` |
-| WebSocket transport | No | Yes (`transport="websocket"`, async only) |
-| Interrupt handling | Manual polling | `thread.interrupted` / `thread.run.respond()` |
-| Terminal state | Included in stream | `await thread.output` |
-
-## Reattaching to an existing thread
-
-```python
-async with client.threads.stream(
-    thread_id="existing-thread-id",
-    assistant_id="agent",
-) as thread:
-    # If the run already completed, thread.output resolves immediately.
-    result = await thread.output
-```
-
-## Consuming multiple projections concurrently
-
-All projections share one SSE connection. Use `asyncio.gather` (or
-`asyncio.TaskGroup`) to start multiple consumers before any single projection
-has finished — the fan-out task routes events to all subscribers in parallel.
-
-```python
-async with client.threads.stream(assistant_id="agent") as thread:
-    await thread.run.start(input={"messages": [{"role": "user", "content": "hi"}]})
-
-    async def collect_messages():
-        return [s async for s in thread.messages]
-
-    async def collect_tool_calls():
-        return [c async for c in thread.tool_calls]
-
-    messages, tool_calls = await asyncio.gather(
-        collect_messages(),
-        collect_tool_calls(),
-    )
-```
-
-## Human-in-the-loop (interrupts)
-
-```python
-async with client.threads.stream(assistant_id="agent") as thread:
-    await thread.run.start(
-        input={"messages": [{"role": "user", "content": "book a flight"}]}
-    )
-
-    # Wait for the run to pause at an interrupt node.
-    # thread.interrupted becomes True when input.requested arrives.
-    while not thread.interrupted:
-        await asyncio.sleep(0.1)
-
-    # Resume with a human response (unambiguous when only one interrupt is outstanding).
-    await thread.run.respond("yes, confirm booking")
-
-    result = await thread.output
+if interrupts:
+    async for chunk in client.runs.stream(
+        thread["thread_id"],
+        "agent",
+        command={"resume": "yes, confirm booking"},
+        stream_mode="values",
+    ):
+        if chunk.event == "values":
+            final_state = chunk.data
 ```
 
 ## Sync client
 
-The sync client mirrors the async API without `async`/`await`:
-
-```python
-from langgraph_sdk import get_sync_client
-
-client = get_sync_client()
-
-with client.threads.stream(assistant_id="agent") as thread:
-    thread.run.start(input={"messages": [{"role": "user", "content": "hello"}]})
-    for stream in thread.messages:
-        print(stream.text)
-```
-
-The sync client uses SSE only (`transport="websocket"` is not supported).
+The sync client from `get_sync_client()` has the same methods, called without
+`async` and `await`.

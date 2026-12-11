@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Deprecated
+
+- **`client.threads.stream()`**: deprecated, and will be removed in
+  langgraph-sdk 0.5.0. Calling it on the async or sync client now emits a
+  `DeprecationWarning`. Use `client.runs.stream()` to start a run and stream
+  it, `client.runs.join_stream()` to rejoin a run's stream, or
+  `client.threads.join_stream()` to follow every run on a thread. See the
+  [migration guide](https://docs.langchain.com/oss/python/migrate/event-streaming).
+
 ## 0.4.16
 
 ### Security
