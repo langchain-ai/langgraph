@@ -58,9 +58,22 @@ class EncryptedSerializer(SerializerProtocol):
             if len(key) not in (16, 24, 32):
                 raise ValueError("LANGGRAPH_AES_KEY must be 16, 24, or 32 bytes long.")
 
+        if "nonce" in kwargs:
+            raise ValueError(
+                "Do not pass a static 'nonce'; a fresh nonce is generated per encryption."
+            )
+
         # set default mode to EAX if not provided
         if kwargs.get("mode") is None:
             kwargs["mode"] = AES.MODE_EAX
+
+        nonce_len = {
+            AES.MODE_EAX: 16,
+            AES.MODE_GCM: 16,
+            AES.MODE_CCM: 11,
+            AES.MODE_OCB: 15,
+        }.get(kwargs["mode"], 16)
+        tag_len = kwargs.get("mac_len", 16)
 
         class PycryptodomeAesCipher(CipherProtocol):
             def encrypt(self, plaintext: bytes) -> tuple[str, bytes]:
@@ -69,10 +82,11 @@ class EncryptedSerializer(SerializerProtocol):
                 return "aes", cipher.nonce + tag + ciphertext
 
             def decrypt(self, ciphername: str, ciphertext: bytes) -> bytes:
-                assert ciphername == "aes", f"Unsupported cipher: {ciphername}"
-                nonce = ciphertext[:16]
-                tag = ciphertext[16:32]
-                actual_ciphertext = ciphertext[32:]
+                if ciphername != "aes":
+                    raise ValueError(f"Unsupported cipher: {ciphername}")
+                nonce = ciphertext[:nonce_len]
+                tag = ciphertext[nonce_len : nonce_len + tag_len]
+                actual_ciphertext = ciphertext[nonce_len + tag_len :]
 
                 cipher = AES.new(key, **kwargs, nonce=nonce)
                 return cipher.decrypt_and_verify(actual_ciphertext, tag)
