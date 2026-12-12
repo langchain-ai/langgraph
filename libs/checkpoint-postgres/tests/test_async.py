@@ -1,6 +1,7 @@
 # type: ignore
 
 import asyncio
+import threading
 from contextlib import asynccontextmanager
 from typing import Any
 from uuid import uuid4
@@ -14,6 +15,7 @@ from langgraph.checkpoint.base import (
     create_checkpoint,
     empty_checkpoint,
 )
+from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from langgraph.checkpoint.serde.types import TASKS
 from psycopg import AsyncConnection
 from psycopg.rows import dict_row
@@ -448,3 +450,42 @@ async def test_base_saver_serializes_concurrent_calls(test_data) -> None:
             *(saver.aput_writes(config, [("x", i)], str(uuid4())) for i in range(20)),
             *(saver.aget_tuple(config) for _ in range(20)),
         )
+
+
+async def test_load_checkpoint_tuple_offloads_load_blobs_to_thread() -> None:
+    """Verify `_load_blobs` runs off the event loop thread in `_load_checkpoint_tuple`."""
+    event_loop_thread_id = threading.get_ident()
+    observed_thread_ids: list[int] = []
+
+    class RecordingSerializer(JsonPlusSerializer):
+        def loads_typed(self, data: tuple[str, bytes]) -> Any:
+            observed_thread_ids.append(threading.get_ident())
+            return super().loads_typed(data)
+
+    serde = RecordingSerializer()
+    saver = AsyncPostgresSaver(conn=None, serde=serde)  # type: ignore[arg-type]
+
+    enc_type, enc_blob = serde.dumps_typed({"msg": "hello"})
+    row = {
+        "thread_id": "t-1",
+        "checkpoint_ns": "",
+        "checkpoint_id": "cp-1",
+        "parent_checkpoint_id": None,
+        "checkpoint": {"id": "cp-1", "channel_values": {}},
+        "metadata": {},
+        "channel_values": [[b"messages", enc_type.encode(), enc_blob]],
+        "pending_writes": [],
+    }
+
+    result = await saver._load_checkpoint_tuple(row)
+
+    assert result.checkpoint["channel_values"]["messages"] == {"msg": "hello"}
+    assert len(observed_thread_ids) == 1
+    assert observed_thread_ids[0] != event_loop_thread_id
+
+    # Empty channel_values should not trigger loads_typed
+    observed_thread_ids.clear()
+    empty_row = {**row, "channel_values": []}
+    empty_result = await saver._load_checkpoint_tuple(empty_row)
+    assert empty_result.checkpoint["channel_values"] == {}
+    assert observed_thread_ids == []

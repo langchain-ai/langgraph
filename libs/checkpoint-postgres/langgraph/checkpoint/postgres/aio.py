@@ -584,7 +584,13 @@ class AsyncPostgresSaver(BasePostgresSaver):
                 **value["checkpoint"],
                 "channel_values": {
                     **(value["checkpoint"].get("channel_values") or {}),
-                    **self._load_blobs(value["channel_values"]),
+                    **(
+                        await asyncio.to_thread(
+                            self._load_blobs, value["channel_values"]
+                        )
+                        if value["channel_values"]
+                        else {}
+                    ),
                 },
             },
             value["metadata"],
