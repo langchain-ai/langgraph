@@ -311,7 +311,7 @@ wheels = [
 
 [[package]]
 name = "langgraph"
-version = "1.3.2"
+version = "1.3.3"
 source = { editable = "../langgraph" }
 dependencies = [
     { name = "langchain-core" },
