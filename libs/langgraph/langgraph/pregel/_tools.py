@@ -33,6 +33,39 @@ Read by `ToolRuntime.emit_output_delta` (in `langgraph.prebuilt`).
 """
 
 
+class _RunToolCallWriter:
+    """Fan-out writer shared by all `StreamToolCallHandler`s observing one run.
+
+    When both a parent graph and a nested child graph stream `"tools"`,
+    LangChain invokes `on_tool_start` on each handler in order with the same
+    `run_id` (and later `on_tool_end` / `on_tool_error` in the same order).
+    Sharing one writer per `run_id` avoids later handlers overwriting earlier
+    ones in `_tool_call_writer` and ensures the ContextVar is reset once —
+    using the original token — after the last handler finishes.
+    """
+
+    __slots__ = ("run_id", "_sinks", "token")
+
+    def __init__(self, run_id: UUID) -> None:
+        self.run_id = run_id
+        self._sinks: list[ToolCallWriter] = []
+        self.token: Token[ToolCallWriter | None] | None = None
+
+    def add(self, sink: ToolCallWriter) -> None:
+        self._sinks.append(sink)
+
+    def remove(self, sink: ToolCallWriter) -> bool:
+        try:
+            self._sinks.remove(sink)
+        except ValueError:
+            pass
+        return not self._sinks
+
+    def __call__(self, delta: Any) -> None:
+        for sink in tuple(self._sinks):
+            sink(delta)
+
+
 class StreamToolCallHandler(BaseCallbackHandler, _StreamingCallbackHandler):
     """Callback handler that emits tool-call lifecycle events on the stream.
 
@@ -78,11 +111,11 @@ class StreamToolCallHandler(BaseCallbackHandler, _StreamingCallbackHandler):
         self.stream = stream
         self.subgraphs = subgraphs
         self.parent_ns = parent_ns
-        # run_id → (namespace, tool_call_id, ContextVar token)
+        # run_id → (namespace, tool_call_id, run_writer, sink)
         # `on_tool_end` does not receive `tool_call_id` in kwargs, so
         # we correlate by `run_id` which is present on every callback.
         self._run_to_call: dict[
-            UUID, tuple[tuple[str, ...], str, Token[ToolCallWriter | None]]
+            UUID, tuple[tuple[str, ...], str, _RunToolCallWriter, ToolCallWriter]
         ] = {}
 
     def _ns_for_emit(
@@ -135,7 +168,7 @@ class StreamToolCallHandler(BaseCallbackHandler, _StreamingCallbackHandler):
             or ""
         )
 
-        def writer(delta: Any) -> None:
+        def sink(delta: Any) -> None:
             self.stream(
                 (
                     ns,
@@ -148,8 +181,14 @@ class StreamToolCallHandler(BaseCallbackHandler, _StreamingCallbackHandler):
                 )
             )
 
-        token = _tool_call_writer.set(writer)
-        self._run_to_call[run_id] = (ns, tool_call_id, token)
+        current = _tool_call_writer.get()
+        if isinstance(current, _RunToolCallWriter) and current.run_id == run_id:
+            run_writer = current
+        else:
+            run_writer = _RunToolCallWriter(run_id)
+            run_writer.token = _tool_call_writer.set(run_writer)
+        run_writer.add(sink)
+        self._run_to_call[run_id] = (ns, tool_call_id, run_writer, sink)
 
         payload: dict[str, Any] = {
             "event": "tool-started",
@@ -164,8 +203,8 @@ class StreamToolCallHandler(BaseCallbackHandler, _StreamingCallbackHandler):
         info = self._run_to_call.pop(run_id, None)
         if info is None:
             return
-        ns, tool_call_id, token = info
-        self._reset_writer(token)
+        ns, tool_call_id, run_writer, sink = info
+        self._release_writer(run_writer, sink)
         self.stream(
             (
                 ns,
@@ -182,8 +221,8 @@ class StreamToolCallHandler(BaseCallbackHandler, _StreamingCallbackHandler):
         info = self._run_to_call.pop(run_id, None)
         if info is None:
             return
-        ns, tool_call_id, token = info
-        self._reset_writer(token)
+        ns, tool_call_id, run_writer, sink = info
+        self._release_writer(run_writer, sink)
         # An interrupted or drained tool is paused, not failed: it runs again
         # on resume and reports its start and end then.
         if isinstance(error, (GraphInterrupt, GraphDrained)):
@@ -211,7 +250,11 @@ class StreamToolCallHandler(BaseCallbackHandler, _StreamingCallbackHandler):
         return output
 
     @staticmethod
-    def _reset_writer(token: Token[ToolCallWriter | None]) -> None:
+    def _release_writer(run_writer: _RunToolCallWriter, sink: ToolCallWriter) -> None:
+        if not run_writer.remove(sink) or run_writer.token is None:
+            return
+        token = run_writer.token
+        run_writer.token = None
         # Token is invalid if `on_tool_end` runs in a different context
         # than `on_tool_start` (e.g. langchain may hand off to a thread
         # worker without copying the context). Swallow that case; the

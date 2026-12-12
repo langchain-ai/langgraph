@@ -12,6 +12,7 @@ import asyncio
 import contextlib
 import threading
 from typing import Annotated, Any, get_args, get_type_hints
+from uuid import uuid4
 
 import pytest
 from langchain_core.messages import AIMessage
@@ -24,7 +25,7 @@ from langgraph.constants import END, START
 from langgraph.errors import GraphDrained
 from langgraph.graph import StateGraph
 from langgraph.graph.message import add_messages
-from langgraph.pregel._tools import _tool_call_writer
+from langgraph.pregel._tools import StreamToolCallHandler, _tool_call_writer
 from langgraph.runtime import RunControl
 from langgraph.types import (
     Command,
@@ -514,3 +515,289 @@ class TestSubgraphNamespacePropagation:
         for ns, _ in events:
             assert ns  # non-empty
             assert ns[0].startswith("sub:")
+
+    def test_parent_receives_deltas_when_child_also_streams_tools(self) -> None:
+        @tool
+        def summarize(runtime: ToolRuntime) -> str:
+            """Report progress and a result."""
+            runtime.emit_output_delta("read input")
+            return "summary"
+
+        child = (
+            StateGraph(_State)
+            .add_node("tools", ToolNode([summarize]))
+            .add_edge(START, "tools")
+            .compile()
+        )
+        child_events: list[dict[str, Any]] = []
+
+        def call_child(state: _State) -> dict:
+            child_events.extend(child.stream(state, stream_mode="tools", version="v2"))
+            return {}
+
+        parent = (
+            StateGraph(_State)
+            .add_node("child", call_child)
+            .add_edge(START, "child")
+            .compile()
+        )
+        inputs = {
+            "messages": [
+                AIMessage(
+                    "",
+                    tool_calls=[{"name": "summarize", "args": {}, "id": "summary-1"}],
+                )
+            ]
+        }
+        parent_events = list(
+            parent.stream(inputs, stream_mode="tools", subgraphs=True, version="v2")
+        )
+
+        expected = ["tool-started", "tool-output-delta", "tool-finished"]
+        assert [event["data"]["event"] for event in parent_events] == expected
+        assert [event["data"]["event"] for event in child_events] == expected
+        assert parent_events[1]["data"]["tool_call_id"] == "summary-1"
+        assert parent_events[1]["data"]["delta"] == "read input"
+        assert child_events[1]["data"]["tool_call_id"] == "summary-1"
+        assert child_events[1]["data"]["delta"] == "read input"
+        assert parent_events[1]["ns"][0].startswith("child:")
+        assert _tool_call_writer.get() is None
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize(
+        "async_tool", [True, False], ids=["async_tool", "sync_tool"]
+    )
+    async def test_parent_receives_deltas_when_child_also_streams_tools_async(
+        self, async_tool: bool
+    ) -> None:
+        if async_tool:
+
+            @tool
+            async def summarize(runtime: ToolRuntime) -> str:
+                """Report progress and a result."""
+                runtime.emit_output_delta("read input")
+                return "summary"
+        else:
+
+            @tool
+            def summarize(runtime: ToolRuntime) -> str:
+                """Report progress and a result."""
+                runtime.emit_output_delta("read input")
+                return "summary"
+
+        child = (
+            StateGraph(_State)
+            .add_node("tools", ToolNode([summarize]))
+            .add_edge(START, "tools")
+            .compile()
+        )
+        child_events: list[dict[str, Any]] = []
+
+        async def call_child(state: _State) -> dict:
+            async for event in child.astream(state, stream_mode="tools", version="v2"):
+                child_events.append(event)
+            return {}
+
+        parent = (
+            StateGraph(_State)
+            .add_node("child", call_child)
+            .add_edge(START, "child")
+            .compile()
+        )
+        inputs = {
+            "messages": [
+                AIMessage(
+                    "",
+                    tool_calls=[{"name": "summarize", "args": {}, "id": "summary-1"}],
+                )
+            ]
+        }
+        parent_events = [
+            event
+            async for event in parent.astream(
+                inputs, stream_mode="tools", subgraphs=True, version="v2"
+            )
+        ]
+
+        expected = ["tool-started", "tool-output-delta", "tool-finished"]
+        assert [event["data"]["event"] for event in parent_events] == expected
+        assert [event["data"]["event"] for event in child_events] == expected
+        assert parent_events[1]["data"]["tool_call_id"] == "summary-1"
+        assert parent_events[1]["data"]["delta"] == "read input"
+        assert child_events[1]["data"]["tool_call_id"] == "summary-1"
+        assert child_events[1]["data"]["delta"] == "read input"
+        assert parent_events[1]["ns"][0].startswith("child:")
+        assert _tool_call_writer.get() is None
+
+    def test_three_level_nested_tools_streams_all_receive_deltas(self) -> None:
+        @tool
+        def work(runtime: ToolRuntime) -> str:
+            """Report progress across three nested graphs."""
+            runtime.emit_output_delta("step-1")
+            return "done"
+
+        child = (
+            StateGraph(_State)
+            .add_node("tools", ToolNode([work]))
+            .add_edge(START, "tools")
+            .compile()
+        )
+        child_events: list[dict[str, Any]] = []
+        middle_events: list[dict[str, Any]] = []
+
+        def call_child(state: _State) -> dict:
+            child_events.extend(child.stream(state, stream_mode="tools", version="v2"))
+            return {}
+
+        middle = (
+            StateGraph(_State)
+            .add_node("child", call_child)
+            .add_edge(START, "child")
+            .compile()
+        )
+
+        def call_middle(state: _State) -> dict:
+            middle_events.extend(
+                middle.stream(state, stream_mode="tools", subgraphs=True, version="v2")
+            )
+            return {}
+
+        grandparent = (
+            StateGraph(_State)
+            .add_node("middle", call_middle)
+            .add_edge(START, "middle")
+            .compile()
+        )
+        inputs = {
+            "messages": [
+                AIMessage("", tool_calls=[{"name": "work", "args": {}, "id": "work-1"}])
+            ]
+        }
+        grandparent_events = list(
+            grandparent.stream(
+                inputs, stream_mode="tools", subgraphs=True, version="v2"
+            )
+        )
+
+        expected = ["tool-started", "tool-output-delta", "tool-finished"]
+        for stream_events in (grandparent_events, middle_events, child_events):
+            assert [event["data"]["event"] for event in stream_events] == expected
+            assert stream_events[1]["data"]["tool_call_id"] == "work-1"
+            assert stream_events[1]["data"]["delta"] == "step-1"
+        assert _tool_call_writer.get() is None
+
+    def test_nested_tool_call_restores_outer_writer(self) -> None:
+        @tool
+        def inner_tool(runtime: ToolRuntime) -> str:
+            """Inner tool."""
+            runtime.emit_output_delta("inner")
+            return "inner-done"
+
+        child = (
+            StateGraph(_State)
+            .add_node("tools", ToolNode([inner_tool]))
+            .add_edge(START, "tools")
+            .compile()
+        )
+        child_events: list[dict[str, Any]] = []
+
+        @tool
+        def outer_tool(runtime: ToolRuntime) -> str:
+            """Outer tool that streams a child graph with its own tool."""
+            runtime.emit_output_delta("outer-before")
+            child_events.extend(
+                child.stream(
+                    {
+                        "messages": [
+                            AIMessage(
+                                "",
+                                tool_calls=[
+                                    {
+                                        "name": "inner_tool",
+                                        "args": {},
+                                        "id": "inner-1",
+                                    }
+                                ],
+                            )
+                        ]
+                    },
+                    stream_mode="tools",
+                    version="v2",
+                )
+            )
+            runtime.emit_output_delta("outer-after")
+            return "outer-done"
+
+        parent = _build_graph(
+            _caller_sync("outer_tool", {}, tc_id="outer-1"), [outer_tool]
+        )
+        parent_events = list(
+            parent.stream(
+                {"messages": []}, stream_mode="tools", subgraphs=True, version="v2"
+            )
+        )
+
+        assert [event["data"]["event"] for event in child_events] == [
+            "tool-started",
+            "tool-output-delta",
+            "tool-finished",
+        ]
+        assert child_events[1]["data"]["tool_call_id"] == "inner-1"
+        assert child_events[1]["data"]["delta"] == "inner"
+
+        parent_deltas = [
+            (event["data"]["tool_call_id"], event["data"]["delta"])
+            for event in parent_events
+            if event["data"]["event"] == "tool-output-delta"
+        ]
+        assert parent_deltas == [
+            ("outer-1", "outer-before"),
+            ("inner-1", "inner"),
+            ("outer-1", "outer-after"),
+        ]
+        assert _tool_call_writer.get() is None
+
+    @pytest.mark.parametrize("fail", [False, True], ids=["end", "error"])
+    def test_shared_writer_resets_cleanly_on_fifo_handler_teardown(
+        self, fail: bool
+    ) -> None:
+        parent_chunks: list[tuple[tuple[str, ...], str, dict[str, Any]]] = []
+        child_chunks: list[tuple[tuple[str, ...], str, dict[str, Any]]] = []
+        parent_handler = StreamToolCallHandler(parent_chunks.append, subgraphs=True)
+        child_handler = StreamToolCallHandler(
+            child_chunks.append, subgraphs=False, parent_ns=("child:1",)
+        )
+
+        run_id = uuid4()
+        metadata = {"langgraph_checkpoint_ns": "child:1|tools:2"}
+        for handler in (parent_handler, child_handler):
+            handler.on_tool_start(
+                {"name": "summarize"},
+                "",
+                run_id=run_id,
+                metadata=metadata,
+                inputs={},
+                tool_call_id="tc-1",
+            )
+
+        writer = _tool_call_writer.get()
+        assert writer is not None
+        writer("chunk-1")
+
+        # LangChain tears down handlers in FIFO order (parent before child).
+        for handler in (parent_handler, child_handler):
+            if fail:
+                handler.on_tool_error(RuntimeError("boom"), run_id=run_id)
+            else:
+                handler.on_tool_end("done", run_id=run_id)
+
+        assert _tool_call_writer.get() is None
+        expected = [
+            "tool-started",
+            "tool-output-delta",
+            "tool-error" if fail else "tool-finished",
+        ]
+        assert [payload["event"] for _, _, payload in parent_chunks] == expected
+        assert [payload["event"] for _, _, payload in child_chunks] == expected
+        assert parent_chunks[1][2]["delta"] == "chunk-1"
+        assert child_chunks[1][2]["delta"] == "chunk-1"
