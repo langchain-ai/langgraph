@@ -1499,7 +1499,7 @@ class Pregel(
             saved,
             saver=checkpointer,
             recurse=subgraphs,
-            live=CONFIG_KEY_CHECKPOINT_ID not in config[CONF],
+            live=not config[CONF].get(CONFIG_KEY_CHECKPOINT_ID),
         )
 
     async def aget_state(
@@ -1524,7 +1524,7 @@ class Pregel(
             saved,
             saver=checkpointer,
             recurse=subgraphs,
-            live=CONFIG_KEY_CHECKPOINT_ID not in config[CONF],
+            live=not config[CONF].get(CONFIG_KEY_CHECKPOINT_ID),
         )
 
     def get_state_history(

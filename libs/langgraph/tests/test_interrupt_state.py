@@ -254,6 +254,100 @@ async def test_finished_task_does_not_report_answered_interrupt_async(
     assert calls == {"a": 2, "b": 3}
 
 
+@pytest.mark.parametrize("checkpoint_id", [None, ""], ids=["none", "empty"])
+def test_get_state_with_unset_checkpoint_id_returns_live_state(
+    sync_checkpointer: BaseCheckpointSaver, checkpoint_id: str | None
+) -> None:
+    calls: Counter[str] = Counter()
+    graph = _build_parallel(sync_checkpointer, calls)
+    latest = _config()
+    with_unset = {
+        "configurable": {**latest["configurable"], "checkpoint_id": checkpoint_id}
+    }
+
+    initial = graph.invoke({"log": []}, with_unset)
+    a_id = next(i.id for i in initial["__interrupt__"] if i.value == "A1")
+    graph.invoke(Command(resume={a_id: "yes"}), with_unset)
+
+    live = graph.get_state(latest)
+    snapshot = graph.get_state(with_unset)
+    assert snapshot.config == live.config
+    assert snapshot.values == {"log": ["a:yes"]}
+    assert snapshot.next == ("b",)
+    assert _interrupt_values(snapshot.interrupts) == ["B"]
+    assert _task(snapshot, "a").interrupts == ()
+    assert _task(snapshot, "a").result == {"log": ["a:yes"]}
+    assert _interrupt_values(_task(snapshot, "b").interrupts) == ["B"]
+    assert _task(snapshot, "b").result is None
+
+    # A concrete checkpoint_id continues to return the historical record view.
+    record = graph.get_state(live.config)
+    assert record.values == {"log": []}
+    assert sorted(record.next) == ["a", "b"]
+    assert _interrupt_values(record.interrupts) == ["A1", "B"]
+
+
+@pytest.mark.parametrize("checkpoint_id", [None, ""], ids=["none", "empty"])
+async def test_aget_state_with_unset_checkpoint_id_returns_live_state(
+    async_checkpointer: BaseCheckpointSaver, checkpoint_id: str | None
+) -> None:
+    calls: Counter[str] = Counter()
+    graph = _build_parallel(async_checkpointer, calls)
+    latest = _config()
+    with_unset = {
+        "configurable": {**latest["configurable"], "checkpoint_id": checkpoint_id}
+    }
+
+    initial = await graph.ainvoke({"log": []}, with_unset)
+    a_id = next(i.id for i in initial["__interrupt__"] if i.value == "A1")
+    await graph.ainvoke(Command(resume={a_id: "yes"}), with_unset)
+
+    live = await graph.aget_state(latest)
+    snapshot = await graph.aget_state(with_unset)
+    assert snapshot.config == live.config
+    assert snapshot.values == {"log": ["a:yes"]}
+    assert snapshot.next == ("b",)
+    assert _interrupt_values(snapshot.interrupts) == ["B"]
+    assert _task(snapshot, "a").interrupts == ()
+    assert _task(snapshot, "a").result == {"log": ["a:yes"]}
+    assert _interrupt_values(_task(snapshot, "b").interrupts) == ["B"]
+    assert _task(snapshot, "b").result is None
+
+    # A concrete checkpoint_id continues to return the historical record view.
+    record = await graph.aget_state(live.config)
+    assert record.values == {"log": []}
+    assert sorted(record.next) == ["a", "b"]
+    assert _interrupt_values(record.interrupts) == ["A1", "B"]
+
+
+def test_get_state_subgraph_with_none_checkpoint_id_returns_live_state(
+    sync_checkpointer: BaseCheckpointSaver,
+) -> None:
+    calls: Counter[str] = Counter()
+    builder = StateGraph(State)
+    builder.add_node("child", _build_parallel(None, calls))
+    builder.add_edge(START, "child")
+    graph = builder.compile(checkpointer=sync_checkpointer)
+    config = _config()
+
+    graph.invoke({"log": []}, config)
+    snapshot = graph.get_state(config)
+    graph.invoke(
+        Command(resume={_interrupt_by_value(snapshot, "A1").id: "yes"}), config
+    )
+
+    parent_snapshot = graph.get_state(config)
+    child_config = _task(parent_snapshot, "child").state
+    child_live = graph.get_state(child_config)
+    child_with_none = graph.get_state(
+        {"configurable": {**child_config["configurable"], "checkpoint_id": None}}
+    )
+    assert child_with_none.config == child_live.config
+    assert child_with_none.values == {"log": ["a:yes"]}
+    assert child_with_none.next == ("b",)
+    assert _interrupt_values(child_with_none.interrupts) == ["B"]
+
+
 # --- Task A answered its first question and asked a second one ---
 
 
