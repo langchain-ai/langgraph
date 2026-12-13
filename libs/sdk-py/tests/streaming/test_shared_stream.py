@@ -3,18 +3,143 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncGenerator, AsyncIterator
 from typing import Any, cast
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx
+import pytest
 from websockets.exceptions import ConnectionClosedError
 from websockets.frames import Close
 
 from langgraph_sdk._async.http import HttpClient
+from langgraph_sdk._async.stream import AsyncThreadStream
 from langgraph_sdk._async.threads import ThreadsClient
 from langgraph_sdk.stream.controller import StreamController
 from langgraph_sdk.stream.transport.http import EventStreamHandle, ProtocolSseTransport
 from streaming._events import lifecycle_completed_event, lifecycle_event, values_event
 from streaming._fake_server import FakeServer, _StreamScript
+
+
+def _make_pending_handle(
+    *, ready_resolved: bool = False
+) -> tuple[EventStreamHandle, AsyncMock]:
+    loop = asyncio.get_running_loop()
+    ready: asyncio.Future[None] = loop.create_future()
+    if ready_resolved:
+        ready.set_result(None)
+    done: asyncio.Future[BaseException | None] = loop.create_future()
+    close_mock = AsyncMock()
+
+    async def _empty() -> AsyncIterator[Any]:
+        if False:
+            yield  # pragma: no cover
+
+    return (
+        EventStreamHandle(events=_empty(), ready=ready, done=done, close=close_mock),
+        close_mock,
+    )
+
+
+@pytest.fixture
+async def pending_rotation() -> tuple[
+    AsyncThreadStream,
+    EventStreamHandle,
+    AsyncMock,
+    EventStreamHandle,
+    AsyncMock,
+    MagicMock,
+]:
+    thread = AsyncThreadStream(http=MagicMock(), thread_id="t-1", assistant_id="agent")
+    old_stream, old_close = _make_pending_handle(ready_resolved=True)
+    new_stream, new_close = _make_pending_handle(ready_resolved=False)
+    transport = MagicMock(
+        open_event_stream=MagicMock(return_value=new_stream), close=AsyncMock()
+    )
+    thread._transport = transport
+    thread._shared_stream = old_stream
+    thread._shared_stream_filter = {"channels": ["lifecycle"]}
+    return thread, old_stream, old_close, new_stream, new_close, transport
+
+
+@pytest.mark.parametrize("has_old_stream", [False, True])
+async def test_failed_handshake_preserves_shared_stream(
+    pending_rotation, has_old_stream
+):
+    thread, _old_stream, old_close, new_stream, new_close, _ = pending_rotation
+    if not has_old_stream:
+        thread._shared_stream = None
+        thread._shared_stream_filter = None
+    previous_stream = thread._shared_stream
+    previous_filter = thread._shared_stream_filter
+    new_stream.ready.set_exception(RuntimeError("handshake failed"))
+
+    with pytest.raises(RuntimeError, match="handshake failed"):
+        await thread._reconcile_stream({"channels": ["values"]})
+
+    assert thread._shared_stream is previous_stream
+    assert thread._shared_stream_filter is previous_filter
+    old_close.assert_not_awaited()
+    new_close.assert_awaited_once()
+
+
+async def test_cancelled_handshake_preserves_shared_stream(pending_rotation):
+    thread, old_stream, old_close, _new_stream, new_close, transport = pending_rotation
+    previous_filter = thread._shared_stream_filter
+    reconcile = asyncio.create_task(thread._reconcile_stream({"channels": ["values"]}))
+    await asyncio.sleep(0)
+    transport.open_event_stream.assert_called_once()
+    reconcile.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await reconcile
+
+    assert thread._shared_stream is old_stream
+    assert thread._shared_stream_filter is previous_filter
+    old_close.assert_not_awaited()
+    new_close.assert_awaited_once()
+
+
+async def test_concurrent_rotation_publishes_only_when_ready(pending_rotation):
+    thread, old_stream, old_close, new_stream, new_close, transport = pending_rotation
+    previous_filter = thread._shared_stream_filter
+    first = asyncio.create_task(thread._reconcile_stream({"channels": ["values"]}))
+    second = asyncio.create_task(thread._reconcile_stream({"channels": ["values"]}))
+    await asyncio.sleep(0)
+
+    assert thread._shared_stream is old_stream
+    assert thread._shared_stream_filter is previous_filter
+    assert not second.done()
+    old_close.assert_not_awaited()
+    transport.open_event_stream.assert_called_once()
+
+    new_stream.ready.set_result(None)
+    await asyncio.gather(first, second)
+    assert thread._shared_stream is new_stream
+    assert thread._shared_stream_filter == {"channels": ["lifecycle", "values"]}
+    transport.open_event_stream.assert_called_once()
+    new_close.assert_not_awaited()
+    await asyncio.gather(*thread._rotation_close_tasks)
+    old_close.assert_awaited_once()
+
+    await thread.close()
+    old_close.assert_awaited_once()
+    new_close.assert_awaited_once()
+
+
+async def test_close_during_handshake_discards_new_stream(pending_rotation):
+    thread, old_stream, old_close, new_stream, new_close, transport = pending_rotation
+    previous_filter = thread._shared_stream_filter
+    reconcile = asyncio.create_task(thread._reconcile_stream({"channels": ["values"]}))
+    await asyncio.sleep(0)
+    transport.open_event_stream.assert_called_once()
+
+    await thread.close()
+    old_close.assert_awaited_once()
+    new_stream.ready.set_result(None)
+    await reconcile
+
+    assert thread._shared_stream is old_stream
+    assert thread._shared_stream_filter is previous_filter
+    new_close.assert_awaited_once()
 
 
 async def test_shared_stream_serves_single_subscription():

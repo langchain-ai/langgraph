@@ -7,7 +7,7 @@ import asyncio as _asyncio
 import logging
 from collections.abc import AsyncIterator
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -163,11 +163,14 @@ async def test_close_awaits_pending_rotation_closes():
 def _make_handle(
     *,
     error: BaseException | None = None,
+    ready_pending: bool = False,
+    close: AsyncMock | None = None,
 ) -> EventStreamHandle:
     """Build a minimal EventStreamHandle that closes immediately."""
     loop = asyncio.get_running_loop()
     ready: asyncio.Future[None] = loop.create_future()
-    ready.set_result(None)
+    if not ready_pending:
+        ready.set_result(None)
     done: asyncio.Future[BaseException | None] = loop.create_future()
     done.set_result(error)
 
@@ -179,8 +182,100 @@ def _make_handle(
         events=_aiter(),
         ready=ready,
         done=done,
-        close=AsyncMock(),
+        close=close if close is not None else AsyncMock(),
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_old_stream", [False, True])
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_reconcile_unsuccessful_handshake(has_old_stream: bool, cancelled: bool):
+    new_close = AsyncMock()
+    new_stream = _make_handle(ready_pending=True, close=new_close)
+    transport = Mock(spec=ProtocolSseTransport)
+    transport.open_event_stream.return_value = new_stream
+    controller = StreamController(transport=transport)
+    old_close = AsyncMock()
+    old_stream = _make_handle(close=old_close) if has_old_stream else None
+    old_filter = {"channels": ["values"]} if has_old_stream else None
+    controller._shared_stream = old_stream
+    controller._shared_stream_filter = old_filter
+
+    task = asyncio.create_task(controller._reconcile_stream({"channels": ["updates"]}))
+    await asyncio.sleep(0)
+    transport.open_event_stream.assert_called_once()
+    if cancelled:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
+        new_stream.ready.set_exception(RuntimeError("handshake failed"))
+        with pytest.raises(RuntimeError, match="handshake failed"):
+            await task
+
+    assert controller._shared_stream is old_stream
+    assert controller._shared_stream_filter is old_filter
+    assert not controller._rotation_close_tasks
+    new_close.assert_awaited_once()
+    if old_stream is not None:
+        old_close.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_reconcile_replaces_stream_only_after_handshake():
+    old_close = AsyncMock()
+    old_stream = _make_handle(close=old_close)
+    new_stream = _make_handle(ready_pending=True)
+    transport = Mock(spec=ProtocolSseTransport)
+    transport.open_event_stream.return_value = new_stream
+    controller = StreamController(transport=transport)
+    controller._shared_stream = old_stream
+    old_filter = {"channels": ["values"]}
+    controller._shared_stream_filter = old_filter
+
+    task = asyncio.create_task(controller._reconcile_stream({"channels": ["updates"]}))
+    await asyncio.sleep(0)
+    assert controller._shared_stream is old_stream
+    assert controller._shared_stream_filter is old_filter
+    old_close.assert_not_awaited()
+
+    new_stream.ready.set_result(None)
+    await task
+    assert controller._shared_stream is new_stream
+    assert controller._shared_stream_filter == {"channels": ["updates"]}
+    await asyncio.gather(*controller._rotation_close_tasks)
+    old_close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("close_pending", [False, True])
+async def test_matching_reconciles_wait_for_handshake(close_pending: bool):
+    new_close = AsyncMock()
+    new_stream = _make_handle(ready_pending=True, close=new_close)
+    transport = Mock(spec=ProtocolSseTransport)
+    transport.open_event_stream.return_value = new_stream
+    controller = StreamController(transport=transport)
+
+    first = asyncio.create_task(controller._reconcile_stream({"channels": ["values"]}))
+    second = asyncio.create_task(controller._reconcile_stream({"channels": ["values"]}))
+    await asyncio.sleep(0)
+    assert not first.done()
+    assert not second.done()
+    transport.open_event_stream.assert_called_once()
+    if close_pending:
+        await controller.close()
+
+    new_stream.ready.set_result(None)
+    await asyncio.gather(first, second)
+    transport.open_event_stream.assert_called_once()
+    if close_pending:
+        assert controller._shared_stream is None
+        assert controller._shared_stream_filter is None
+        new_close.assert_awaited_once()
+    else:
+        assert controller._shared_stream is new_stream
+        assert controller._shared_stream_filter == {"channels": ["values"]}
+        new_close.assert_not_awaited()
 
 
 def _always_error_transport(error_type: type[Exception] = RuntimeError) -> Any:

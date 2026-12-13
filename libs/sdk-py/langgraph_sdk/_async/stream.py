@@ -1202,6 +1202,8 @@ class AsyncThreadStream:
         self._seen_event_ids = _SeenEventIds()
         self._shared_stream: EventStreamHandle | None = None
         self._shared_stream_filter: dict[str, Any] | None = None
+        self._reconcile_lock = asyncio.Lock()
+        self._rotation_close_tasks: set[asyncio.Task[None]] = set()
         self._fanout_task: asyncio.Task[None] | None = None
         self.interrupted: bool = False
         self.interrupts: list[InterruptPayload] = []
@@ -1326,6 +1328,8 @@ class AsyncThreadStream:
                 await self._fanout_task
         if self._shared_stream is not None:
             await self._shared_stream.close()
+        if self._rotation_close_tasks:
+            await asyncio.gather(*self._rotation_close_tasks, return_exceptions=True)
         if self._transport is not None:
             await self._transport.close()
 
@@ -1750,29 +1754,45 @@ class AsyncThreadStream:
         if self._transport is None:
             raise RuntimeError("AsyncThreadStream not entered — use `async with`.")
 
-        if (
-            self._shared_stream is not None
-            and self._shared_stream_filter is not None
-            and filter_covers(self._shared_stream_filter, dict(candidate_filter))
-        ):
-            return  # Existing stream is sufficient.
+        async with self._reconcile_lock:
+            if self._closed:
+                return
+            if (
+                self._shared_stream is not None
+                and self._shared_stream_filter is not None
+                and filter_covers(self._shared_stream_filter, dict(candidate_filter))
+            ):
+                return
 
-        new_filter = self._compute_current_union(extra=candidate_filter)
-        stream_params: dict[str, Any] = dict(new_filter)
-        if self._cursor is not None:
-            stream_params["since"] = self._cursor
-        new_stream = self._transport.open_event_stream(stream_params)
-        old_stream = self._shared_stream
-        self._shared_stream = new_stream
-        self._shared_stream_filter = new_filter
-        # Await the new stream's ready future so the HTTP connection is
-        # established before we schedule the old stream's close. This ensures
-        # old and new are simultaneously open during the rotation window.
-        await new_stream.ready
-        if old_stream is not None:
-            # Schedule the old stream's close as a separate task so the
-            # caller doesn't pay close() latency in the rotation hot path.
-            asyncio.create_task(_close_after(old_stream))  # noqa: RUF006
+            new_filter = self._compute_current_union(extra=candidate_filter)
+            stream_params: dict[str, Any] = dict(new_filter)
+            if self._cursor is not None:
+                stream_params["since"] = self._cursor
+            new_stream = self._transport.open_event_stream(stream_params)
+            try:
+                await new_stream.ready
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    await new_stream.close()
+                raise
+
+            if self._closed:
+                with contextlib.suppress(Exception):
+                    await new_stream.close()
+                return
+
+            old_stream = self._shared_stream
+            self._shared_stream = new_stream
+            self._shared_stream_filter = new_filter
+            if old_stream is not None:
+                task = asyncio.create_task(_close_after(old_stream))
+                self._rotation_close_tasks.add(task)
+                task.add_done_callback(self._on_rotation_close_done)
+
+    def _on_rotation_close_done(self, task: asyncio.Task[None]) -> None:
+        self._rotation_close_tasks.discard(task)
+        if not task.cancelled():
+            task.exception()
 
     def _compute_current_union(
         self, extra: SubscribeParams | None = None
