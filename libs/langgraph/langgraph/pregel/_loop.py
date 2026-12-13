@@ -168,8 +168,10 @@ def DuplexStream(*streams: StreamProtocol) -> StreamProtocol:
 
 def _cacheable(writes: WritesT) -> bool:
     # A cache hit skips the node, so a cached error would skip it without
-    # raising: only a node that finished goes to the cache.
-    return not any(c in (INTERRUPT, ERROR) for c, _ in writes)
+    # raising, and a cached interrupt/resume would bypass pausing or replay
+    # another thread's decision: only a node that finished cleanly goes to
+    # the cache.
+    return not any(c in (INTERRUPT, ERROR, RESUME) for c, _ in writes)
 
 
 class PregelLoop:
@@ -488,6 +490,12 @@ class PregelLoop:
         if not self._graph_lifecycle_events:
             return None
         return self._graph_lifecycle_events.popleft()
+
+    def _has_pending_interrupt(self, task_id: str) -> bool:
+        return any(
+            tid == task_id and c == INTERRUPT
+            for tid, c, _ in self.checkpoint_pending_writes
+        )
 
     def put_writes(
         self, task_id: str, writes: WritesT, *, cached: bool = False
@@ -1826,7 +1834,7 @@ class SyncPregelLoop(PregelLoop, AbstractContextManager):
         if cached := {
             (t.cache_key.ns, t.cache_key.key): t
             for t in self.tasks.values()
-            if t.cache_key and not t.writes
+            if t.cache_key and not t.writes and not self._has_pending_interrupt(t.id)
         }:
             for key, values in self.cache.get(tuple(cached)).items():
                 task = cached[key]
@@ -1883,11 +1891,18 @@ class SyncPregelLoop(PregelLoop, AbstractContextManager):
         self, task_id: str, writes: WritesT, *, cached: bool = False
     ) -> None:
         """Put writes for a task, to be read by the next tick."""
+        was_interrupted = self._has_pending_interrupt(task_id)
         super().put_writes(task_id, writes, cached=cached)
         if cached or not writes or self.cache is None or not hasattr(self, "tasks"):
             return
         task = self.tasks.get(task_id)
-        if task is None or task.cache_key is None or not _cacheable(writes):
+        if (
+            task is None
+            or task.cache_key is None
+            or was_interrupted
+            or not _cacheable(writes)
+            or not _cacheable(task.writes)
+        ):
             return
         self.submit(
             self.cache.set,
@@ -2088,7 +2103,7 @@ class AsyncPregelLoop(PregelLoop, AbstractAsyncContextManager):
         if cached := {
             (t.cache_key.ns, t.cache_key.key): t
             for t in self.tasks.values()
-            if t.cache_key and not t.writes
+            if t.cache_key and not t.writes and not self._has_pending_interrupt(t.id)
         }:
             for key, values in (await self.cache.aget(tuple(cached))).items():
                 task = cached[key]
@@ -2145,11 +2160,18 @@ class AsyncPregelLoop(PregelLoop, AbstractAsyncContextManager):
         self, task_id: str, writes: WritesT, *, cached: bool = False
     ) -> None:
         """Put writes for a task, to be read by the next tick."""
+        was_interrupted = self._has_pending_interrupt(task_id)
         super().put_writes(task_id, writes, cached=cached)
         if cached or not writes or self.cache is None or not hasattr(self, "tasks"):
             return
         task = self.tasks.get(task_id)
-        if task is None or task.cache_key is None or not _cacheable(writes):
+        if (
+            task is None
+            or task.cache_key is None
+            or was_interrupted
+            or not _cacheable(writes)
+            or not _cacheable(task.writes)
+        ):
             return
         self.submit(
             self.cache.aset,
