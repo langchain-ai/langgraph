@@ -42,7 +42,7 @@ from langgraph._internal._fields import (
 )
 from langgraph._internal._runnable import is_async_callable, is_async_generator
 from langgraph.constants import END
-from langgraph.graph import StateGraph
+from langgraph.graph import START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
 # ruff: noqa: UP045, UP007
@@ -824,3 +824,66 @@ def test_ensure_config_empty_inputs() -> None:
     assert merged["tags"] == []
     assert merged["configurable"] == {}
     assert merged["callbacks"] is None
+
+
+def test_ensure_config_skips_metadata_inherited_from_ambient() -> None:
+    token = var_child_runnable_config.set(
+        {"metadata": {"lc_agent_name": "outer", "shared": "keep"}}
+    )
+    try:
+        merged = ensure_config(
+            {"metadata": {"lc_agent_name": "inner"}},
+            {"metadata": {"lc_agent_name": "outer", "shared": "keep", "extra": "new"}},
+        )
+        overridden = ensure_config(
+            {"metadata": {"lc_agent_name": "inner"}},
+            {"metadata": {"lc_agent_name": "override"}},
+        )
+    finally:
+        var_child_runnable_config.reset(token)
+
+    assert merged["metadata"] == {
+        "lc_agent_name": "inner",
+        "shared": "keep",
+        "extra": "new",
+    }
+    assert overridden["metadata"]["lc_agent_name"] == "override"
+
+
+def test_subgraph_preserves_bound_metadata_when_parent_config_forwarded() -> None:
+    class State(TypedDict):
+        x: int
+
+    seen: list[tuple[str | None, object]] = []
+
+    class Recorder(BaseCallbackHandler):
+        def on_chain_start(
+            self, serialized: Any, inputs: Any, *, metadata: Any = None, name: str | None = None, **kwargs: Any
+        ) -> None:
+            seen.append((name, (metadata or {}).get("lc_agent_name")))
+
+    def noop(state: State) -> State:
+        return state
+
+    inner = (
+        StateGraph(State)
+        .add_node("noop", noop)
+        .add_edge(START, "noop")
+        .compile(name="inner")
+        .with_config({"metadata": {"lc_agent_name": "inner"}})
+    )
+
+    def call_inner(state: State, config: RunnableConfig) -> State:
+        return inner.invoke(state, config)
+
+    outer = (
+        StateGraph(State)
+        .add_node("call_inner", call_inner)
+        .add_edge(START, "call_inner")
+        .compile(name="outer")
+        .with_config({"metadata": {"lc_agent_name": "outer"}})
+    )
+
+    outer.invoke({"x": 1}, config={"callbacks": [Recorder()]})
+    assert ("inner", "inner") in seen
+    assert ("outer", "outer") in seen

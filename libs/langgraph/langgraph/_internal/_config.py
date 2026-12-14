@@ -348,6 +348,7 @@ def ensure_config(*configs: RunnableConfig | None) -> RunnableConfig:
         configurable={},
     )
     inherited_tags: set[str] = set()
+    inherited_metadata: dict[str, Any] = {}
     if var_config := var_child_runnable_config.get():
         empty.update(
             {
@@ -357,6 +358,8 @@ def ensure_config(*configs: RunnableConfig | None) -> RunnableConfig:
             },
         )
         inherited_tags.update(empty["tags"])
+        if empty["metadata"]:
+            inherited_metadata = dict(empty["metadata"])
     # An explicit config that supplies its own checkpoint coordinate (a
     # thread_id, or any checkpoint_ns/checkpoint_id/checkpoint_map) is addressing
     # its own checkpoint lineage, so drop the inherited ambient configurable
@@ -401,11 +404,20 @@ def ensure_config(*configs: RunnableConfig | None) -> RunnableConfig:
                     )
                 elif k == "metadata":
                     # Matches merge_configs: top-level metadata keys merge, and
-                    # only `lc_versions` merges one level deeper.
-                    empty["metadata"] = _merge_metadata(
-                        cast(Mapping[str, Any] | None, empty.get("metadata")),
-                        cast(Mapping[str, Any], v),
-                    )
+                    # only `lc_versions` merges one level deeper. Entries that
+                    # match the ambient config unchanged are skipped so a
+                    # subgraph's bound metadata (e.g. `lc_agent_name`) is not
+                    # clobbered when the parent's config is forwarded explicitly.
+                    new_metadata = {
+                        mk: mv
+                        for mk, mv in cast(Mapping[str, Any], v).items()
+                        if mk not in inherited_metadata or inherited_metadata[mk] != mv
+                    }
+                    if new_metadata:
+                        empty["metadata"] = _merge_metadata(
+                            cast(Mapping[str, Any] | None, empty.get("metadata")),
+                            new_metadata,
+                        )
                 elif k == "tags":
                     # Concatenate tags across configs so values bound via
                     # with_config(...) are preserved when later configs
