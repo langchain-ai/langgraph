@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import random
 import threading
 import time
@@ -579,6 +580,24 @@ def _reset_interrupt_counter(config: RunnableConfig) -> RunnableConfig:
     )
 
 
+def _retry_interval(policy: RetryPolicy, attempts: int) -> float:
+    """Compute the capped interval even if the unscaled power overflows."""
+    exponent = attempts - 1
+    initial = policy.initial_interval
+    try:
+        interval = initial * (policy.backoff_factor**exponent)
+    except OverflowError:
+        if initial == 0:
+            return min(policy.max_interval, initial)
+        try:
+            interval = math.exp(
+                math.log(initial) + exponent * math.log(policy.backoff_factor)
+            )
+        except OverflowError:
+            return policy.max_interval
+    return min(policy.max_interval, interval)
+
+
 def run_with_retry(
     task: PregelExecutableTask,
     retry_policy: Sequence[RetryPolicy] | None,
@@ -667,13 +686,7 @@ def run_with_retry(
             # check if we should give up
             if attempts >= matching_policy.max_attempts:
                 raise
-            # sleep before retrying
-            interval = matching_policy.initial_interval
-            # Apply backoff factor based on attempt count
-            interval = min(
-                matching_policy.max_interval,
-                interval * (matching_policy.backoff_factor ** (attempts - 1)),
-            )
+            interval = _retry_interval(matching_policy, attempts)
 
             # Apply jitter if configured
             sleep_time = (
@@ -815,13 +828,7 @@ async def arun_with_retry(
             # check if we should give up
             if attempts >= matching_policy.max_attempts:
                 raise
-            # sleep before retrying
-            interval = matching_policy.initial_interval
-            # Apply backoff factor based on attempt count
-            interval = min(
-                matching_policy.max_interval,
-                interval * (matching_policy.backoff_factor ** (attempts - 1)),
-            )
+            interval = _retry_interval(matching_policy, attempts)
 
             # Apply jitter if configured
             sleep_time = (
