@@ -1,4 +1,5 @@
 import json
+import uuid
 
 import click
 import httpx
@@ -12,6 +13,7 @@ from langgraph_cli.host_backend import (
     LangSmithApiClient,
     Workspace,
     WorkspaceRouter,
+    _quote_path_param,
     langsmith_api_url,
 )
 
@@ -1022,3 +1024,149 @@ def test_host_backend_off_a_data_plane_has_no_instance_flags():
         HostBackendClient("https://api.host.langchain.com", "key").instance_flags()
         is None
     )
+
+
+def test_quote_path_param_keeps_plain_ids():
+    uid = "11111111-1111-1111-1111-111111111111"
+    assert _quote_path_param(uid) == uid
+    assert _quote_path_param(uuid.UUID(uid)) == uid
+    assert _quote_path_param("dep-123") == "dep-123"
+    assert _quote_path_param("agent.v1") == "agent.v1"
+    assert _quote_path_param(42) == "42"
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (".", "%2E"),
+        ("..", "%2E%2E"),
+        ("...", "%2E%2E%2E"),
+        ("foo/bar", "foo%2Fbar"),
+        ("../listeners/target-id", "..%2Flisteners%2Ftarget-id"),
+        ("dep1/../../v1/other?foo=bar", "dep1%2F..%2F..%2Fv1%2Fother%3Ffoo%3Dbar"),
+        ("dep#frag", "dep%23frag"),
+        ("dep%2fother", "dep%252fother"),
+        ("dep\\..\\other", "dep%5C..%5Cother"),
+        ("dep id", "dep%20id"),
+    ],
+)
+def test_quote_path_param_escapes_unsafe_values(raw, expected):
+    assert _quote_path_param(raw) == expected
+
+
+@pytest.mark.parametrize("bad", [None, b"dep-1", bytearray(b"dep-1")])
+def test_quote_path_param_rejects_bad_types(bad):
+    with pytest.raises(TypeError):
+        _quote_path_param(bad)
+
+
+@pytest.mark.parametrize(
+    ("call", "method", "wire_path"),
+    [
+        pytest.param(
+            lambda c: c.get_listener("../deployments/target-id"),
+            "GET",
+            "/v2/listeners/..%2Fdeployments%2Ftarget-id",
+            id="get_listener",
+        ),
+        pytest.param(
+            lambda c: c.get_deployment("../listeners/target-id"),
+            "GET",
+            "/v2/deployments/..%2Flisteners%2Ftarget-id",
+            id="get_deployment",
+        ),
+        pytest.param(
+            lambda c: c.delete_deployment("dep1/../../v1/other?foo=bar"),
+            "DELETE",
+            "/v2/deployments/dep1%2F..%2F..%2Fv1%2Fother%3Ffoo%3Dbar",
+            id="delete_deployment",
+        ),
+        pytest.param(
+            lambda c: c.request_push_token("../other?x=1#frag"),
+            "POST",
+            "/v2/deployments/..%2Fother%3Fx%3D1%23frag/push-token",
+            id="request_push_token",
+        ),
+        pytest.param(
+            lambda c: c.request_upload_url("../other"),
+            "POST",
+            "/v2/deployments/..%2Fother/upload-url",
+            id="request_upload_url",
+        ),
+        pytest.param(
+            lambda c: c.update_deployment(
+                "../other", "img:latest", revision_source=None
+            ),
+            "PATCH",
+            "/v2/deployments/..%2Fother",
+            id="update_deployment",
+        ),
+        pytest.param(
+            lambda c: c.update_deployment_internal_source(
+                "../other",
+                source_tarball_path="tarballs/src.tgz",
+                config_path="langgraph.json",
+            ),
+            "PATCH",
+            "/v2/deployments/..%2Fother",
+            id="update_deployment_internal_source",
+        ),
+        pytest.param(
+            lambda c: c.list_revisions("../other", limit=5),
+            "GET",
+            "/v2/deployments/..%2Fother/revisions?limit=5",
+            id="list_revisions",
+        ),
+        pytest.param(
+            lambda c: c.get_revision("..", "../other"),
+            "GET",
+            "/v2/deployments/%2E%2E/revisions/..%2Fother",
+            id="get_revision",
+        ),
+        pytest.param(
+            lambda c: c.get_deployment_metrics("../other", {"interval": "1h"}),
+            "GET",
+            "/v2/deployments/..%2Fother/metrics?interval=1h",
+            id="get_deployment_metrics",
+        ),
+        pytest.param(
+            lambda c: c.get_build_logs(".", "../other", {"limit": 10}),
+            "POST",
+            "/v1/projects/%2E/revisions/..%2Fother/build_logs",
+            id="get_build_logs",
+        ),
+        pytest.param(
+            lambda c: c.get_deploy_logs("..", {"limit": 10}, revision_id="../other"),
+            "POST",
+            "/v1/projects/%2E%2E/revisions/..%2Fother/deploy_logs",
+            id="get_deploy_logs_with_revision",
+        ),
+        pytest.param(
+            lambda c: c.get_deploy_logs("../other?foo=bar", {"limit": 10}),
+            "POST",
+            "/v1/projects/..%2Fother%3Ffoo%3Dbar/deploy_logs",
+            id="get_deploy_logs_without_revision",
+        ),
+    ],
+)
+def test_path_params_are_quoted(call, method, wire_path):
+    seen: dict = {}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen["method"] = req.method
+        seen["url"] = str(req.url)
+        seen["raw_path"] = req.url.raw_path.decode("ascii")
+        return httpx.Response(200, json={"ok": True})
+
+    client = HostBackendClient(
+        "https://api.host.langchain.com",
+        "key",
+        transport=httpx.MockTransport(handler),
+    )
+    call(client)
+
+    assert seen == {
+        "method": method,
+        "url": f"https://api.host.langchain.com{wire_path}",
+        "raw_path": wire_path,
+    }
