@@ -23,20 +23,13 @@ from typing import Any
 from uuid import uuid4
 
 from langchain_core.runnables import RunnableConfig
-from langgraph.checkpoint.base import BaseCheckpointSaver
+from langgraph.checkpoint.base import BaseCheckpointSaver, TranscriptConflictError
 from langgraph.checkpoint.base.id import uuid6
-
-try:
-    from langgraph.checkpoint.base import TranscriptConflictError
-    from langgraph.checkpoint.serde.types import (
-        _TranscriptEntry,
-        _TranscriptRef,
-        _TranscriptWrite,
-    )
-except ImportError:
-    # langgraph-checkpoint<4.4.0 has no `aget_transcript`, so no saver is
-    # detected as TRANSCRIPT and these tests never run.
-    pass
+from langgraph.checkpoint.serde.types import (
+    _TranscriptEntry,
+    _TranscriptRef,
+    _TranscriptWrite,
+)
 
 from langgraph.checkpoint.conformance.test_utils import (
     generate_checkpoint,
