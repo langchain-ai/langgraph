@@ -152,6 +152,7 @@ class ProtocolSseTransport:
                         if part is not None and isinstance(part.data, dict):
                             await queue.put(cast("Event", part.data))
             except asyncio.CancelledError as err:
+                cancel_event.set()
                 if not done.done():
                     done.set_result(err)
                 raise
@@ -163,7 +164,13 @@ class ProtocolSseTransport:
             finally:
                 if not done.done():
                     done.set_result(None)
-                await queue.put(None)  # sentinel: end of stream
+                if cancel_event.is_set():
+                    # The queue may be full on close/cancellation; a blocking
+                    # put here would deadlock the close path.
+                    with contextlib.suppress(asyncio.QueueFull):
+                        queue.put_nowait(None)
+                else:
+                    await queue.put(None)  # sentinel: end of stream
 
         task = asyncio.create_task(pump())
         self._event_streams.add(task)
@@ -179,7 +186,8 @@ class ProtocolSseTransport:
         async def close() -> None:
             cancel_event.set()
             # Why: pump may be mid-`finally`; ensure consumer unblocks.
-            queue.put_nowait(None)
+            with contextlib.suppress(asyncio.QueueFull):
+                queue.put_nowait(None)
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await task

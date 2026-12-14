@@ -162,6 +162,43 @@ async def test_open_event_stream_close_cancels_in_flight_iteration():
     assert first["method"] == "lifecycle"
 
 
+async def test_open_event_stream_close_with_full_queue_does_not_hang():
+    fake = FakeServer()
+    fake.script([lifecycle_event(seq=i) for i in range(10)])
+    transport = httpx.ASGITransport(app=fake.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        sse = ProtocolSseTransport(client=client, thread_id="t-1", max_queue_size=2)
+        handle = sse.open_event_stream({"channels": ["lifecycle"]})
+        await asyncio.wait_for(handle.ready, timeout=1.0)
+        # Let pump() fill the bounded queue and block on the next put.
+        await asyncio.sleep(0.05)
+        await asyncio.wait_for(handle.close(), timeout=1.0)
+
+        async def drain() -> None:
+            async for _ in handle.events:
+                pass
+
+        await asyncio.wait_for(drain(), timeout=1.0)
+
+
+async def test_transport_close_with_full_queue_does_not_hang():
+    fake = FakeServer()
+    fake.script([lifecycle_event(seq=i) for i in range(10)])
+    transport = httpx.ASGITransport(app=fake.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        sse = ProtocolSseTransport(client=client, thread_id="t-1", max_queue_size=2)
+        handle = sse.open_event_stream({"channels": ["lifecycle"]})
+        await asyncio.wait_for(handle.ready, timeout=1.0)
+        await asyncio.sleep(0.05)
+        await asyncio.wait_for(sse.close(), timeout=1.0)
+
+        async def drain() -> None:
+            async for _ in handle.events:
+                pass
+
+        await asyncio.wait_for(drain(), timeout=1.0)
+
+
 @pytest.mark.anyio
 async def test_transport_accepts_max_queue_size_kwarg():
     transport = ProtocolSseTransport(

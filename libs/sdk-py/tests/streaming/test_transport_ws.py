@@ -511,6 +511,57 @@ async def test_async_close_sends_normal_close_frame():
     assert explicit_1000[0], "first ws.close() call did not use code=1000"
 
 
+async def test_ws_handle_close_with_full_queue_does_not_hang():
+    socket = _FakeAsyncWebSocket([values_event(seq=i) for i in range(10)])
+
+    def connect(
+        url: str, additional_headers: list[tuple[str, str]] | None = None, **_kw: Any
+    ):
+        _ = (url, additional_headers)
+        return socket
+
+    async with httpx.AsyncClient(base_url="http://test") as client:
+        transport = ProtocolWebSocketTransport(
+            client=client, thread_id="t-1", connect=connect, max_queue_size=2
+        )
+        handle = transport.open_event_stream({"channels": ["values"]})
+        await asyncio.wait_for(handle.ready, timeout=1.0)
+        # Let pump() fill the bounded queue and block on the next put.
+        await asyncio.sleep(0.05)
+        await asyncio.wait_for(handle.close(), timeout=1.0)
+
+        async def drain() -> None:
+            async for _ in handle.events:
+                pass
+
+        await asyncio.wait_for(drain(), timeout=1.0)
+
+
+async def test_ws_transport_close_with_full_queue_does_not_hang():
+    socket = _FakeAsyncWebSocket([values_event(seq=i) for i in range(10)])
+
+    def connect(
+        url: str, additional_headers: list[tuple[str, str]] | None = None, **_kw: Any
+    ):
+        _ = (url, additional_headers)
+        return socket
+
+    async with httpx.AsyncClient(base_url="http://test") as client:
+        transport = ProtocolWebSocketTransport(
+            client=client, thread_id="t-1", connect=connect, max_queue_size=2
+        )
+        handle = transport.open_event_stream({"channels": ["values"]})
+        await asyncio.wait_for(handle.ready, timeout=1.0)
+        await asyncio.sleep(0.05)
+        await asyncio.wait_for(transport.close(), timeout=1.0)
+
+        async def drain() -> None:
+            async for _ in handle.events:
+                pass
+
+        await asyncio.wait_for(drain(), timeout=1.0)
+
+
 async def test_ws_transport_forwards_ping_kwargs():
     """ping_interval and ping_timeout are stored and forwarded to websockets.connect."""
     async with httpx.AsyncClient(base_url="http://test") as client:

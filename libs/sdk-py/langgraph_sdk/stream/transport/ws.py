@@ -124,6 +124,7 @@ class ProtocolWebSocketTransport:
                     finally:
                         ws_holder["ws"] = None
             except asyncio.CancelledError as err:
+                cancel_event.set()
                 if not done.done():
                     done.set_result(err)
                 raise
@@ -145,7 +146,13 @@ class ProtocolWebSocketTransport:
             finally:
                 if not done.done():
                     done.set_result(None)
-                await queue.put(None)
+                if cancel_event.is_set():
+                    # The queue may be full on close/cancellation; a blocking
+                    # put here would deadlock the close path.
+                    with contextlib.suppress(asyncio.QueueFull):
+                        queue.put_nowait(None)
+                else:
+                    await queue.put(None)
 
         task = asyncio.create_task(pump())
         self._event_streams.add(task)
@@ -164,7 +171,8 @@ class ProtocolWebSocketTransport:
             if ws is not None:
                 with contextlib.suppress(Exception):
                     await ws.close(code=1000, reason="client close")
-            queue.put_nowait(None)
+            with contextlib.suppress(asyncio.QueueFull):
+                queue.put_nowait(None)
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await task
