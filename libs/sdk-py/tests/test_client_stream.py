@@ -9,7 +9,7 @@ import meteorjson as orjson
 import pytest
 
 from langgraph_sdk._async.runs import _wrap_stream_v2
-from langgraph_sdk._shared.utilities import _sse_to_v2_dict
+from langgraph_sdk._shared.utilities import _reconnect_delay, _sse_to_v2_dict
 from langgraph_sdk._sync.runs import _wrap_stream_v2_sync
 from langgraph_sdk.client import (
     HttpClient,
@@ -94,6 +94,24 @@ def _assert_v2_shape(part: Any) -> None:
     assert isinstance(part["ns"], list)
     for elem in part["ns"]:
         assert isinstance(elem, str)
+
+
+@pytest.mark.parametrize(
+    ("attempt", "base", "expected"),
+    [
+        (0, 0.125, 0.125),
+        (2, 0.125, 0.5),
+        (5, 0.125, 2.0),
+        (2048, 0.125, 2.0),
+        (2048, 0.0, 0.0),
+        (1024, 2.0**-1024, 1.0),
+    ],
+)
+def test_reconnect_delay_caps_backoff_before_jitter(mocker, attempt, base, expected):
+    jitter = mocker.patch("random.uniform", side_effect=lambda _low, high: high)
+
+    assert _reconnect_delay(attempt, base=base, cap=2.0) == expected * 1.25
+    jitter.assert_called_once_with(0, expected * 0.25)
 
 
 # --- SSE parsing ---
