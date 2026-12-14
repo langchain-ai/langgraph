@@ -265,6 +265,32 @@ def test_version_option() -> None:
     )
 
 
+def test_up_deprecation_warning(mocker) -> None:
+    mocker.patch(
+        "langgraph_cli.docker.check_capabilities",
+        side_effect=click.ClickException("Docker is unavailable"),
+    )
+    config = Path(__file__).with_name("langgraph.json")
+    runner = CliRunner()
+
+    result = runner.invoke(cli, ["up", "--config", str(config)])
+
+    assert result.exit_code == 1, result.output
+    assert result.stderr.splitlines() == [
+        "Warning: `langgraph up` is deprecated and will be removed in a future release. "
+        "For local development, use `langgraph dev` with langgraph-api 0.19.0 or later. "
+        "To run in production, build an image with `langgraph build` and deploy it via "
+        "LangSmith or as a standalone Agent Server.",
+        "Starting January 4, 2027, `langgraph up` usage is billed as a self-hosted standalone Agent Server.",
+        "Error: Docker is unavailable",
+    ]
+
+    help_result = runner.invoke(cli, ["up", "--help"])
+    assert help_result.exit_code == 0, help_result.output
+    assert "[Deprecated]" in help_result.output
+    assert help_result.stderr == ""
+
+
 def test_up_help_shows_hosted_studio_options() -> None:
     result = CliRunner().invoke(cli, ["up", "--help"])
 

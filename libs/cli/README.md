@@ -54,6 +54,8 @@ langgraph dev [OPTIONS]
 
 ### `langgraph up` 🚀
 
+**Deprecated:** Use `langgraph dev` with langgraph-api 0.19.0 or later for local development; for production, build an image with `langgraph build` and deploy it via LangSmith or as a standalone Agent Server. Starting January 4, 2027, `langgraph up` usage is billed as a self-hosted standalone Agent Server.
+
 Launch Agent Server in Docker.
 
 ```bash
