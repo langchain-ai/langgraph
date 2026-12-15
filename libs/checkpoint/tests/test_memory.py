@@ -827,3 +827,31 @@ def test_transcript_write_is_not_serializable(
     serde = JsonPlusSerializer(pickle_fallback=pickle_fallback)
     with pytest.raises(TypeError, match="does not store transcripts"):
         serde.dumps_typed({"messages": write} if nested else write)
+
+
+def test_in_memory_store_skips_embedding_when_no_candidates() -> None:
+    from langchain_core.embeddings import Embeddings
+    from langgraph.store.memory import InMemoryStore
+
+    class CountingEmbeddings(Embeddings):
+        def __init__(self) -> None:
+            self.query_calls = 0
+
+        def embed_documents(self, texts: list[str]) -> list[list[float]]:
+            return [[1.0, 0.0] for _ in texts]
+
+        def embed_query(self, text: str) -> list[float]:
+            self.query_calls += 1
+            return [1.0, 0.0]
+
+    emb = CountingEmbeddings()
+    store = InMemoryStore(index={"embed": emb, "dims": 2})
+
+    # Empty namespace should not embed query
+    assert store.search(("empty",), query="hello") == []
+    assert emb.query_calls == 0
+
+    # Non-empty namespace where metadata filter eliminates all candidates
+    store.put(("docs",), "k1", {"text": "hi", "tag": "a"})
+    assert store.search(("docs",), filter={"tag": "b"}, query="hello") == []
+    assert emb.query_calls == 0

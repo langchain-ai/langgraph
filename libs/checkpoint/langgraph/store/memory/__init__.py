@@ -280,7 +280,11 @@ class InMemoryStore(BaseStore):
     ) -> dict[str, list[float]]:
         queryinmem_store = {}
         if self.index_config and self.embeddings and search_ops:
-            queries = {op.query for (op, _) in search_ops.values() if op.query}
+            queries = {
+                op.query
+                for (op, candidates) in search_ops.values()
+                if op.query and candidates
+            }
 
             if queries:
                 with cf.ThreadPoolExecutor() as executor:
@@ -299,7 +303,11 @@ class InMemoryStore(BaseStore):
     ) -> dict[str, list[float]]:
         queryinmem_store = {}
         if self.index_config and self.embeddings and search_ops:
-            queries = {op.query for (op, _) in search_ops.values() if op.query}
+            queries = {
+                op.query
+                for (op, candidates) in search_ops.values()
+                if op.query and candidates
+            }
 
             if queries:
                 coros = [self.embeddings.aembed_query(q) for q in list(queries)]
