@@ -95,10 +95,11 @@ def exit_delta_task_id(step: int, task_id: str) -> str:
     Postgres `checkpoint_writes.task_id uuid` columns). Never `NULL_TASK_ID`:
     readers apply writes under it as the anchor checkpoint's own pending writes.
     """
+    clamped_step = max(step, 0)
     parts = str(uuid.UUID(task_id)).split("-")
-    synthetic = f"{step:08d}-{parts[1]}-{parts[2]}-{parts[3]}-{parts[4]}"
+    synthetic = f"{clamped_step:08d}-{parts[1]}-{parts[2]}-{parts[3]}-{parts[4]}"
     if synthetic == NULL_TASK_ID:
-        return f"{step:08d}-0000-0000-0000-000000000001"
+        return f"{clamped_step:08d}-0000-0000-0000-000000000001"
     return synthetic
 
 

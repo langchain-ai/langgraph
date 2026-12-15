@@ -656,3 +656,11 @@ def test_exit_runs_from_a_checkpoint_the_thread_moved_past_leave_its_newer_branc
     assert [s.values.get("log", []) for s in history] == [
         s.values.get("plain", []) for s in history
     ]
+
+
+def test_exit_delta_task_id_negative_step_is_valid_uuid() -> None:
+    tid = "4f7226e4-0270-bf16-1ef8-fb321bef9f3d"
+    neg_id = exit_delta_task_id(-1, tid)
+    uuid.UUID(neg_id)
+    assert neg_id.split("-")[0] == "00000000"
+    assert exit_delta_task_id(-1, NULL_TASK_ID) != NULL_TASK_ID
