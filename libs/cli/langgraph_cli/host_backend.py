@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from urllib.parse import quote
+from uuid import UUID
+
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -311,6 +314,23 @@ class LangSmithApiClient(_JsonClient):
         ]
 
 
+
+def _quote_path_param(value: str | UUID, name: str = "path parameter") -> str:
+    """Validate and percent-encode a single URL path segment."""
+    if isinstance(value, UUID):
+        raw = str(value)
+    elif isinstance(value, str):
+        raw = value
+    else:
+        raise TypeError(f"{name} must be a str or UUID, got {type(value).__name__}")
+    if not raw or not raw.strip():
+        raise ValueError(f"{name} must not be empty or whitespace-only")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        raise ValueError(f"{name} must not contain ASCII control characters")
+    if raw in {".", ".."}:
+        return "%2E" * len(raw)
+    return quote(raw, safe="")
+
 class HostBackendClient(_JsonClient):
     """Minimal JSON HTTP client for the host backend deployment service."""
 
@@ -426,23 +446,23 @@ class HostBackendClient(_JsonClient):
                 return resources
 
     def get_listener(self, listener_id: str) -> dict[str, Any]:
-        return self._request("GET", f"/v2/listeners/{listener_id}")
+        return self._request("GET", f"/v2/listeners/{_quote_path_param(listener_id, 'listener_id')}")
 
     def list_listeners(self) -> list[dict[str, object]]:
         return self._every_page("/v2/listeners", {})
 
     def get_deployment(self, deployment_id: str) -> dict[str, Any]:
-        return self._request("GET", f"/v2/deployments/{deployment_id}")
+        return self._request("GET", f"/v2/deployments/{_quote_path_param(deployment_id, 'deployment_id')}")
 
     def delete_deployment(self, deployment_id: str) -> None:
-        return self._request("DELETE", f"/v2/deployments/{deployment_id}")
+        return self._request("DELETE", f"/v2/deployments/{_quote_path_param(deployment_id, 'deployment_id')}")
 
     def request_push_token(self, deployment_id: str) -> dict[str, Any]:
         # Tells the control plane this client logs in with the returned
         # `username` and pushes to `repository_url`. LangSmith AWS requires it.
         return self._request(
             "POST",
-            f"/v2/deployments/{deployment_id}/push-token",
+            f"/v2/deployments/{_quote_path_param(deployment_id, 'deployment_id')}/push-token",
             {"supports_registry_username": True},
         )
 
@@ -452,7 +472,7 @@ class HostBackendClient(_JsonClient):
         # `upload_headers` with its upload, which some storage requires.
         return self._request(
             "POST",
-            f"/v2/deployments/{deployment_id}/upload-url",
+            f"/v2/deployments/{_quote_path_param(deployment_id, 'deployment_id')}/upload-url",
             {"supports_upload_headers": True},
         )
 
@@ -473,7 +493,7 @@ class HostBackendClient(_JsonClient):
         if tracked_packages:
             payload["tracked_packages"] = tracked_packages
         payload.update(_secrets_to_replace(secrets))
-        return self._request("PATCH", f"/v2/deployments/{deployment_id}", payload)
+        return self._request("PATCH", f"/v2/deployments/{_quote_path_param(deployment_id, 'deployment_id')}", payload)
 
     def update_deployment_internal_source(
         self,
@@ -505,7 +525,7 @@ class HostBackendClient(_JsonClient):
             payload["source_config"] = source_config
 
         payload.update(_secrets_to_replace(secrets))
-        return self._request("PATCH", f"/v2/deployments/{deployment_id}", payload)
+        return self._request("PATCH", f"/v2/deployments/{_quote_path_param(deployment_id, 'deployment_id')}", payload)
 
     def list_revisions(
         self, deployment_id: str, limit: int = 1
@@ -513,7 +533,7 @@ class HostBackendClient(_JsonClient):
         return _resources(
             self._request(
                 "GET",
-                f"/v2/deployments/{deployment_id}/revisions",
+                f"/v2/deployments/{_quote_path_param(deployment_id, 'deployment_id')}/revisions",
                 params={"limit": limit},
             )
         )
@@ -521,14 +541,14 @@ class HostBackendClient(_JsonClient):
     def get_revision(self, deployment_id: str, revision_id: str) -> dict[str, Any]:
         return self._request(
             "GET",
-            f"/v2/deployments/{deployment_id}/revisions/{revision_id}",
+            f"/v2/deployments/{_quote_path_param(deployment_id, 'deployment_id')}/revisions/{_quote_path_param(revision_id, 'revision_id')}",
         )
 
     def get_deployment_metrics(
         self, deployment_id: str, params: dict[str, Any]
     ) -> dict[str, Any]:
         return self._request(
-            "GET", f"/v2/deployments/{deployment_id}/metrics", params=params
+            "GET", f"/v2/deployments/{_quote_path_param(deployment_id, 'deployment_id')}/metrics", params=params
         )
 
     def get_build_logs(
@@ -536,7 +556,7 @@ class HostBackendClient(_JsonClient):
     ) -> Any:
         return self._request(
             "POST",
-            f"/v1/projects/{project_id}/revisions/{revision_id}/build_logs",
+            f"/v1/projects/{_quote_path_param(project_id, 'project_id')}/revisions/{_quote_path_param(revision_id, 'revision_id')}/build_logs",
             payload,
         )
 
