@@ -846,12 +846,16 @@ class Pregel(
         self, config: RunnableConfig
     ) -> BaseCheckpointSaver | None:
         """The saver runs and state methods use: none for `checkpointer=False`,
-        else the one a parent lends a subgraph through the config, else this
-        graph's own."""
+        else a non-None one a parent lends a subgraph through the config, else
+        this graph's own (or none for `checkpointer=True` under a stateless parent)."""
         if self.checkpointer is False:
             return None
         conf = config.get(CONF, {})
-        if CONFIG_KEY_CHECKPOINTER in conf:
+        if (parent_cp := conf.get(CONFIG_KEY_CHECKPOINTER)) is not None:
+            checkpointer = parent_cp
+        elif isinstance(self.checkpointer, BaseCheckpointSaver):
+            checkpointer = self.checkpointer
+        elif CONFIG_KEY_CHECKPOINTER in conf:
             checkpointer = conf[CONFIG_KEY_CHECKPOINTER]
         elif self.checkpointer is True:
             raise RuntimeError("checkpointer=True cannot be used for root graphs.")
@@ -868,11 +872,18 @@ class Pregel(
         return checkpointer
 
     def _own_checkpoint_config(self, config: RunnableConfig) -> RunnableConfig:
-        """A `checkpointer=True` subgraph keeps one history per thread, stored
-        under its namespace with the task ids removed."""
-        if self.checkpointer is not True:
+        """A `checkpointer=True` subgraph, or an explicit-checkpointer subgraph
+        under a stateless parent, keeps one history per thread stored under its
+        namespace with the task ids removed."""
+        conf = config[CONF]
+        is_explicit_under_stateless_parent = (
+            isinstance(self.checkpointer, BaseCheckpointSaver)
+            and CONFIG_KEY_CHECKPOINTER in conf
+            and conf[CONFIG_KEY_CHECKPOINTER] is None
+        )
+        if self.checkpointer is not True and not is_explicit_under_stateless_parent:
             return config
-        ns = config[CONF].get(CONFIG_KEY_CHECKPOINT_NS, "")
+        ns = conf.get(CONFIG_KEY_CHECKPOINT_NS, "")
         # Unlike `recast_checkpoint_ns`, keep the numeric parts: a task that
         # calls the same subgraph again stores that call's history under one.
         return patch_configurable(

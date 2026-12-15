@@ -12,6 +12,7 @@ one where no subgraph is declared, such as a subagent a tool invokes, and
 finding the subgraph a namespace names.
 """
 
+import operator
 from typing import Annotated, Any
 from uuid import uuid4
 
@@ -19,6 +20,7 @@ import pytest
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import BaseCheckpointSaver
+from langgraph.checkpoint.memory import InMemorySaver
 from typing_extensions import TypedDict
 
 from langgraph.channels.delta import DeltaChannel
@@ -991,3 +993,99 @@ def test_nested_namespace_update_raises_despite_top_level_namesake(
 
     with pytest.raises(ValueError, match=r"Subgraph research\|review not found"):
         parent.update_state(config, {"notes": "edit"})
+
+
+def test_explicit_checkpointer_subgraph_under_stateless_parent() -> None:
+    """A subgraph compiled with its own BaseCheckpointSaver keeps its
+    per-thread history and interrupt checkpoints when called inside a
+    stateless parent (`checkpointer=None`)."""
+
+    class HistoryState(TypedDict):
+        history: Annotated[list[str], operator.add]
+
+    sub_saver = InMemorySaver()
+    sub = (
+        StateGraph(HistoryState)
+        .add_node("sub_step", lambda st: {"history": ["sub_ran"]})
+        .add_edge(START, "sub_step")
+        .compile(checkpointer=sub_saver)
+    )
+    parent = (
+        StateGraph(HistoryState)
+        .add_node("sub", sub)
+        .add_edge(START, "sub")
+        .compile(checkpointer=None)
+    )
+
+    cfg: RunnableConfig = {"configurable": {"thread_id": "t1"}}
+    r1 = parent.invoke({"history": ["turn1"]}, config=cfg)
+    r2 = parent.invoke({"history": ["turn2"]}, config=cfg)
+
+    assert r1 == {"history": ["turn1", "turn1", "sub_ran"]}
+    assert r2 == {"history": ["turn2", "turn1", "sub_ran", "turn2", "sub_ran"]}
+    assert list(sub_saver.storage.keys()) == ["t1"]
+    assert list(sub_saver.storage["t1"].keys()) == ["sub"]
+
+    # Interrupt checkpoint is stored under the stable "sub" namespace and can be resumed
+    int_saver = InMemorySaver()
+
+    def ask(st: HistoryState) -> dict:
+        ans = interrupt("confirm?")
+        return {"history": [f"resumed:{ans}"]}
+
+    sub_int = (
+        StateGraph(HistoryState)
+        .add_node("ask", ask)
+        .add_edge(START, "ask")
+        .compile(checkpointer=int_saver)
+    )
+    parent_int = (
+        StateGraph(HistoryState)
+        .add_node("sub", sub_int)
+        .add_edge(START, "sub")
+        .compile(checkpointer=None)
+    )
+
+    int_cfg: RunnableConfig = {"configurable": {"thread_id": "t2"}}
+    paused = parent_int.invoke({"history": ["init"]}, config=int_cfg)
+    assert paused == {
+        "history": ["init"],
+        "__interrupt__": [Interrupt(value="confirm?", id=AnyStr())],
+    }
+    assert list(int_saver.storage["t2"].keys()) == ["sub"]
+    snap = sub_int.get_state(
+        {"configurable": {"thread_id": "t2", "checkpoint_ns": "sub"}}
+    )
+    assert snap.values == {"history": ["init"]}
+    assert [i.value for i in snap.interrupts] == ["confirm?"]
+
+
+@pytest.mark.anyio
+async def test_explicit_checkpointer_subgraph_under_stateless_parent_async() -> None:
+    """Async equivalent of `test_explicit_checkpointer_subgraph_under_stateless_parent`."""
+
+    class HistoryState(TypedDict):
+        history: Annotated[list[str], operator.add]
+
+    sub_saver = InMemorySaver()
+    sub = (
+        StateGraph(HistoryState)
+        .add_node("sub_step", lambda st: {"history": ["sub_ran"]})
+        .add_edge(START, "sub_step")
+        .compile(checkpointer=sub_saver)
+    )
+    parent = (
+        StateGraph(HistoryState)
+        .add_node("sub", sub)
+        .add_edge(START, "sub")
+        .compile(checkpointer=None)
+    )
+
+    cfg: RunnableConfig = {"configurable": {"thread_id": "t1-async"}}
+    r1 = await parent.ainvoke({"history": ["turn1"]}, config=cfg)
+    r2 = await parent.ainvoke({"history": ["turn2"]}, config=cfg)
+
+    assert r1 == {"history": ["turn1", "turn1", "sub_ran"]}
+    assert r2 == {"history": ["turn2", "turn1", "sub_ran", "turn2", "sub_ran"]}
+    assert list(sub_saver.storage.keys()) == ["t1-async"]
+    assert list(sub_saver.storage["t1-async"].keys()) == ["sub"]
