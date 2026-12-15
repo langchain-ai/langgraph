@@ -413,6 +413,26 @@ def _default_handle_tool_errors(e: Exception) -> str:
     raise e
 
 
+def _configs_for_tool_calls(
+    config: RunnableConfig, tool_calls: list[ToolCall]
+) -> list[RunnableConfig]:
+    """A config per tool call, with the call's id in its metadata.
+
+    A tool runs with its call's config, so the runs it traces and the checkpoints
+    of any graph it runs name the call, as `lc_tool_call_id`. A call without an id
+    sets it to `None`, which checkpoints leave out, so they don't name an outer call.
+    """
+    return [
+        {
+            **cfg,
+            "metadata": {**(cfg.get("metadata") or {}), "lc_tool_call_id": call["id"]},
+        }
+        for call, cfg in zip(
+            tool_calls, get_config_list(config, len(tool_calls)), strict=False
+        )
+    ]
+
+
 def _handle_tool_error(
     e: Exception,
     *,
@@ -819,7 +839,7 @@ class ToolNode(RunnableCallable):
         runtime: Runtime,
     ) -> Any:
         tool_calls, input_type = self._parse_input(input)
-        config_list = get_config_list(config, len(tool_calls))
+        config_list = _configs_for_tool_calls(config, tool_calls)
 
         # Construct ToolRuntime instances at the top level for each tool call
         tool_runtimes = []
@@ -854,7 +874,7 @@ class ToolNode(RunnableCallable):
         runtime: Runtime,
     ) -> Any:
         tool_calls, input_type = self._parse_input(input)
-        config_list = get_config_list(config, len(tool_calls))
+        config_list = _configs_for_tool_calls(config, tool_calls)
 
         # Construct ToolRuntime instances at the top level for each tool call
         tool_runtimes = []
