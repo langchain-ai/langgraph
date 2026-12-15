@@ -836,3 +836,39 @@ def test_delta_channel_from_checkpoint_seed_none_is_distinct_from_sentinel() -> 
     ch = spec.from_checkpoint(None)
     ch.replay_writes([("t0", "x", "after")])
     assert ch.get() == "after"
+
+
+def test_topic_and_barrier_checkpoints_are_isolated() -> None:
+    """checkpoint() and from_checkpoint() must not alias live mutable collections."""
+    from langgraph.channels.named_barrier_value import (
+        NamedBarrierValue,
+        NamedBarrierValueAfterFinish,
+    )
+    from langgraph.channels.topic import Topic
+
+    nb = NamedBarrierValue(str, {"a", "b"})
+    nb.update(["a"])
+    nb_snap = nb.checkpoint()
+    nb.update(["b"])
+    assert nb_snap == {"a"}
+    nb_restored = nb.from_checkpoint(nb_snap)
+    nb_restored.update(["b"])
+    assert nb_snap == {"a"}
+
+    nb_af = NamedBarrierValueAfterFinish(str, {"a", "b"})
+    nb_af.update(["a"])
+    nb_af_snap = nb_af.checkpoint()
+    nb_af.update(["b"])
+    assert nb_af_snap == ({"a"}, False)
+    nb_af_restored = nb_af.from_checkpoint(nb_af_snap)
+    nb_af_restored.update(["b"])
+    assert nb_af_snap == ({"a"}, False)
+
+    topic = Topic(str, accumulate=True)
+    topic.update(["a"])
+    topic_snap = topic.checkpoint()
+    topic.update(["b"])
+    assert topic_snap == ["a"]
+    topic_restored = topic.from_checkpoint(topic_snap)
+    topic_restored.update(["b"])
+    assert topic_snap == ["a"]
