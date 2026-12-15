@@ -1495,3 +1495,13 @@ def test_batch_allows_empty_search_prefix_and_listing_wildcards(
 
     assert [item.namespace for item in found] == [("foo", "bar")]
     assert listed == [("foo", "bar")]
+
+
+def test_filter_conditions_match_list_and_dict_values() -> None:
+    """Regression: list/dict filter values must bind as JSON TEXT, not BLOB (#10182)."""
+    with SqliteStore.from_conn_string(":memory:") as store:
+        store.setup()
+        store.put(("ns",), "k1", {"tags": ["a", "b"], "meta": {"x": 1}})
+        assert len(store.search(("ns",), filter={"tags": {"$eq": ["a", "b"]}})) == 1
+        assert len(store.search(("ns",), filter={"tags": {"$ne": ["a", "b"]}})) == 0
+        assert len(store.search(("ns",), filter={"meta": {"$eq": {"x": 1}}})) == 1
