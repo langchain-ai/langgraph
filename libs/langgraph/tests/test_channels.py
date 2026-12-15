@@ -836,3 +836,29 @@ def test_delta_channel_from_checkpoint_seed_none_is_distinct_from_sentinel() -> 
     ch = spec.from_checkpoint(None)
     ch.replay_writes([("t0", "x", "after")])
     assert ch.get() == "after"
+
+
+def test_topic_and_named_barrier_checkpoint_returns_copy() -> None:
+    from langgraph.channels.named_barrier_value import (
+        NamedBarrierValue,
+        NamedBarrierValueAfterFinish,
+    )
+    from langgraph.channels.topic import Topic
+
+    topic = Topic(str, accumulate=True)
+    topic.update(["a"])
+    snap_t = topic.checkpoint()
+    topic.update(["b"])
+    assert snap_t == ["a"]
+
+    nbv = NamedBarrierValue(str, {"a", "b"})
+    nbv.update(["a"])
+    snap_n = nbv.checkpoint()
+    nbv.update(["b"])
+    assert snap_n == {"a"}
+
+    nbv_af = NamedBarrierValueAfterFinish(str, {"a", "b"})
+    nbv_af.update(["a"])
+    snap_af = nbv_af.checkpoint()
+    nbv_af.update(["b"])
+    assert snap_af == ({"a"}, False)
