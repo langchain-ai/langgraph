@@ -1243,3 +1243,105 @@ def test_non_ascii(fake_embeddings: CharacterEmbeddings) -> None:
     assert result3[0].key == "3"
     assert result4[0].key == "4"
     assert result5[0].key == "5"
+
+
+def test_vector_search_skips_embedding_without_candidates(
+    mocker: MockerFixture, fake_embeddings: CharacterEmbeddings
+) -> None:
+    store = InMemoryStore(
+        index={"dims": fake_embeddings.dims, "embed": fake_embeddings}
+    )
+    embed_query = mocker.spy(fake_embeddings, "embed_query")
+
+    assert store.search(("places",), query="coffee") == []
+    embed_query.assert_not_called()
+
+    store.put(("places",), "cafe", {"name": "coffee"})
+    assert store.search(("places",), query="tea", filter={"name": "tea"}) == []
+    assert store.batch(
+        [
+            SearchOp(("missing",), query="latte"),
+            SearchOp(("places",), query="tea", filter={"name": "tea"}),
+        ]
+    ) == [[], []]
+    embed_query.assert_not_called()
+
+    results = store.batch(
+        [
+            GetOp(("places",), "cafe"),
+            SearchOp(("missing",), query="latte"),
+            SearchOp(("places",), query="tea", filter={"name": "tea"}),
+            SearchOp(("places",), query="coffee"),
+            SearchOp(("places",), query="coffee", filter={"name": "coffee"}),
+            ListNamespacesOp(),
+            PutOp(("places",), "bakery", {"name": "croissant"}),
+        ]
+    )
+
+    assert len(results) == 7
+    assert isinstance(results[0], Item)
+    assert results[0].key == "cafe"
+    assert results[1] == []
+    assert results[2] == []
+    assert isinstance(results[3], list) and len(results[3]) == 1
+    assert results[3][0].key == "cafe"
+    assert results[3][0].score is not None
+    assert isinstance(results[4], list) and len(results[4]) == 1
+    assert results[4][0].key == "cafe"
+    assert results[4][0].score is not None
+    assert results[5] == [("places",)]
+    assert results[6] is None
+    assert (bakery := store.get(("places",), "bakery")) is not None
+    assert bakery.value == {"name": "croissant"}
+    embed_query.assert_called_once_with("coffee")
+
+
+async def test_async_vector_search_skips_embedding_without_candidates(
+    mocker: MockerFixture, fake_embeddings: CharacterEmbeddings
+) -> None:
+    store = InMemoryStore(
+        index={"dims": fake_embeddings.dims, "embed": fake_embeddings}
+    )
+    aembed_query = mocker.spy(fake_embeddings, "aembed_query")
+
+    assert await store.asearch(("places",), query="coffee") == []
+    aembed_query.assert_not_called()
+
+    await store.aput(("places",), "cafe", {"name": "coffee"})
+    assert await store.asearch(("places",), query="tea", filter={"name": "tea"}) == []
+    assert await store.abatch(
+        [
+            SearchOp(("missing",), query="latte"),
+            SearchOp(("places",), query="tea", filter={"name": "tea"}),
+        ]
+    ) == [[], []]
+    aembed_query.assert_not_called()
+
+    results = await store.abatch(
+        [
+            GetOp(("places",), "cafe"),
+            SearchOp(("missing",), query="latte"),
+            SearchOp(("places",), query="tea", filter={"name": "tea"}),
+            SearchOp(("places",), query="coffee"),
+            SearchOp(("places",), query="coffee", filter={"name": "coffee"}),
+            ListNamespacesOp(),
+            PutOp(("places",), "bakery", {"name": "croissant"}),
+        ]
+    )
+
+    assert len(results) == 7
+    assert isinstance(results[0], Item)
+    assert results[0].key == "cafe"
+    assert results[1] == []
+    assert results[2] == []
+    assert isinstance(results[3], list) and len(results[3]) == 1
+    assert results[3][0].key == "cafe"
+    assert results[3][0].score is not None
+    assert isinstance(results[4], list) and len(results[4]) == 1
+    assert results[4][0].key == "cafe"
+    assert results[4][0].score is not None
+    assert results[5] == [("places",)]
+    assert results[6] is None
+    assert (bakery := await store.aget(("places",), "bakery")) is not None
+    assert bakery.value == {"name": "croissant"}
+    aembed_query.assert_called_once_with("coffee")
