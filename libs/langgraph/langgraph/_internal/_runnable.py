@@ -420,9 +420,18 @@ class RunnableCallable(Runnable):
 
         runtime = config.get(CONF, {}).get(CONFIG_KEY_RUNTIME)
 
+        positional_bound: set[str] = set()
+        if self.explode_args and args and self.func is not None:
+            try:
+                positional_bound = set(
+                    inspect.signature(self.func).bind_partial(*args).arguments.keys()
+                )
+            except TypeError:
+                positional_bound = set()
+
         for kw, (runtime_key, default) in self.func_accepts.items():
-            # If the kwarg is already set, use the set value
-            if kw in kwargs:
+            # If the kwarg is already set (by keyword or position), use the set value
+            if kw in kwargs or kw in positional_bound:
                 continue
 
             kw_value: Any = MISSING
@@ -494,9 +503,18 @@ class RunnableCallable(Runnable):
 
         runtime = config.get(CONF, {}).get(CONFIG_KEY_RUNTIME)
 
+        positional_bound: set[str] = set()
+        if self.explode_args and args and self.afunc is not None:
+            try:
+                positional_bound = set(
+                    inspect.signature(self.afunc).bind_partial(*args).arguments.keys()
+                )
+            except TypeError:
+                positional_bound = set()
+
         for kw, (runtime_key, default) in self.func_accepts.items():
-            # If the kwarg has already been set, use the set value
-            if kw in kwargs:
+            # If the kwarg has already been set (by keyword or position), use the set value
+            if kw in kwargs or kw in positional_bound:
                 continue
 
             kw_value: Any = MISSING
