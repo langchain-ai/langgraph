@@ -5361,6 +5361,120 @@ def test_command_goto_with_static_breakpoints(
     assert result == {"foo": "abc|node-1|node-2|node-2"}
 
 
+@pytest.mark.parametrize(
+    "goto",
+    ["dangerous_node", Send("dangerous_node", {"executed": []})],
+)
+def test_command_goto_respects_interrupt_before(
+    sync_checkpointer: BaseCheckpointSaver,
+    goto: str | Send,
+) -> None:
+    class State(TypedDict):
+        executed: Annotated[list[str], operator.add]
+
+    def safe_node(state: State):
+        return {"executed": ["safe"]}
+
+    def dangerous_node(state: State):
+        return {"executed": ["dangerous"]}
+
+    builder = StateGraph(State)
+    builder.add_node("safe", safe_node)
+    builder.add_node("dangerous_node", dangerous_node)
+    builder.add_edge(START, "safe")
+    builder.add_edge("safe", END)
+    builder.add_edge("dangerous_node", END)
+
+    graph = builder.compile(
+        checkpointer=sync_checkpointer,
+        interrupt_before=["dangerous_node"],
+    )
+    config = {"configurable": {"thread_id": str(uuid.uuid4())}}
+
+    assert graph.invoke({"executed": []}, config) == {"executed": ["safe"]}
+
+    result = graph.invoke(Command(goto=goto), config)
+
+    assert result == {"executed": ["safe"]}
+    assert graph.get_state(config).next == ("dangerous_node",)
+    assert graph.invoke(None, config) == {"executed": ["safe", "dangerous"]}
+
+
+def test_command_goto_respects_interrupt_before_after_interrupt(
+    sync_checkpointer: BaseCheckpointSaver,
+) -> None:
+    class State(TypedDict):
+        executed: Annotated[list[str], operator.add]
+
+    def first_node(state: State):
+        return {"executed": ["first"]}
+
+    def protected_node(state: State):
+        return {"executed": ["protected"]}
+
+    builder = StateGraph(State)
+    builder.add_node("first", first_node)
+    builder.add_node("protected", protected_node)
+    builder.add_edge(START, "first")
+    builder.add_edge("first", END)
+    builder.add_edge("protected", END)
+
+    graph = builder.compile(
+        checkpointer=sync_checkpointer,
+        interrupt_before=["first", "protected"],
+    )
+    config = {"configurable": {"thread_id": str(uuid.uuid4())}}
+
+    assert graph.invoke({"executed": []}, config) == {"executed": []}
+    assert graph.get_state(config).next == ("first",)
+
+    result = graph.invoke(Command(goto="protected"), config)
+
+    assert result == {"executed": []}
+    assert graph.get_state(config).next == ("first", "protected")
+    assert graph.invoke(None, config) == {"executed": ["first", "protected"]}
+
+
+def test_command_resume_and_goto_respects_interrupt_before(
+    sync_checkpointer: BaseCheckpointSaver,
+) -> None:
+    class State(TypedDict):
+        executed: Annotated[list[str], operator.add]
+
+    def interrupting_node(state: State):
+        answer = interrupt("Approve?")
+        return {"executed": [answer]}
+
+    def protected_node(state: State):
+        return {"executed": ["protected"]}
+
+    builder = StateGraph(State)
+    builder.add_node("interrupting", interrupting_node)
+    builder.add_node("protected", protected_node)
+    builder.add_edge(START, "interrupting")
+    builder.add_edge("interrupting", END)
+    builder.add_edge("protected", END)
+
+    graph = builder.compile(
+        checkpointer=sync_checkpointer,
+        interrupt_before=["protected"],
+    )
+    config = {"configurable": {"thread_id": str(uuid.uuid4())}}
+
+    result = graph.invoke({"executed": []}, config)
+    assert result["executed"] == []
+    assert len(result["__interrupt__"]) == 1
+
+    result = graph.invoke(
+        Command(resume="approved", goto="protected"),
+        config,
+    )
+
+    assert result == {"executed": []}
+    result = graph.invoke(None, config)
+    assert result == {"executed": ["approved", "protected"]}
+
+
 def test_parallel_node_execution():
     """Test that parallel nodes execute concurrently."""
 

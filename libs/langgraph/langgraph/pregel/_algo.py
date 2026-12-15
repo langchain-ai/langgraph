@@ -157,6 +157,8 @@ def should_interrupt(
     checkpoint: Checkpoint,
     interrupt_nodes: All | Sequence[str],
     tasks: Iterable[PregelExecutableTask],
+    *,
+    check_task_triggers: bool = False,
 ) -> list[PregelExecutableTask]:
     """Check if the graph should be interrupted based on current state."""
     version_type = type(next(iter(checkpoint["channel_versions"].values()), None))
@@ -168,22 +170,28 @@ def should_interrupt(
         for chan, version in checkpoint["channel_versions"].items()
     )
     # and any triggered node is in interrupt_nodes list
-    return (
-        [
+    interrupting_tasks = [
+        task
+        for task in tasks
+        if (
+            (not task.config or TAG_HIDDEN not in task.config.get("tags", EMPTY_SEQ))
+            if interrupt_nodes == "*"
+            else task.name in interrupt_nodes
+        )
+    ]
+    if check_task_triggers:
+        return [
             task
-            for task in tasks
-            if (
-                (
-                    not task.config
-                    or TAG_HIDDEN not in task.config.get("tags", EMPTY_SEQ)
-                )
-                if interrupt_nodes == "*"
-                else task.name in interrupt_nodes
+            for task in interrupting_tasks
+            if any(
+                checkpoint["channel_versions"][channel]
+                > seen.get(channel, null_version)  # type: ignore[operator]
+                for trigger in task.triggers
+                for channel in ((TASKS,) if trigger == PUSH else (trigger,))
+                if channel in checkpoint["channel_versions"]
             )
         ]
-        if any_updates_since_prev_interrupt
-        else []
-    )
+    return interrupting_tasks if any_updates_since_prev_interrupt else []
 
 
 def local_read(

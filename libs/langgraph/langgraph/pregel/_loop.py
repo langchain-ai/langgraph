@@ -706,7 +706,10 @@ class PregelLoop:
 
         # before execution, check if we should interrupt
         if self.interrupt_before and should_interrupt(
-            self.checkpoint, self.interrupt_before, self.tasks.values()
+            self.checkpoint,
+            self.interrupt_before,
+            self.tasks.values(),
+            check_task_triggers=True,
         ):
             self.status = "interrupt_before"
             raise GraphInterrupt()
@@ -1132,6 +1135,14 @@ class PregelLoop:
             self._delta_channels_forced_snapshot.update(
                 delta_channels_with_pending_writes(self.specs, carried)
             )
+        # A Command's writes are new input and must remain visible to
+        # should_interrupt(). A plain resume reapplies existing null-task writes,
+        # which should not trigger the same breakpoint again.
+        interrupt_versions = (
+            self.checkpoint["channel_versions"].copy()
+            if is_resuming and input_is_command
+            else None
+        )
         # apply NULL writes
         if null_writes := [
             w[1:]
@@ -1150,10 +1161,16 @@ class PregelLoop:
         # proceed past previous checkpoint
         if is_resuming:
             self.checkpoint["versions_seen"].setdefault(INTERRUPT, {})
+            interrupt_versions_seen = (
+                interrupt_versions
+                if interrupt_versions is not None
+                else self.checkpoint["channel_versions"]
+            )
             for k in self.channels:
-                if k in self.checkpoint["channel_versions"]:
-                    version = self.checkpoint["channel_versions"][k]
-                    self.checkpoint["versions_seen"][INTERRUPT][k] = version
+                if k in interrupt_versions_seen:
+                    self.checkpoint["versions_seen"][INTERRUPT][k] = (
+                        interrupt_versions_seen[k]
+                    )
             # When time-traveling (replaying from a specific checkpoint),
             # save a fork checkpoint so the replayed execution creates a
             # new branch. Without this, if the execution hits an interrupt
@@ -1591,6 +1608,28 @@ class PregelLoop:
         exc_value: BaseException | None,
         traceback: TracebackType | None,
     ) -> bool | None:
+        if (
+            isinstance(exc_value, GraphInterrupt)
+            and self.status == "interrupt_before"
+            and isinstance(self.input, Command)
+            and self.checkpoint["id"] == self.checkpoint_id_saved
+            and not any(
+                task_id != NULL_TASK_ID
+                for task_id, _, _ in self.checkpoint_pending_writes
+            )
+        ):
+            self._delta_channels_forced_snapshot.update(
+                delta_channels_with_pending_writes(
+                    self.specs, self.checkpoint_pending_writes
+                )
+            )
+            self.checkpoint_pending_writes = [
+                write
+                for write in self.checkpoint_pending_writes
+                if write[0] != NULL_TASK_ID
+            ]
+            # Persist command routing before returning at a static breakpoint.
+            self._put_checkpoint({"source": "loop"})
         # persist current checkpoint and writes
         if self.durability == "exit" and (
             # if it's a top graph
