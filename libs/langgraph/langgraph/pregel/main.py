@@ -4,7 +4,9 @@ import asyncio
 import concurrent
 import concurrent.futures
 import contextlib
+import os
 import queue
+import sys
 import warnings
 import weakref
 from collections import defaultdict, deque
@@ -454,6 +456,23 @@ def _normalize_stream_transformer_factories(
     return factories
 
 
+_LANGGRAPH_DIR = os.path.dirname(os.path.dirname(__file__)) + os.sep
+
+
+def _stacklevel_outside_langgraph() -> int:
+    """`stacklevel` for the caller's `warnings.warn` that skips langgraph's frames.
+
+    `invoke()` runs `stream()` for its caller, so a fixed `stacklevel` names a
+    langgraph frame, where Python's default filters hide a `DeprecationWarning`.
+    """
+    frame = sys._getframe(1).f_back
+    level = 2
+    while frame is not None and frame.f_code.co_filename.startswith(_LANGGRAPH_DIR):
+        frame = frame.f_back
+        level += 1
+    return level
+
+
 class Pregel(
     PregelProtocol[StateT, ContextT, InputT, OutputT],
     Generic[StateT, ContextT, InputT, OutputT],
@@ -732,7 +751,16 @@ class Pregel(
     input_channels: str | Sequence[str]
 
     step_timeout: float | None = None
-    """Maximum time to wait for a step to complete, in seconds."""
+    """Maximum time for a step to complete, in seconds.
+
+    Enforced by `ainvoke()` and `astream()`, which cancel the step's async nodes
+    at the deadline and raise `TimeoutError`. A sync node is not stopped: it keeps
+    running in a worker thread until it returns.
+
+    `invoke()` and `stream()` can't stop a running node, so they raise
+    `TimeoutError` only once the step's nodes return. Using `step_timeout` with
+    them is deprecated and will raise an error in LangGraph 1.4.
+    """
 
     debug: bool
     """Whether to print debug information during execution."""
@@ -2855,6 +2883,16 @@ class Pregel(
                     "Cannot use both `checkpoint_during` and `durability` parameters. Please use `durability` instead."
                 )
             durability = "async" if checkpoint_during else "exit"
+
+        if self.step_timeout:
+            warnings.warn(
+                "Using `step_timeout` with `invoke()` or `stream()` is deprecated "
+                "and will raise an error: they can't stop a running node, so they "
+                "raise `TimeoutError` only once it returns. "
+                "Use `ainvoke()` or `astream()` instead",
+                category=LangGraphDeprecatedSinceV13,
+                stacklevel=_stacklevel_outside_langgraph(),
+            )
 
         if stream_mode is None:
             # if being called as a node in another graph, default to values mode

@@ -47,6 +47,12 @@ _ASTREAM_EVENTS_V3_DEPRECATION = re.escape(
     "https://docs.langchain.com/oss/python/migrate/event-streaming. "
     "Deprecated in LangGraph V1.3 to be removed in V1.4."
 )
+_SYNC_STEP_TIMEOUT_DEPRECATION = re.escape(
+    "Using `step_timeout` with `invoke()` or `stream()` is deprecated and will "
+    "raise an error: they can't stop a running node, so they raise `TimeoutError` "
+    "only once it returns. Use `ainvoke()` or `astream()` instead. "
+    "Deprecated in LangGraph V1.3 to be removed in V1.4."
+)
 
 
 def _shout_graph_builder() -> StateGraph[ValueState, None, ValueState, ValueState]:
@@ -474,3 +480,36 @@ def test_compile_with_transformers_does_not_warn() -> None:
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         builder.compile(transformers=[UpdatesTransformer])
+
+
+def test_step_timeout_sync_deprecation() -> None:
+    graph = _shout_graph_builder().compile()
+    graph.step_timeout = 1
+
+    with pytest.warns(
+        LangGraphDeprecatedSinceV13, match=_SYNC_STEP_TIMEOUT_DEPRECATION
+    ) as invoke_record:
+        assert graph.invoke({"value": "hi"}) == {"value": "hi!"}
+
+    with pytest.warns(
+        LangGraphDeprecatedSinceV13, match=_SYNC_STEP_TIMEOUT_DEPRECATION
+    ) as stream_record:
+        assert list(graph.stream({"value": "hi"})) == [{"shout": {"value": "hi!"}}]
+
+    assert [(w.category, w.filename) for w in [*invoke_record, *stream_record]] == [
+        (LangGraphDeprecatedSinceV13, __file__),
+        (LangGraphDeprecatedSinceV13, __file__),
+    ]
+
+
+@pytest.mark.anyio
+async def test_step_timeout_async_does_not_warn() -> None:
+    graph = _shout_graph_builder().compile()
+    graph.step_timeout = 1
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", LangGraphDeprecatedSinceV13)
+        assert await graph.ainvoke({"value": "hi"}) == {"value": "hi!"}
+        assert [chunk async for chunk in graph.astream({"value": "hi"})] == [
+            {"shout": {"value": "hi!"}}
+        ]
