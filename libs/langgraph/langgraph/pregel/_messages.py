@@ -248,6 +248,9 @@ class StreamMessagesHandler(BaseCallbackHandler, _StreamingCallbackHandler):
         return items
 
     def _find_and_emit_messages(self, meta: Meta, response: Any) -> None:
+        is_overwrite, overwrite_value = _get_overwrite(response)
+        if is_overwrite:
+            response = overwrite_value
         if response is None or isinstance(response, (str, bytes, bytearray)):
             return
         if isinstance(response, dict):
@@ -264,6 +267,9 @@ class StreamMessagesHandler(BaseCallbackHandler, _StreamingCallbackHandler):
             items_iter = _state_items(response)
         ns = meta[0]
         for key, value in items_iter:
+            is_overwrite, overwrite_value = _get_overwrite(value)
+            if is_overwrite:
+                value = overwrite_value
             if isinstance(value, list):
                 if value:
                     tail = self._unseen_tail(ns, key, value)

@@ -35,6 +35,7 @@ from langgraph.stream._mux import StreamMux
 from langgraph.stream.run_stream import GraphRunStream
 from langgraph.stream.stream_channel import StreamChannel
 from langgraph.stream.transformers import MessagesTransformer, ValuesTransformer
+from langgraph.types import Overwrite
 
 TS = int(time.time() * 1000)
 
@@ -1074,3 +1075,94 @@ class TestStreamMessagesHandlerV2Unit:
 
         handler.on_llm_end(LLMResult(generations=[]), run_id=run_id)
         assert run_id not in handler._v2_metadata
+
+    @pytest.mark.parametrize(
+        "wrap",
+        [
+            Overwrite,
+            lambda v: {"__overwrite__": v},
+            lambda v: {"type": "__overwrite__", "value": v},
+        ],
+        ids=["dataclass", "sentinel-dict", "erased-dict"],
+    )
+    def test_on_chain_end_overwrite_unwraps_and_skips_seen_and_tool_messages(
+        self, wrap: Any
+    ) -> None:
+        """Overwrite payloads unwrap cleanly in v2, deduping seen messages and
+        skipping ToolMessages while emitting unseen AIMessages."""
+
+        emitted: list[Any] = []
+        handler = StreamMessagesHandlerV2(emitted.append, subgraphs=False)
+        kept = HumanMessage("h0", id="h0")
+        meta = {"langgraph_node": "agent", "langgraph_checkpoint_ns": "agent:1"}
+
+        run_id = uuid4()
+        handler.on_chain_start(
+            {}, {"messages": [kept]}, run_id=run_id, name="agent", metadata=meta
+        )
+        handler.on_chain_end(
+            {
+                "messages": wrap(
+                    [
+                        kept,
+                        ToolMessage(content="ok", tool_call_id="c1", id="t1"),
+                        AIMessage("a1", id="a1"),
+                    ]
+                )
+            },
+            run_id=run_id,
+        )
+        assert [chunk[2][0].id for chunk in emitted] == ["a1"]
+
+        emitted.clear()
+        run_id_2 = uuid4()
+        handler.on_chain_start(
+            {}, {"messages": []}, run_id=run_id_2, name="agent", metadata=meta
+        )
+        handler.on_chain_end(
+            wrap(
+                [
+                    kept,
+                    ToolMessage(content="ok", tool_call_id="c2", id="t2"),
+                    AIMessage("a2", id="a2"),
+                ]
+            ),
+            run_id=run_id_2,
+        )
+        assert [chunk[2][0].id for chunk in emitted] == ["a2"]
+
+    def test_stream_events_v3_emits_ai_message_inside_overwrite(self) -> None:
+        """Finalized AIMessages wrapped in Overwrite are forwarded to MessagesTransformer."""
+
+        def summarize(state: MessagesState) -> dict[str, Any]:
+            return {
+                "messages": Overwrite(
+                    [
+                        AIMessage(content="Summary", id="summary-1"),
+                        *state["messages"][-1:],
+                    ]
+                )
+            }
+
+        graph = (
+            StateGraph(MessagesState)
+            .add_node("summarize", summarize)
+            .add_edge(START, "summarize")
+            .add_edge("summarize", END)
+            .compile()
+        )
+
+        run = graph.stream_events(
+            {
+                "messages": [
+                    HumanMessage(content="Turn 1", id="h-1"),
+                    AIMessage(content="Reply 1", id="a-1"),
+                    HumanMessage(content="Turn 2", id="h-2"),
+                ]
+            },
+            version="v3",
+        )
+        streams = list(run.messages)
+        assert len(streams) == 1
+        assert streams[0].output.id == "summary-1"
+        assert streams[0].output.text == "Summary"

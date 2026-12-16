@@ -7910,6 +7910,123 @@ def test_stream_messages_dedupe_pydantic_subgraph_interrupt(
     assert not duplicates, f"Duplicate message IDs across requests: {duplicates}"
 
 
+@pytest.mark.parametrize(
+    "wrap",
+    [
+        Overwrite,
+        lambda v: {"__overwrite__": v},
+        lambda v: {"type": "__overwrite__", "value": v},
+    ],
+    ids=["dataclass", "sentinel-dict", "erased-dict"],
+)
+@pytest.mark.parametrize("version", ["v1", "v2"])
+def test_stream_messages_overwrite(wrap: Any, version: Literal["v1", "v2"]) -> None:
+    def summarize(state: MessagesState) -> dict[str, Any]:
+        summary = AIMessage(content="Summary of prior turns", id="summary-1")
+        return {"messages": wrap([summary, *state["messages"][-1:]])}
+
+    def finish(state: MessagesState) -> Command:
+        final = AIMessage(content="Final answer", id="final-1")
+        return Command(update={"messages": wrap([*state["messages"], final])})
+
+    graph = (
+        StateGraph(MessagesState)
+        .add_node("summarize", summarize)
+        .add_node("finish", finish)
+        .add_edge(START, "summarize")
+        .add_edge("summarize", "finish")
+        .add_edge("finish", END)
+        .compile()
+    )
+
+    initial = [
+        HumanMessage(content="Turn 1", id="h-1"),
+        AIMessage(content="Reply 1", id="a-1"),
+        HumanMessage(content="Turn 2", id="h-2"),
+    ]
+
+    if version == "v1":
+        streamed = [
+            (msg.id, meta["langgraph_node"])
+            for msg, meta in graph.stream(
+                {"messages": initial}, stream_mode="messages", version="v1"
+            )
+        ]
+    else:
+        streamed = [
+            (part["data"][0].id, part["data"][1]["langgraph_node"])
+            for part in graph.stream(
+                {"messages": initial}, stream_mode="messages", version="v2"
+            )
+        ]
+
+    assert streamed == [("summary-1", "summarize"), ("final-1", "finish")]
+
+    final_state = graph.invoke({"messages": initial})
+    assert [m.id for m in final_state["messages"]] == [
+        "summary-1",
+        "h-2",
+        "final-1",
+    ]
+
+
+@pytest.mark.parametrize(
+    "wrap",
+    [
+        Overwrite,
+        lambda v: {"__overwrite__": v},
+        lambda v: {"type": "__overwrite__", "value": v},
+    ],
+    ids=["dataclass", "sentinel-dict", "erased-dict"],
+)
+def test_stream_messages_overwrite_single_channel_and_scalar(wrap: Any) -> None:
+    emitted: list[Any] = []
+    handler = StreamMessagesHandler(emitted.append, subgraphs=False)
+    meta = {"langgraph_node": "node", "langgraph_checkpoint_ns": "node:1"}
+
+    kept = HumanMessage(content="kept", id="h-kept")
+    handler.on_chain_start(
+        {}, {"messages": [kept]}, run_id=uuid.uuid4(), name="node", metadata=meta
+    )
+
+    # Top-level single-channel Overwrite list (kept message is deduped)
+    run_id = uuid.uuid4()
+    handler.on_chain_start({}, {}, run_id=run_id, name="node", metadata=meta)
+    handler.on_chain_end(
+        wrap([kept, AIMessage(content="top-list", id="top-1")]), run_id=run_id
+    )
+
+    # Top-level single-channel Overwrite scalar BaseMessage
+    run_id = uuid.uuid4()
+    handler.on_chain_start({}, {}, run_id=run_id, name="node", metadata=meta)
+    handler.on_chain_end(
+        wrap(AIMessage(content="top-scalar", id="top-2")), run_id=run_id
+    )
+
+    # Per-field Overwrite scalar BaseMessage
+    run_id = uuid.uuid4()
+    handler.on_chain_start({}, {}, run_id=run_id, name="node", metadata=meta)
+    handler.on_chain_end(
+        {"messages": wrap(AIMessage(content="field-scalar", id="field-1"))},
+        run_id=run_id,
+    )
+
+    # Non-message Overwrite payloads (None, str) should be ignored safely
+    for ignored in (None, "not-a-message"):
+        run_id = uuid.uuid4()
+        handler.on_chain_start({}, {}, run_id=run_id, name="node", metadata=meta)
+        handler.on_chain_end(wrap(ignored), run_id=run_id)
+        run_id = uuid.uuid4()
+        handler.on_chain_start({}, {}, run_id=run_id, name="node", metadata=meta)
+        handler.on_chain_end({"messages": wrap(ignored)}, run_id=run_id)
+
+    assert [chunk[2][0].id for chunk in emitted] == [
+        "top-1",
+        "top-2",
+        "field-1",
+    ]
+
+
 def test_interrupt_subgraph_reenter_checkpointer_true(
     sync_checkpointer: BaseCheckpointSaver,
 ) -> None:
