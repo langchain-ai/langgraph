@@ -46,7 +46,7 @@ if TYPE_CHECKING:
         AllowedMsgpackModules,
     )
 
-LC_REVIVER = Reviver(allowed_objects="core")
+LC_REVIVER = Reviver(allowed_objects="core", secrets_from_env=False)
 EMPTY_BYTES = b""
 logger = logging.getLogger(__name__)
 
@@ -61,7 +61,7 @@ _warned_unreconstructable_types: set[tuple[str, str]] = set()
 
 
 def _is_safe_json_type(id_list: list[str]) -> bool:
-    """Return True if an lc=2 id refers to a type in SAFE_MSGPACK_TYPES.
+    """Return True if a JSON constructor path refers to a type in SAFE_MSGPACK_TYPES.
 
     Safe types bypass the ``allowed_json_modules`` gate so that old "json" format
     checkpoints (written before the msgpack migration) can be resumed without
@@ -195,15 +195,31 @@ class JsonPlusSerializer(SerializerProtocol):
                 except InvalidModuleError as e:
                     if not is_safe:
                         logger.warning(
-                            "Object %s is not in the deserialization allowlist.\n%s",
+                            "Object %r is not in the deserialization allowlist.\n%s",
                             value["id"],
                             e.message,
                         )
+        elif (
+            value.get("lc", None) == 1
+            and value.get("type", None) == "constructor"
+            and value.get("id", None) is not None
+        ):
+            key = tuple(value["id"])
+            import_path = LC_REVIVER.import_mappings.get(key, key)
+            try:
+                self._check_allowed_json_modules(import_path)
+            except InvalidModuleError as e:
+                logger.warning(
+                    "Object %r is not in the deserialization allowlist.\n%s",
+                    value["id"],
+                    e.message,
+                )
+                return value
 
         return LC_REVIVER(value)
 
     def _revive_lc2(self, value: dict[str, Any]) -> Any:
-        self._check_allowed_json_modules(value)
+        self._check_allowed_json_modules(value["id"])
 
         [*module, name] = value["id"]
         # The `method` field on lc:2 envelopes is intentionally ignored.
@@ -244,8 +260,8 @@ class JsonPlusSerializer(SerializerProtocol):
             )
             return None
 
-    def _check_allowed_json_modules(self, value: dict[str, Any]) -> None:
-        needed = tuple(value["id"])
+    def _check_allowed_json_modules(self, path: Sequence[str]) -> None:
+        needed = tuple(path)
         dotted = ".".join(needed)
         # Safe types (the same set already allowed for msgpack deserialization) are
         # permitted without an explicit allowlist — they are known-safe LangGraph and
@@ -256,7 +272,7 @@ class JsonPlusSerializer(SerializerProtocol):
 
         if not self._allowed_json_modules:
             raise InvalidModuleError(
-                f"Refused to deserialize JSON constructor: {dotted}. "
+                f"Refused to deserialize JSON constructor: {dotted!r}. "
                 "No allowed_json_modules configured.\n\n"
                 "Unblock with ONE of:\n"
                 f"  • JsonPlusSerializer(allowed_json_modules=[{needed!r}, ...])\n"
@@ -271,7 +287,7 @@ class JsonPlusSerializer(SerializerProtocol):
             return
 
         raise InvalidModuleError(
-            f"Refused to deserialize JSON constructor: {dotted}. "
+            f"Refused to deserialize JSON constructor: {dotted!r}. "
             "Symbol is not in the deserialization allowlist.\n\n"
             "Add exactly this symbol to unblock:\n"
             f"  JsonPlusSerializer(allowed_json_modules=[{needed!r}, ...])\n"
