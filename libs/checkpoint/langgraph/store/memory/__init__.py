@@ -398,8 +398,12 @@ class InMemoryStore(BaseStore):
                 item = self._data[op.namespace].get(op.key)
                 results.append(item)
             elif isinstance(op, SearchOp):
-                search_ops[i] = (op, self._filter_items(op))
-                results.append(None)
+                candidates = self._filter_items(op)
+                if candidates:
+                    search_ops[i] = (op, candidates)
+                    results.append(None)
+                else:
+                    results.append([])
             elif isinstance(op, ListNamespacesOp):
                 results.append(self._handle_list_namespaces(op))
             elif isinstance(op, PutOp):

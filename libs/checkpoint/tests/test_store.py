@@ -7,6 +7,7 @@ from types import MappingProxyType
 from typing import Any
 
 import pytest
+from langchain_core.embeddings import Embeddings
 from pytest_mock import MockerFixture
 
 from langgraph.store.base import (
@@ -1243,3 +1244,92 @@ def test_non_ascii(fake_embeddings: CharacterEmbeddings) -> None:
     assert result3[0].key == "3"
     assert result4[0].key == "4"
     assert result5[0].key == "5"
+
+
+class _CountingEmbeddings(Embeddings):
+    def __init__(self) -> None:
+        self.query_calls: list[str] = []
+        self.aquery_calls: list[str] = []
+
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        return [[1.0] for _ in texts]
+
+    def embed_query(self, text: str) -> list[float]:
+        self.query_calls.append(text)
+        return [1.0]
+
+    async def aembed_documents(self, texts: list[str]) -> list[list[float]]:
+        return [[1.0] for _ in texts]
+
+    async def aembed_query(self, text: str) -> list[float]:
+        self.aquery_calls.append(text)
+        return [1.0]
+
+
+def test_search_skips_query_embedding_when_no_candidates() -> None:
+    """Empty namespaces and filtered-out searches should not embed queries."""
+    embedder = _CountingEmbeddings()
+    store = InMemoryStore(index={"dims": 1, "embed": embedder})
+
+    assert store.search(("places",), query="coffee") == []
+    assert embedder.query_calls == []
+
+    store.put(("places",), "cafe", {"name": "coffee"})
+    assert store.search(("places",), query="tea", filter={"name": "tea"}) == []
+    assert embedder.query_calls == []
+
+    # Mixed batch preserves result positions and only embeds queries with candidates.
+    ops: list[Op] = [
+        GetOp(("places",), "cafe"),
+        *[
+            SearchOp(("places",), query=f"miss-{i}", filter={"name": "nope"})
+            for i in range(10)
+        ],
+        SearchOp(("empty",), query="empty-ns"),
+        SearchOp(("places",), query="match"),
+        SearchOp(("places",), query="match"),
+        PutOp(("places",), "bakery", {"name": "bread"}),
+    ]
+    results = store.batch(ops)
+
+    assert len(results) == len(ops)
+    assert results[0] is not None and results[0].key == "cafe"
+    assert all(results[i] == [] for i in range(1, 12))
+    assert len(results[12]) == 1 and results[12][0].key == "cafe"
+    assert len(results[13]) == 1 and results[13][0].key == "cafe"
+    assert results[14] is None
+    assert embedder.query_calls == ["match"]
+
+
+async def test_async_search_skips_query_embedding_when_no_candidates() -> None:
+    """Async searches and abatch should skip query embeddings without candidates."""
+    embedder = _CountingEmbeddings()
+    store = InMemoryStore(index={"dims": 1, "embed": embedder})
+
+    assert await store.asearch(("places",), query="coffee") == []
+    assert embedder.aquery_calls == []
+
+    await store.aput(("places",), "cafe", {"name": "coffee"})
+    assert await store.asearch(("places",), query="tea", filter={"name": "tea"}) == []
+    assert embedder.aquery_calls == []
+
+    ops: list[Op] = [
+        GetOp(("places",), "cafe"),
+        *[
+            SearchOp(("places",), query=f"miss-{i}", filter={"name": "nope"})
+            for i in range(10)
+        ],
+        SearchOp(("empty",), query="empty-ns"),
+        SearchOp(("places",), query="match"),
+        SearchOp(("places",), query="match"),
+        PutOp(("places",), "bakery", {"name": "bread"}),
+    ]
+    results = await store.abatch(ops)
+
+    assert len(results) == len(ops)
+    assert results[0] is not None and results[0].key == "cafe"
+    assert all(results[i] == [] for i in range(1, 12))
+    assert len(results[12]) == 1 and results[12][0].key == "cafe"
+    assert len(results[13]) == 1 and results[13][0].key == "cafe"
+    assert results[14] is None
+    assert embedder.aquery_calls == ["match"]
