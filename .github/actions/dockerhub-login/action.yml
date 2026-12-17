@@ -18,7 +18,21 @@ runs:
 
     - name: Exchange the GitHub OIDC token
       id: docker-token
+      continue-on-error: true
       if: steps.oidc.outputs.available == 'true'
+      uses: docker/oidc-action@96ba694c64860c7209bcd1ede7d698c71564ef78 # v1.2.0
+      with:
+        connection-id: a212aa9f-68b3-4e66-90e4-7ac36f949773
+        expires-in: '21600'
+
+    - name: Back off before retrying the Docker Hub OIDC exchange
+      if: steps.docker-token.outcome == 'failure'
+      shell: bash
+      run: sleep "$((15 + RANDOM % 31))"
+
+    - name: Retry the Docker Hub OIDC exchange
+      id: docker-token-retry
+      if: steps.docker-token.outcome == 'failure'
       uses: docker/oidc-action@96ba694c64860c7209bcd1ede7d698c71564ef78 # v1.2.0
       with:
         connection-id: a212aa9f-68b3-4e66-90e4-7ac36f949773
@@ -29,4 +43,4 @@ runs:
       uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
       with:
         username: langchain
-        password: ${{ steps.docker-token.outputs.token }}
+        password: ${{ steps.docker-token.outputs.token || steps.docker-token-retry.outputs.token }}
