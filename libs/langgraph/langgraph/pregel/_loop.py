@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import binascii
 import concurrent.futures
+import threading
 from collections import defaultdict, deque
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import (
@@ -389,6 +390,9 @@ class PregelLoop:
         ]
         self._has_graph_lifecycle_callbacks = has_graph_lifecycle_callbacks
         self._graph_lifecycle_events = deque()
+        # Serializes read-modify-write updates to shared write bookkeeping when
+        # parallel tasks call `put_writes` from background executor threads.
+        self._pending_writes_lock = threading.Lock()
         if self.stream is not None and CONFIG_KEY_STREAM in config[CONF]:
             self.stream = DuplexStream(self.stream, config[CONF][CONFIG_KEY_STREAM])
         scratchpad: PregelScratchpad | None = config[CONF].get(CONFIG_KEY_SCRATCHPAD)
@@ -495,52 +499,53 @@ class PregelLoop:
         """Put writes for a task, to be read by the next tick."""
         if not writes:
             return
-        self._written_task_ids.add(task_id)
         # deduplicate writes to special channels, last write wins
         if all(w[0] in WRITES_IDX_MAP for w in writes):
             writes = list({w[0]: w for w in writes}.values())
         # Before the writes are saved, kept in `checkpoint_pending_writes` or
         # applied, so all of them hold the same message ids.
         ensure_message_ids(self.specs, writes)
-        if task_id == NULL_TASK_ID:
-            # writes for the null task are accumulated
-            self.checkpoint_pending_writes = [
-                w
-                for w in self.checkpoint_pending_writes
-                if w[0] != task_id or w[1] not in WRITES_IDX_MAP
-            ]
-            # Savers key a regular write by its position in the list, and the
-            # special ones dropped above won't be there next time, so they go
-            # last: a resume saved ahead of an update would move it to a new
-            # slot once the list is saved again, and it would apply twice.
-            writes = sorted(writes, key=lambda w: w[0] in WRITES_IDX_MAP)
-            writes_to_save: WritesT = [
-                w[1:] for w in self.checkpoint_pending_writes if w[0] == task_id
-            ] + list(writes)
-        else:
-            # remove existing writes for this task
-            self.checkpoint_pending_writes = [
-                w for w in self.checkpoint_pending_writes if w[0] != task_id
-            ]
-            writes_to_save = writes
+        with self._pending_writes_lock:
+            self._written_task_ids.add(task_id)
+            if task_id == NULL_TASK_ID:
+                # writes for the null task are accumulated
+                self.checkpoint_pending_writes = [
+                    w
+                    for w in self.checkpoint_pending_writes
+                    if w[0] != task_id or w[1] not in WRITES_IDX_MAP
+                ]
+                # Savers key a regular write by its position in the list, and the
+                # special ones dropped above won't be there next time, so they go
+                # last: a resume saved ahead of an update would move it to a new
+                # slot once the list is saved again, and it would apply twice.
+                writes = sorted(writes, key=lambda w: w[0] in WRITES_IDX_MAP)
+                writes_to_save: WritesT = [
+                    w[1:] for w in self.checkpoint_pending_writes if w[0] == task_id
+                ] + list(writes)
+            else:
+                # remove existing writes for this task
+                self.checkpoint_pending_writes = [
+                    w for w in self.checkpoint_pending_writes if w[0] != task_id
+                ]
+                writes_to_save = writes
 
-        # check if any writes are to an UntrackedValue channel
-        if self._has_untracked_channels:
-            # we do not persist untracked values in checkpoints
-            writes_to_save = [
-                # sanitize UntrackedValues that are nested within Send packets
-                (
-                    (c, sanitize_untracked_values_in_send(v, self.channels))
-                    if c == TASKS and isinstance(v, Send)
-                    else (c, v)
-                )
-                for c, v in writes_to_save
-                # dont persist UntrackedValue channel writes
-                if not isinstance(self.specs.get(c), UntrackedValue)
-            ]
+            # check if any writes are to an UntrackedValue channel
+            if self._has_untracked_channels:
+                # we do not persist untracked values in checkpoints
+                writes_to_save = [
+                    # sanitize UntrackedValues that are nested within Send packets
+                    (
+                        (c, sanitize_untracked_values_in_send(v, self.channels))
+                        if c == TASKS and isinstance(v, Send)
+                        else (c, v)
+                    )
+                    for c, v in writes_to_save
+                    # dont persist UntrackedValue channel writes
+                    if not isinstance(self.specs.get(c), UntrackedValue)
+                ]
 
-        # save writes
-        self.checkpoint_pending_writes.extend((task_id, c, v) for c, v in writes)
+            # save writes
+            self.checkpoint_pending_writes.extend((task_id, c, v) for c, v in writes)
         if self.durability != "exit" and self.checkpointer_put_writes is not None:
             config = patch_configurable(
                 self.checkpoint_config,
@@ -570,17 +575,21 @@ class PregelLoop:
                     writes_to_save,
                     task_id,
                 )
-            if self._delta_write_futs is not None and any(
+            track_delta = self._delta_write_futs is not None and any(
                 isinstance(self.specs.get(c), DeltaChannel) for c, _ in writes_to_save
-            ):
-                self._delta_write_futs.append(fut)
+            )
             # ERROR_SOURCE_NODE is only appended by commit() when the task
             # has an error handler (_should_route_to_error_handler), so this
             # check naturally limits future collection to those tasks.
-            if self._error_handler_write_futs is not None and any(
+            track_error = self._error_handler_write_futs is not None and any(
                 c == ERROR_SOURCE_NODE for c, _ in writes
-            ):
-                self._error_handler_write_futs.append(fut)
+            )
+            if track_delta or track_error:
+                with self._pending_writes_lock:
+                    if track_delta and self._delta_write_futs is not None:
+                        self._delta_write_futs.append(fut)
+                    if track_error and self._error_handler_write_futs is not None:
+                        self._error_handler_write_futs.append(fut)
         # output writes
         if hasattr(self, "tasks"):
             self.output_writes(task_id, writes, cached=cached)
@@ -1849,8 +1858,9 @@ class SyncPregelLoop(PregelLoop, AbstractContextManager):
         if not handler_node:
             return None
         # ensure error + ERROR_SOURCE_NODE writes are durable before handler runs
-        if self._error_handler_write_futs:
+        with self._pending_writes_lock:
             futs, self._error_handler_write_futs = self._error_handler_write_futs, []
+        if futs:
             concurrent.futures.wait(futs)
         handler_task = prepare_node_error_handler_task(
             failed_task,
@@ -2111,8 +2121,9 @@ class AsyncPregelLoop(PregelLoop, AbstractAsyncContextManager):
         if not handler_node:
             return None
         # ensure error + ERROR_SOURCE_NODE writes are durable before handler runs
-        if self._error_handler_write_futs:
+        with self._pending_writes_lock:
             futs, self._error_handler_write_futs = self._error_handler_write_futs, []
+        if futs:
             await asyncio.gather(*futs)
         handler_task = prepare_node_error_handler_task(
             failed_task,
