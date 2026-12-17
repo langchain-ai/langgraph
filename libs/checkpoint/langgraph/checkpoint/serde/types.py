@@ -42,11 +42,16 @@ class _TranscriptEntry(NamedTuple):
     transcripts. A writer that rewrites or forks must copy each entry it keeps
     with the `message_id` it has in the parent, edited or not. Savers need not
     check this.
+
+    `search_text` is the entry's text for thread search, or `None` to leave it
+    out. A saver that offers search stores it as given, so search never decodes
+    values; other savers may drop it.
     """
 
     seq: int
     message_id: str
     value: Any
+    search_text: str | None = None
 
 
 class _TranscriptRef(NamedTuple):
