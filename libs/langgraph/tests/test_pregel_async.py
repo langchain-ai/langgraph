@@ -5,6 +5,7 @@ import gc
 import logging
 import operator
 import random
+import threading
 import uuid
 from collections import Counter, defaultdict, deque
 from dataclasses import replace
@@ -78,6 +79,7 @@ from langgraph.types import (
     Command,
     Durability,
     Interrupt,
+    Overwrite,
     PregelTask,
     RetryPolicy,
     Send,
@@ -225,6 +227,49 @@ async def test_checkpoint_errors() -> None:
             "", {"configurable": {"thread_id": "thread-3"}}, version="v2"
         ):
             pass
+
+
+async def test_a_run_stops_once_an_async_save_has_failed() -> None:
+    class State(TypedDict):
+        ran: Annotated[list[str], operator.add]
+
+    failed = threading.Event()
+    calls: list[str] = []
+
+    class FailsTheSaveAfterOne(InMemorySaver):
+        def put(
+            self, config: Any, checkpoint: Any, metadata: Any, new_versions: Any
+        ) -> Any:
+            if checkpoint["channel_values"].get("ran") == ["one"]:
+                failed.set()
+                raise ConnectionError("the save after one failed")
+            return super().put(config, checkpoint, metadata, new_versions)
+
+    def one(state: State) -> dict:
+        calls.append("one")
+        return {"ran": ["one"]}
+
+    def two(state: State) -> dict:
+        assert failed.wait(5), "the save after one never failed"
+        calls.append("two")
+        return {"ran": ["two"]}
+
+    def three(state: State) -> dict:
+        calls.append("three")
+        return {"ran": ["three"]}
+
+    graph = (
+        StateGraph(State)
+        .add_sequence([one, two, three])
+        .add_edge(START, "one")
+        .compile(checkpointer=FailsTheSaveAfterOne())
+    )
+
+    with pytest.raises(ConnectionError, match="the save after one failed"):
+        await graph.ainvoke(
+            {"ran": []}, {"configurable": {"thread_id": "1"}}, durability="async"
+        )
+    assert "three" not in calls, calls
 
 
 async def test_request_drain_allows_inflight_acall_scheduling(
@@ -7922,6 +7967,148 @@ async def test_stream_messages_dedupe_inputs() -> None:
     assert len(chunks) == 1
     assert chunks[0][0] == AIMessage("hi", id="1")
     assert chunks[0][1]["langgraph_node"] == "call_model"
+
+
+async def test_stream_messages_dedupe_growing_history() -> None:
+    """Each message is emitted once, by the node that adds it, as the history
+    grows, is handed to a subgraph, and is replaced by a shorter list."""
+
+    async def model(state):
+        return Command(update={"messages": [AIMessage("a1", id="a1")]})
+
+    async def inner_model(state):
+        return {"messages": [*state["messages"], AIMessage("a2", id="a2")]}
+
+    subgraph = (
+        StateGraph(MessagesState)
+        .add_sequence(
+            [
+                ("inner_noop", lambda state: {}),
+                ("inner_model", inner_model),
+                ("inner_echo", lambda state: state),
+            ]
+        )
+        .add_edge(START, "inner_noop")
+        .compile()
+    )
+
+    async def trim(state):
+        return {"messages": Overwrite(state["messages"][-2:])}
+
+    async def after_trim(state):
+        return {"messages": [*state["messages"], AIMessage("a3", id="a3")]}
+
+    graph = (
+        StateGraph(MessagesState)
+        .add_sequence(
+            [
+                ("noop", lambda state: {}),
+                ("model", model),
+                ("echo", lambda state: state),
+                ("sub", subgraph),
+                ("trim", trim),
+                ("after_trim", after_trim),
+                ("final_echo", lambda state: state),
+            ]
+        )
+        .add_edge(START, "noop")
+        .compile()
+    )
+
+    history = [
+        HumanMessage(f"h{i}", id=f"h{i}")
+        if i % 2 == 0
+        else AIMessage(f"h{i}", id=f"h{i}")
+        for i in range(20)
+    ]
+    chunks = [
+        (msg.id, meta["langgraph_node"])
+        async for _, (msg, meta) in graph.astream(
+            {"messages": history}, stream_mode="messages", subgraphs=True
+        )
+    ]
+
+    assert chunks == [("a1", "model"), ("a2", "inner_model"), ("a3", "after_trim")]
+
+
+async def test_stream_messages_dedupe_message_sent_without_id() -> None:
+    """A message sent into a subgraph without an id is not emitted again after
+    the subgraph's reducer gives it one."""
+
+    async def reply(state):
+        return {"messages": [AIMessage("done", id="done")]}
+
+    subgraph = (
+        StateGraph(MessagesState)
+        .add_sequence(
+            [
+                ("inner_noop", lambda state: {}),
+                ("reply", reply),
+                ("inner_echo", lambda state: state),
+            ]
+        )
+        .add_edge(START, "inner_noop")
+        .compile()
+    )
+    graph = (
+        StateGraph(MessagesState)
+        .add_node("fan_out", lambda state: {})
+        .add_node("sub", subgraph)
+        .add_edge(START, "fan_out")
+        .add_conditional_edges(
+            "fan_out",
+            lambda state: [Send("sub", {"messages": [HumanMessage("task")]})],
+        )
+        .compile()
+    )
+
+    chunks = [
+        msg.content
+        async for _, (msg, _) in graph.astream(
+            {"messages": [HumanMessage("hi", id="hi")]},
+            stream_mode="messages",
+            subgraphs=True,
+        )
+    ]
+
+    assert chunks == ["done"]
+
+
+async def test_stream_messages_dedupe_handoff_from_subgraph() -> None:
+    """A message a subgraph hands to its parent with `Command.PARENT` is not
+    emitted by a later parent node that returns the history."""
+
+    async def handoff(state):
+        return Command(
+            graph=Command.PARENT,
+            goto="echo",
+            update={"messages": [AIMessage("handoff", id="handoff")]},
+        )
+
+    subgraph = (
+        StateGraph(MessagesState)
+        .add_node("handoff", handoff)
+        .add_edge(START, "handoff")
+        .compile()
+    )
+    graph = (
+        StateGraph(MessagesState)
+        .add_node("noop", lambda state: {})
+        .add_node("sub", subgraph, destinations=("echo",))
+        .add_node("echo", lambda state: {"messages": state["messages"]})
+        .add_edge(START, "noop")
+        .add_edge("noop", "sub")
+        .compile()
+    )
+
+    chunks = [
+        msg.id
+        async for msg, _ in graph.astream(
+            {"messages": [HumanMessage("hi", id="hi")]}, stream_mode="messages"
+        )
+    ]
+
+    assert chunks == []
 
 
 async def test_stream_messages_dedupe_state(

@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any, assert_type
 
 import httpx
-import orjson
+import meteorjson as orjson
 import pytest
 
 from langgraph_sdk._async.runs import _wrap_stream_v2

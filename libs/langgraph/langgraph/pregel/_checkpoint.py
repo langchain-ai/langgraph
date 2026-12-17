@@ -4,13 +4,14 @@ import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import UTC, datetime
 from inspect import signature
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import (
     BaseCheckpointSaver,
     ChannelVersions,
     Checkpoint,
+    CheckpointMetadata,
     CheckpointTuple,
     DeltaChannelHistory,
     PendingWrite,
@@ -36,6 +37,30 @@ from langgraph.channels.base import BaseChannel
 from langgraph.channels.binop import BinaryOperatorAggregate, _get_overwrite
 from langgraph.channels.delta import DeltaChannel
 from langgraph.managed.base import ManagedValueMapping, ManagedValueSpec
+
+if TYPE_CHECKING:
+    from langgraph.checkpoint.base import TranscriptConflictError
+    from langgraph.checkpoint.serde.types import (
+        _Transcript,
+        _TranscriptRef,
+        _TranscriptWrite,
+    )
+
+    from langgraph.channels.transcript import TranscriptChannel
+else:
+    try:
+        from langgraph.checkpoint.base import TranscriptConflictError
+        from langgraph.checkpoint.serde.types import _TranscriptRef, _TranscriptWrite
+    except ImportError:
+        # The `langgraph-checkpoint>=4.3.0` floor predates transcript storage.
+        # No checkpoint such a release stores holds a transcript, and no saver
+        # of it raises a conflict, so these match nothing.
+        class TranscriptConflictError(Exception): ...
+
+        class _TranscriptRef: ...
+
+        class _TranscriptWrite: ...
+
 
 LATEST_VERSION = 4
 
@@ -455,6 +480,145 @@ def _require_saver_for_history(
         )
 
 
+def _transcript_refs(
+    specs: Mapping[str, BaseChannel], checkpoint: Checkpoint
+) -> dict[str, _TranscriptRef]:
+    return {
+        k: v
+        for k in specs
+        if isinstance(v := checkpoint["channel_values"].get(k), _TranscriptRef)
+    }
+
+
+def mark_transcripts_put(
+    channels: Mapping[str, BaseChannel], checkpoint: Checkpoint
+) -> None:
+    """Tell the channels that wrote a transcript into `checkpoint` that it was
+    handed to the saver's `put`.
+
+    Call it before the channels change again, without waiting for `put` to
+    return: the next checkpoint's parent is this one either way.
+    """
+    for k, v in checkpoint["channel_values"].items():
+        if isinstance(v, _TranscriptWrite):
+            cast("TranscriptChannel", channels[k]).after_put(
+                _TranscriptRef(v.transcript_id, v.head)
+            )
+
+
+class TranscriptForks:
+    """Saves one chain of checkpoints, moving an append onto a fork of its
+    transcript when another run appended there first.
+
+    Two runs that load the same messages of a transcript and both append to
+    them write the same seqs, so the saver rejects the second `put` with
+    `TranscriptConflictError`. That run's appends then go to a new fork of the
+    transcript, as an edit of a saved message does, and the run goes on with
+    its own messages, as it would with `add_messages`.
+
+    The channels never learn of the fork. Their later checkpoints still name the
+    old transcript, some made before the conflict was known, so each `put`
+    rewrites the writes of the checkpoint it is given, in place, to name the
+    fork.
+    """
+
+    def __init__(self, parent: Checkpoint | None) -> None:
+        """`parent` is the checkpoint the first `put` names as its parent."""
+        self._forks: dict[str, str] = {}
+        self._parent = _transcript_ids(parent)
+
+    def put(
+        self,
+        saver: BaseCheckpointSaver,
+        config: RunnableConfig,
+        checkpoint: Checkpoint,
+        metadata: CheckpointMetadata,
+        new_versions: ChannelVersions,
+    ) -> RunnableConfig:
+        self._move_onto_forks(checkpoint)
+        try:
+            next_config = saver.put(config, checkpoint, metadata, new_versions)
+        except TranscriptConflictError:
+            if not self._fork_appends(checkpoint):
+                raise
+            # The saver stored nothing of the rejected put, so the same
+            # checkpoint id goes again.
+            next_config = saver.put(config, checkpoint, metadata, new_versions)
+        self._parent = _transcript_ids(checkpoint)
+        return next_config
+
+    async def aput(
+        self,
+        saver: BaseCheckpointSaver,
+        config: RunnableConfig,
+        checkpoint: Checkpoint,
+        metadata: CheckpointMetadata,
+        new_versions: ChannelVersions,
+    ) -> RunnableConfig:
+        self._move_onto_forks(checkpoint)
+        try:
+            next_config = await saver.aput(config, checkpoint, metadata, new_versions)
+        except TranscriptConflictError:
+            if not self._fork_appends(checkpoint):
+                raise
+            next_config = await saver.aput(config, checkpoint, metadata, new_versions)
+        self._parent = _transcript_ids(checkpoint)
+        return next_config
+
+    def _move_onto_forks(self, checkpoint: Checkpoint) -> None:
+        if not self._forks:
+            return
+        values = checkpoint["channel_values"]
+        for k, v in values.items():
+            if isinstance(v, _TranscriptWrite):
+                values[k] = v._replace(
+                    transcript_id=self._latest(v.transcript_id),
+                    parent_transcript_id=self._latest(v.parent_transcript_id),
+                )
+
+    def _latest(self, transcript_id: str | None) -> str | None:
+        while transcript_id in self._forks:
+            transcript_id = self._forks[transcript_id]
+        return transcript_id
+
+    def _fork_appends(self, checkpoint: Checkpoint) -> bool:
+        """Move each write that appends to the transcript its parent checkpoint
+        points at onto a new fork of it, and say whether there was one.
+
+        The saver does not say which transcript conflicted, so every append
+        moves. A fork reads the same as the transcript it leaves. Any other write
+        with entries creates its transcript under a new id, which no other run
+        can have written to.
+        """
+        values = checkpoint["channel_values"]
+        forked = False
+        for k, v in values.items():
+            if (
+                isinstance(v, _TranscriptWrite)
+                and v.entries
+                and v.transcript_id == self._parent.get(k)
+            ):
+                fork_id = str(uuid.uuid4())
+                self._forks[v.transcript_id] = fork_id
+                values[k] = v._replace(
+                    transcript_id=fork_id,
+                    parent_transcript_id=v.transcript_id,
+                    fork_seq=v.base,
+                )
+                forked = True
+        return forked
+
+
+def _transcript_ids(checkpoint: Checkpoint | None) -> dict[str, str]:
+    if checkpoint is None:
+        return {}
+    return {
+        k: v.transcript_id
+        for k, v in checkpoint["channel_values"].items()
+        if isinstance(v, (_TranscriptRef, _TranscriptWrite))
+    }
+
+
 def channels_from_checkpoint(
     specs: Mapping[str, BaseChannel | ManagedValueSpec],
     checkpoint: Checkpoint,
@@ -471,6 +635,9 @@ def channels_from_checkpoint(
     (`_DeltaSnapshot` blob or pre-migration plain value) and accumulate
     the writes between it and the target. All delta channels needing
     replay are batched into a single saver call.
+
+    A channel whose value is a transcript pointer restores from what
+    `saver.get_transcript` reads for it instead.
     """
     channel_specs: dict[str, BaseChannel] = {}
     managed_specs: dict[str, ManagedValueSpec] = {}
@@ -487,12 +654,18 @@ def channels_from_checkpoint(
         histories = saver.get_delta_channel_history(
             config=config, channels=delta_channels
         )
+    transcripts: dict[str, _Transcript] = {}
+    if saver is not None and config is not None:
+        for k, ref in _transcript_refs(channel_specs, checkpoint).items():
+            transcripts[k] = saver.get_transcript(config=config, ref=ref)
 
     channels: dict[str, BaseChannel] = {}
     for k, spec in channel_specs.items():
         ch: BaseChannel
         if k in histories:
             ch = _replay(spec, histories[k])
+        elif k in transcripts:
+            ch = spec.from_checkpoint(transcripts[k])
         else:
             ch = spec.from_checkpoint(checkpoint["channel_values"].get(k, MISSING))
         channels[k] = ch
@@ -522,12 +695,18 @@ async def achannels_from_checkpoint(
         histories = await saver.aget_delta_channel_history(
             config=config, channels=delta_channels
         )
+    transcripts: dict[str, _Transcript] = {}
+    if saver is not None and config is not None:
+        for k, ref in _transcript_refs(channel_specs, checkpoint).items():
+            transcripts[k] = await saver.aget_transcript(config=config, ref=ref)
 
     channels: dict[str, BaseChannel] = {}
     for k, spec in channel_specs.items():
         ch: BaseChannel
         if k in histories:
             ch = _replay(spec, histories[k])
+        elif k in transcripts:
+            ch = spec.from_checkpoint(transcripts[k])
         else:
             ch = spec.from_checkpoint(checkpoint["channel_values"].get(k, MISSING))
         channels[k] = ch

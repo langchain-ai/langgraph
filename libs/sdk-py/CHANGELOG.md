@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+### Deprecated
+
+- **`client.threads.stream()`**: deprecated, and will be removed in
+  langgraph-sdk 0.5.0. Calling it on the async or sync client now emits a
+  `DeprecationWarning`. Use `client.runs.stream()` to start a run and stream
+  it, `client.runs.join_stream()` to rejoin a run's stream, or
+  `client.threads.join_stream()` to follow every run on a thread. See the
+  [migration guide](https://docs.langchain.com/oss/python/migrate/event-streaming).
+
+## 0.4.16
+
+### Security
+
+- Replace `orjson` with `meteorjson` for JSON handling.
+
+## 0.4.15
+
+### Removed
+
+- **Python 3.10 support**: langgraph-sdk now requires Python 3.11 or newer.
+  pip keeps Python 3.10 environments on 0.4.14.
+
 ### Added
 
 - **`GapStreamPart`** — the `gap` event in `"v2"` streams is now part of

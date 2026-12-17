@@ -8,7 +8,12 @@ from langchain_core.language_models.chat_model_stream import (
     AsyncChatModelStream,
     ChatModelStream,
 )
-from langchain_core.messages import AIMessageChunk, BaseMessage, ToolMessage
+from langchain_core.messages import (
+    AIMessage,
+    BaseMessage,
+    BaseMessageChunk,
+    ChatMessage,
+)
 from langchain_protocol.protocol import LifecycleCause, MessagesData
 from typing_extensions import TypedDict
 
@@ -152,6 +157,21 @@ class UpdatesTransformer(StreamTransformer):
         return True
 
 
+def _is_finalized_assistant_message(payload: Any) -> bool:
+    """Return whether a whole message from a node belongs in `run.messages`.
+
+    `run.messages` projects chat model output, so only finalized assistant
+    messages qualify: `AIMessage`, or a `ChatMessage` with the `"assistant"`
+    role. Human, system, tool, and remove messages that a node writes to state
+    stay out. Chunks are legacy v1 token streaming and are ignored as well.
+    """
+    if isinstance(payload, BaseMessageChunk):
+        return False
+    if isinstance(payload, AIMessage):
+        return True
+    return isinstance(payload, ChatMessage) and payload.role == "assistant"
+
+
 class MessagesTransformer(StreamTransformer):
     """Capture messages events as ChatModelStream objects.
 
@@ -169,10 +189,12 @@ class MessagesTransformer(StreamTransformer):
        callback. Routed to an existing `ChatModelStream` by
        `metadata["run_id"]`. A `message-start` event creates a new
        stream; `message-finish` closes it.
-    2. Whole `AIMessage` — emitted from `on_chain_end` when a node
-       returns a finalized message. Replayed as a synthetic protocol
-       event lifecycle via `message_to_events`, then the
-       already-complete stream is pushed to the log.
+    2. Whole `AIMessage` (or `ChatMessage` with the `"assistant"` role) —
+       emitted from `on_chain_end` when a node returns a finalized
+       message. Replayed as a synthetic protocol event lifecycle via
+       `message_to_events`, then the already-complete stream is pushed to
+       the log. Other whole messages a node writes to state (human,
+       system, tool, remove) are not chat model output and are ignored.
 
     V1 `AIMessageChunk` tuples (from `on_llm_new_token`) are not
     streamed into this projection: chat models that want to populate
@@ -277,11 +299,7 @@ class MessagesTransformer(StreamTransformer):
             self._route_protocol_event(
                 cast("MessagesData", payload), run_id=run_id, node=node
             )
-        elif (
-            isinstance(payload, BaseMessage)
-            and not isinstance(payload, AIMessageChunk)
-            and not isinstance(payload, ToolMessage)
-        ):
+        elif _is_finalized_assistant_message(payload):
             self._route_whole_message(payload, node=node)
         # Legacy AIMessageChunk tuples (from on_llm_new_token) are ignored;
         # v1 streaming callers must switch to stream_events(version="v3") to populate this

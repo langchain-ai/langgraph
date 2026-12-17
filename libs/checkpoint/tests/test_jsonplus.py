@@ -22,7 +22,9 @@ import ormsgpack
 import pandas as pd
 import pytest
 from langchain_core.documents.base import Document
+from langchain_core.load import dumpd
 from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.prompts import ChatPromptTemplate, PromptTemplate
 from pydantic import BaseModel, SecretStr
 from pydantic.v1 import BaseModel as BaseModelV1
 from pydantic.v1 import SecretStr as SecretStrV1
@@ -583,6 +585,124 @@ def test_lc2_json_safe_type_pickle_payload_does_not_execute() -> None:
     assert not os.path.exists(marker), (
         "Pickle gadget executed via parse_raw on AIMessage lc=2 envelope"
     )
+
+
+_PROMPT = PromptTemplate.from_template("{question}")
+_PROMPT_ENVELOPE = dumpd(_PROMPT)
+_PROMPT_CLASS_PATH = ("langchain_core", "prompts", "prompt", "PromptTemplate")
+
+
+@pytest.mark.parametrize(
+    "allowed_json_modules",
+    [None, [("langchain_core", "agents", "AgentAction")]],
+    ids=["no-allowlist", "other-class-allowlisted"],
+)
+@pytest.mark.parametrize(
+    "envelope",
+    [
+        pytest.param(_PROMPT_ENVELOPE, id="legacy-id"),
+        pytest.param(
+            {**_PROMPT_ENVELOPE, "id": list(_PROMPT_CLASS_PATH)}, id="class-path-id"
+        ),
+        pytest.param({**_PROMPT_ENVELOPE, "lc": True}, id="lc-true"),
+        pytest.param({**_PROMPT_ENVELOPE, "lc": 1.0}, id="lc-float"),
+        pytest.param({"state": [_PROMPT_ENVELOPE]}, id="nested-in-state"),
+        pytest.param(
+            dumpd(ChatPromptTemplate.from_messages([("human", "{question}")])),
+            id="nested-envelopes",
+        ),
+    ],
+)
+def test_lc1_json_constructor_outside_allowlist_stays_a_dict(
+    envelope: dict, allowed_json_modules: object
+) -> None:
+    serde = JsonPlusSerializer(allowed_json_modules=allowed_json_modules)
+    raw = json.dumps(envelope)
+
+    assert serde.loads_typed(("json", raw.encode())) == json.loads(raw)
+
+
+@pytest.mark.parametrize(
+    "allowed_json_modules",
+    [[_PROMPT_CLASS_PATH], True],
+    ids=["class-path-allowlisted", "allow-all"],
+)
+@pytest.mark.parametrize(
+    "envelope",
+    [
+        pytest.param(_PROMPT_ENVELOPE, id="legacy-id"),
+        pytest.param(
+            {**_PROMPT_ENVELOPE, "id": list(_PROMPT_CLASS_PATH)}, id="class-path-id"
+        ),
+    ],
+)
+def test_lc1_json_constructor_in_allowlist_revives(
+    envelope: dict, allowed_json_modules: object
+) -> None:
+    serde = JsonPlusSerializer(allowed_json_modules=allowed_json_modules)
+
+    assert serde.loads_typed(("json", json.dumps(envelope).encode())) == _PROMPT
+
+
+def test_lc1_json_messages_and_documents_revive_without_allowlist() -> None:
+    values = [
+        HumanMessage(content="hi", id="1"),
+        AIMessage(content="hello", id="2"),
+        Document(page_content="doc", metadata={"source": "a"}),
+    ]
+    raw = json.dumps(dumpd(values))
+
+    assert JsonPlusSerializer().loads_typed(("json", raw.encode())) == values
+
+
+def test_lc1_json_refusal_logs_the_allowlist_entry(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="langgraph.checkpoint.serde.jsonplus"):
+        JsonPlusSerializer().loads_typed(
+            ("json", json.dumps(_PROMPT_ENVELOPE).encode())
+        )
+
+    assert f"allowed_json_modules=[{_PROMPT_CLASS_PATH!r}, ...]" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("lc", "allowed_json_modules"),
+    [(1, None), (2, [("langchain_core", "agents", "AgentAction")])],
+    ids=["lc1", "lc2"],
+)
+def test_json_refusal_warning_escapes_the_stored_id(
+    caplog: pytest.LogCaptureFixture, lc: int, allowed_json_modules: object
+) -> None:
+    envelope = {
+        "lc": lc,
+        "type": "constructor",
+        "id": ["x\nCRITICAL root: forged", "\x1b[31mName"],
+        "kwargs": {},
+    }
+    with caplog.at_level(logging.WARNING, logger="langgraph.checkpoint.serde.jsonplus"):
+        JsonPlusSerializer(allowed_json_modules=allowed_json_modules).loads_typed(
+            ("json", json.dumps(envelope).encode())
+        )
+
+    assert "not in the deserialization allowlist" in caplog.text
+    assert "\nCRITICAL root: forged" not in caplog.text
+    assert "\x1b" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "allowed_json_modules", [None, True], ids=["no-allowlist", "allow-all"]
+)
+def test_lc1_json_secret_does_not_read_the_environment(
+    monkeypatch: pytest.MonkeyPatch, allowed_json_modules: object
+) -> None:
+    monkeypatch.setenv("LANGGRAPH_TEST_SECRET", "s3cr3t")
+    serde = JsonPlusSerializer(allowed_json_modules=allowed_json_modules)
+    raw = json.dumps(
+        {"api_key": {"lc": 1, "type": "secret", "id": ["LANGGRAPH_TEST_SECRET"]}}
+    )
+
+    assert serde.loads_typed(("json", raw.encode())) == {"api_key": None}
 
 
 def test_serde_jsonplus_bytearray() -> None:

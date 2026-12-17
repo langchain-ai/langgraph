@@ -1,5 +1,6 @@
 import collections.abc
 from collections.abc import Callable, Sequence
+from functools import partial
 from typing import Any, Generic, NotRequired, Required, Self
 
 from langgraph.checkpoint.serde.types import _DeltaSnapshot
@@ -16,6 +17,99 @@ from langgraph.errors import (
 from langgraph.types import Overwrite
 
 __all__ = ("BinaryOperatorAggregate",)
+
+
+class _IndexedMessageCache:
+    """Tracks a channel's message list and its `id -> index` map across updates."""
+
+    __slots__ = (
+        "tracked_list",
+        "snapshot",
+        "snapshot_shared",
+        "index",
+        "obj_ids",
+        "index_shared",
+    )
+
+    def __init__(self) -> None:
+        self.tracked_list: list[Any] | None = None
+        self.snapshot: list[Any] | None = None
+        self.snapshot_shared: bool = False
+        self.index: dict[str, int] | None = None
+        self.obj_ids: set[int] | None = None
+        self.index_shared: bool = False
+
+    def invalidate(self) -> None:
+        self.tracked_list = None
+        self.snapshot = None
+        self.snapshot_shared = False
+        self.index = None
+        self.obj_ids = None
+        self.index_shared = False
+
+    def take_working(
+        self, current: Any
+    ) -> tuple[list[Any], dict[str, int], set[int]] | None:
+        if (
+            self.index is None
+            or self.obj_ids is None
+            or current is not self.tracked_list
+        ):
+            return None
+        try:
+            if not (current == self.snapshot):
+                return None
+        except Exception:
+            return None
+        working = current.copy() if self.snapshot_shared else self.snapshot
+        index = self.index.copy() if self.index_shared else self.index
+        obj_ids = self.obj_ids.copy() if self.index_shared else self.obj_ids
+        assert working is not None
+        return working, index, obj_ids
+
+    def store(
+        self,
+        result: list[Any],
+        index: dict[str, int] | None,
+        obj_ids: set[int] | None,
+    ) -> None:
+        if index is None or obj_ids is None:
+            self.invalidate()
+            return
+        self.tracked_list = result
+        self.snapshot = result.copy()
+        self.snapshot_shared = False
+        self.index = index
+        self.obj_ids = obj_ids
+        self.index_shared = False
+
+    def fork(self, new_tracked_list: Any) -> "_IndexedMessageCache":
+        forked = _IndexedMessageCache()
+        if self.index is not None and self.obj_ids is not None:
+            self.index_shared = True
+            self.snapshot_shared = True
+            forked.tracked_list = new_tracked_list
+            forked.snapshot = self.snapshot
+            forked.snapshot_shared = True
+            forked.index = self.index
+            forked.obj_ids = self.obj_ids
+            forked.index_shared = True
+        return forked
+
+
+def _get_indexed_reducer(operator: Callable[..., Any]) -> Any:
+    if (indexed := getattr(operator, "_langgraph_indexed_reducer", None)) is not None:
+        return indexed
+    if (
+        isinstance(operator, partial)
+        and not operator.args
+        and (indexed := getattr(operator.func, "_langgraph_indexed_reducer", None))
+        is not None
+    ):
+        kw = operator.keywords
+        if not kw or (len(kw) == 1 and "format" in kw and kw["format"] is None):
+            return indexed
+    return None
 
 
 # Adapted from typing_extensions
@@ -72,11 +166,15 @@ class BinaryOperatorAggregate(Generic[Value], BaseChannel[Value, Value, Value]):
     ```
     """
 
-    __slots__ = ("value", "operator")
+    __slots__ = ("value", "operator", "_indexed_reducer", "_idx")
 
     def __init__(self, typ: type[Value], operator: Callable[[Value, Value], Value]):
         super().__init__(typ)
         self.operator = operator
+        self._indexed_reducer: Any = _get_indexed_reducer(operator)
+        self._idx: _IndexedMessageCache | None = (
+            _IndexedMessageCache() if self._indexed_reducer is not None else None
+        )
         # special forms from typing or collections.abc are not instantiable
         # so we need to replace them with their concrete counterparts
         typ = _strip_extras(typ)
@@ -111,6 +209,8 @@ class BinaryOperatorAggregate(Generic[Value], BaseChannel[Value, Value, Value]):
         empty = self.__class__(self.typ, self.operator)
         empty.key = self.key
         empty.value = self.value
+        if self._idx is not None and self.value is self._idx.tracked_list:
+            empty._idx = self._idx.fork(empty.value)
         return empty
 
     def from_checkpoint(self, checkpoint: Value) -> Self:
@@ -126,6 +226,8 @@ class BinaryOperatorAggregate(Generic[Value], BaseChannel[Value, Value, Value]):
     def update(self, values: Sequence[Value]) -> bool:
         if not values:
             return False
+        if self._idx is not None:
+            return self._update_indexed(values)
         if self.value is MISSING:
             self.value = values[0]
             values = values[1:]
@@ -144,6 +246,61 @@ class BinaryOperatorAggregate(Generic[Value], BaseChannel[Value, Value, Value]):
                 continue
             if not seen_overwrite:
                 self.value = self.operator(self.value, value)
+        return True
+
+    def _update_indexed(self, values: Sequence[Value]) -> bool:
+        cache = self._idx
+        assert cache is not None
+        if self.value is MISSING:
+            self.value = values[0]
+            values = values[1:]
+            cache.invalidate()
+            if not values:
+                return True
+        seen_overwrite = False
+        prepared = False
+        cached: tuple[list[Any], dict[str, int], set[int]] | None = None
+        merged: list[Any] | None = None
+        index: dict[str, int] | None = None
+        obj_ids: set[int] | None = None
+        try:
+            for value in values:
+                is_overwrite, overwrite_value = _get_overwrite(value)
+                if is_overwrite:
+                    if seen_overwrite:
+                        msg = create_error_message(
+                            message="Can receive only one Overwrite value per super-step.",
+                            error_code=ErrorCode.INVALID_CONCURRENT_GRAPH_UPDATE,
+                        )
+                        raise InvalidUpdateError(msg)
+                    self.value = overwrite_value
+                    seen_overwrite = True
+                    cached = None
+                    merged = None
+                    index = None
+                    obj_ids = None
+                    continue
+                if seen_overwrite:
+                    continue
+                if not prepared:
+                    prepared = True
+                    cached = cache.take_working(self.value)
+                merged, index, obj_ids = self._indexed_reducer(
+                    self.value, value, cached
+                )
+                self.value = merged  # type: ignore[assignment]
+                cached = (
+                    (merged, index, obj_ids)
+                    if index is not None and obj_ids is not None
+                    else None
+                )
+        except Exception:
+            cache.invalidate()
+            raise
+        if not seen_overwrite and merged is not None:
+            cache.store(merged, index, obj_ids)
+        else:
+            cache.invalidate()
         return True
 
     def get(self) -> Value:

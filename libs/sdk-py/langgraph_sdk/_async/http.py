@@ -8,7 +8,7 @@ from collections.abc import AsyncIterator, Callable, Mapping
 from typing import Any, cast
 
 import httpx
-import orjson
+import meteorjson as orjson
 
 from langgraph_sdk._shared.utilities import (
     _orjson_default,

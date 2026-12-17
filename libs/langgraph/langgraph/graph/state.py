@@ -1229,6 +1229,15 @@ class StateGraph(Generic[StateT, ContextT, InputT, OutputT]):
                 accepting `scope` as their first argument. Appended after the
                 built-in stream transformers.
 
+                !!! warning "Deprecated v3 streaming API"
+
+                    `transformers` is deprecated along with
+                    `stream_events(version="v3")` and
+                    `astream_events(version="v3")`, and will be removed in
+                    LangGraph 1.4.0. Use `stream()` or `astream()` with
+                    `stream_mode` and `version="v2"` instead. See the
+                    [migration guide](https://docs.langchain.com/oss/python/migrate/event-streaming).
+
         Returns:
             CompiledStateGraph: The compiled `StateGraph`.
         """

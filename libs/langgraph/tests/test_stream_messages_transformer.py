@@ -14,7 +14,16 @@ from langchain_core.language_models.chat_model_stream import (
     AsyncChatModelStream,
     ChatModelStream,
 )
-from langchain_core.messages import AIMessage, AIMessageChunk, ToolMessage
+from langchain_core.messages import (
+    AIMessage,
+    AIMessageChunk,
+    ChatMessage,
+    ChatMessageChunk,
+    HumanMessage,
+    RemoveMessage,
+    SystemMessage,
+    ToolMessage,
+)
 from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, LLMResult
 from langchain_core.runnables import RunnableConfig
 from typing_extensions import TypedDict
@@ -317,6 +326,54 @@ class TestWholeMessageFallback:
         log.close()
         assert _unstamped(log._items) == []
 
+    @pytest.mark.parametrize(
+        "message",
+        [
+            HumanMessage(content="summary", id="human-msg-1"),
+            SystemMessage(content="notice", id="system-msg-1"),
+            RemoveMessage(id="removed-msg-1"),
+            ChatMessage(content="summary", role="user", id="chat-user-1"),
+            ChatMessage(content="notice", role="system", id="chat-system-1"),
+            ChatMessageChunk(content="partial", role="assistant", id="chunk-1"),
+        ],
+    )
+    def test_whole_non_ai_message_is_ignored(self, message: Any) -> None:
+        t, log = _make_sync_transformer()
+        t.process(
+            {
+                "type": "event",
+                "method": "messages",
+                "params": {
+                    "namespace": [],
+                    "timestamp": TS,
+                    "data": (message, {"langgraph_node": "summarize"}),
+                },
+            }
+        )
+        log.close()
+        assert _unstamped(log._items) == []
+
+    def test_whole_assistant_chat_message_is_projected(self) -> None:
+        t, log = _make_sync_transformer()
+        t.process(
+            {
+                "type": "event",
+                "method": "messages",
+                "params": {
+                    "namespace": [],
+                    "timestamp": TS,
+                    "data": (
+                        ChatMessage(content="hello", role="assistant", id="chat-1"),
+                        {"langgraph_node": "answer"},
+                    ),
+                },
+            }
+        )
+        log.close()
+        (stream,) = _unstamped(log._items)
+        assert stream.node == "answer"
+        assert stream.output.text == "hello"
+
     def test_whole_message_has_full_lifecycle(self) -> None:
         t, log = _make_sync_transformer()
         t.process(_whole_msg("full"))
@@ -585,6 +642,28 @@ class TestEndToEnd:
         run = graph.stream_events({"messages": "hi"}, version="v3")
         (stream,) = list(run.messages)
         assert stream.output.text == "hardcoded"
+
+    def test_human_message_returned_from_node_is_not_projected(self) -> None:
+        def summarize(state: MessagesState) -> dict[str, Any]:
+            return {"messages": HumanMessage(content="summary", id="summary-1")}
+
+        def answer(state: MessagesState) -> dict[str, Any]:
+            return {"messages": AIMessage(content="answer", id="answer-1")}
+
+        graph = (
+            StateGraph(MessagesState)
+            .add_node("summarize", summarize)
+            .add_node("answer", answer)
+            .add_edge(START, "summarize")
+            .add_edge("summarize", "answer")
+            .add_edge("answer", END)
+            .compile()
+        )
+
+        run = graph.stream_events({"messages": "hi"}, version="v3")
+        (stream,) = list(run.messages)
+        assert stream.node == "answer"
+        assert stream.output.text == "answer"
 
     @pytest.mark.anyio
     async def test_async_node_calling_astream_v2(self) -> None:
@@ -928,3 +1007,70 @@ class TestStreamMessagesHandlerV2Unit:
         )
 
         assert len(emitted) == 1
+
+    def test_on_chain_end_echo_plus_new_skips_prefix_and_tool_messages(self) -> None:
+        """Returning state or `[*state["messages"], ...]` skips scanned prefix
+        and still drops ToolMessages, while detecting in-place mutations."""
+
+        emitted: list[Any] = []
+        handler = StreamMessagesHandlerV2(emitted.append, subgraphs=False)
+        msgs = [HumanMessage("h0", id="h0"), AIMessage("a0", id="a0")]
+        meta = {"langgraph_node": "agent", "langgraph_checkpoint_ns": "agent:1"}
+
+        run_id = uuid4()
+        handler.on_chain_start(
+            {}, {"messages": msgs}, run_id=run_id, name="agent", metadata=meta
+        )
+        handler.on_chain_end(
+            {
+                "messages": [
+                    *msgs,
+                    ToolMessage(content="ok", tool_call_id="c1", id="t1"),
+                    AIMessage("a1", id="a1"),
+                ]
+            },
+            run_id=run_id,
+        )
+        assert [chunk[2][0].id for chunk in emitted] == ["a1"]
+
+        emitted.clear()
+        run_id_2 = uuid4()
+        handler.on_chain_start(
+            {}, {"messages": msgs}, run_id=run_id_2, name="agent", metadata=meta
+        )
+        msgs[0] = AIMessage("swapped", id="swapped")
+        handler.on_chain_end({"messages": msgs}, run_id=run_id_2)
+        assert [chunk[2][0].id for chunk in emitted] == ["swapped"]
+
+    def test_on_stream_event_caches_v2_metadata_without_mutating_original(self) -> None:
+        """`on_stream_event` attaches `run_id` once per run without mutating
+        the caller's metadata dict, and cleans up on `on_llm_end`."""
+
+        emitted: list[Any] = []
+        handler = StreamMessagesHandlerV2(emitted.append, subgraphs=False)
+        run_id = uuid4()
+        original_meta = {
+            "langgraph_node": "llm",
+            "langgraph_checkpoint_ns": "llm:1",
+        }
+        handler.on_chat_model_start({}, [[]], run_id=run_id, metadata=original_meta)
+
+        handler.on_stream_event(
+            {"event": "message-start", "message_id": "m1"}, run_id=run_id
+        )
+        handler.on_stream_event(
+            {
+                "event": "content-block-delta",
+                "index": 0,
+                "content_block": {"type": "text", "text": "hi"},
+            },
+            run_id=run_id,
+        )
+
+        assert "run_id" not in original_meta
+        assert len(emitted) == 2
+        assert emitted[0][2][1]["run_id"] == str(run_id)
+        assert emitted[0][2][1] is emitted[1][2][1]
+
+        handler.on_llm_end(LLMResult(generations=[]), run_id=run_id)
+        assert run_id not in handler._v2_metadata

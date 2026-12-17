@@ -2,10 +2,14 @@ from __future__ import annotations
 
 import copy
 import logging
+import operator
+import threading
 import uuid
+from collections import OrderedDict
 from collections.abc import (
     AsyncIterator,
     Callable,
+    Iterable,
     Iterator,
     Mapping,
     MutableSequence,
@@ -48,18 +52,23 @@ try:
 except ImportError:
     _V2StreamingCallbackHandler = object  # type: ignore
 
+try:
+    from langgraph.channels.transcript import TranscriptChannel
+except ImportError:
+    # The `langgraph-checkpoint>=4.3.0` floor predates transcript storage, and
+    # without it no graph can have the channel.
+    class TranscriptChannel:
+        pass
+
+
 T = TypeVar("T")
 Meta = tuple[tuple[str, ...], dict[str, Any]]
+_MAX_SUBGRAPH_SCANNED = 32
 
 
-def _state_values(obj: Any) -> Sequence[Any]:
-    """Extract top-level field values from a state object (dict, BaseModel, or dataclass)."""
-    return [v for _, v in _state_items(obj)]
-
-
-def _state_items(obj: object) -> Sequence[tuple[str, object]]:
+def _state_items(obj: object) -> Iterable[tuple[str, object]]:
     if isinstance(obj, dict):
-        return list(obj.items())
+        return obj.items()
     elif isinstance(obj, BaseModel):
         return [(k, getattr(obj, k)) for k in type(obj).model_fields]
     elif is_dataclass(obj) and not isinstance(obj, type):
@@ -75,7 +84,10 @@ def graph_namespace(metadata: Mapping[str, Any]) -> tuple[str, ...]:
     call's `langgraph_path` is `(PUSH, <caller's path>, <index>, True)`, while
     a `Send` task's ends in `False`.
     """
-    ns = tuple(cast(str, metadata["langgraph_checkpoint_ns"]).split(NS_SEP))
+    checkpoint_ns = cast(str, metadata["langgraph_checkpoint_ns"])
+    if NS_SEP not in checkpoint_ns:
+        return ()
+    ns = tuple(checkpoint_ns.split(NS_SEP))
     path = metadata.get("langgraph_path", ())
     drop = 1
     while len(path) == 4 and path[0] == PUSH and path[-1] is True:
@@ -130,6 +142,14 @@ class StreamMessagesHandler(BaseCallbackHandler, _StreamingCallbackHandler):
         self.subgraphs = subgraphs
         self.metadata: dict[UUID, Meta] = {}
         self.seen: set[int | str] = set()
+        self._scanned: dict[str, list[Any]] = {}
+        """Per root state key, a copy of the last input list prefix scanned into `seen`."""
+        self._sub_scanned: OrderedDict[tuple[str, ...], dict[str, list[Any]]] = (
+            OrderedDict()
+        )
+        """Bounded per-subgraph-namespace scanned prefixes, evicted when the subgraph finishes."""
+        self._scanned_lock = threading.Lock()
+        """Guards `_scanned` and `_sub_scanned`, which parallel tasks of a sync graph update from executor threads."""
         self.parent_ns = parent_ns
 
     def _emit(self, meta: Meta, message: BaseMessage, *, dedupe: bool = False) -> None:
@@ -141,21 +161,120 @@ class StreamMessagesHandler(BaseCallbackHandler, _StreamingCallbackHandler):
             self.seen.add(message.id)
             self.stream((meta[0], "messages", (message, meta[1])))
 
-    def _find_and_emit_messages(self, meta: Meta, response: Any) -> None:
-        if isinstance(response, BaseMessage):
-            self._emit(meta, response, dedupe=True)
-        elif isinstance(response, Sequence):
-            for value in response:
-                if isinstance(value, BaseMessage):
-                    self._emit(meta, value, dedupe=True)
+    def _emit_message(self, meta: Meta, message: BaseMessage) -> None:
+        if message.id not in self.seen:
+            self._emit(meta, message, dedupe=True)
+
+    def _emit_messages(self, meta: Meta, items: Sequence[Any]) -> None:
+        seen = self.seen
+        for item in items:
+            if isinstance(item, BaseMessage) and item.id not in seen:
+                self._emit(meta, item, dedupe=True)
+
+    def _lookup_scanned(
+        self, ns: tuple[str, ...], key: str
+    ) -> tuple[list[Any] | None, bool]:
+        """Look up the cached prefix for `(ns, key)`, falling back to ancestor namespaces."""
+        if not ns:
+            return self._scanned.get(key), False
+        if (sub := self._sub_scanned.get(ns)) is not None:
+            self._sub_scanned.move_to_end(ns)
+            if (scanned := sub.get(key)) is not None:
+                return scanned, False
+        parent = ns[:-1]
+        while parent:
+            if (sub := self._sub_scanned.get(parent)) is not None and (
+                scanned := sub.get(key)
+            ) is not None:
+                return scanned, True
+            parent = parent[:-1]
+        if (scanned := self._scanned.get(key)) is not None:
+            return scanned, True
+        return None, False
+
+    def _store_sub_scanned(
+        self, ns: tuple[str, ...], key: str, value: list[Any]
+    ) -> None:
+        sub = self._sub_scanned.get(ns)
+        if sub is None:
+            if len(self._sub_scanned) >= _MAX_SUBGRAPH_SCANNED:
+                self._sub_scanned.popitem(last=False)
+            self._sub_scanned[ns] = {key: value}
         else:
-            for value in _state_values(response):
-                if isinstance(value, BaseMessage):
-                    self._emit(meta, value, dedupe=True)
-                elif isinstance(value, Sequence):
-                    for item in value:
-                        if isinstance(item, BaseMessage):
-                            self._emit(meta, item, dedupe=True)
+            sub[key] = value
+            self._sub_scanned.move_to_end(ns)
+
+    def _delete_scanned(self, ns: tuple[str, ...], key: str) -> None:
+        if not ns:
+            self._scanned.pop(key, None)
+        elif (sub := self._sub_scanned.get(ns)) is not None:
+            sub.pop(key, None)
+            if not sub:
+                del self._sub_scanned[ns]
+
+    def _evict_sub_scanned(self, meta: Meta) -> None:
+        if not self._sub_scanned:
+            return
+        checkpoint_ns = meta[1].get("langgraph_checkpoint_ns")
+        if not isinstance(checkpoint_ns, str):
+            return
+        task_ns = tuple(checkpoint_ns.split(NS_SEP))
+        prefix_len = len(task_ns)
+        with self._scanned_lock:
+            self._sub_scanned.pop(task_ns, None)
+            if self._sub_scanned:
+                stale = [
+                    sub_ns
+                    for sub_ns in self._sub_scanned
+                    if len(sub_ns) > prefix_len and sub_ns[:prefix_len] == task_ns
+                ]
+                for sub_ns in stale:
+                    del self._sub_scanned[sub_ns]
+
+    def _unseen_tail(
+        self, ns: tuple[str, ...], key: str, items: list[Any]
+    ) -> Sequence[Any]:
+        """Return the slice of `items` after any already-scanned identity prefix."""
+        with self._scanned_lock:
+            scanned, _ = self._lookup_scanned(ns, key)
+            if (
+                scanned is not None
+                and len(items) >= len(scanned)
+                and all(map(operator.is_, items, scanned))
+            ):
+                if len(items) == len(scanned):
+                    return ()
+                return items[len(scanned) :]
+        return items
+
+    def _find_and_emit_messages(self, meta: Meta, response: Any) -> None:
+        if response is None or isinstance(response, (str, bytes, bytearray)):
+            return
+        if isinstance(response, dict):
+            if not response:
+                return
+            items_iter: Iterable[tuple[str, object]] = response.items()
+        elif isinstance(response, BaseMessage):
+            self._emit_message(meta, response)
+            return
+        elif isinstance(response, Sequence):
+            self._emit_messages(meta, response)
+            return
+        else:
+            items_iter = _state_items(response)
+        ns = meta[0]
+        for key, value in items_iter:
+            if isinstance(value, list):
+                if value:
+                    tail = self._unseen_tail(ns, key, value)
+                    if tail:
+                        self._emit_messages(meta, tail)
+            elif isinstance(value, BaseMessage):
+                self._emit_message(meta, value)
+            elif not isinstance(value, (str, bytes, bytearray)) and isinstance(
+                value, Sequence
+            ):
+                self._emit_messages(meta, value)
 
     def tap_output_aiter(
         self, run_id: UUID, output: AsyncIterator[T]
@@ -244,15 +363,91 @@ class StreamMessagesHandler(BaseCallbackHandler, _StreamingCallbackHandler):
             if not self.subgraphs and len(ns) > 0 and ns != self.parent_ns:
                 return
             self.metadata[run_id] = (ns, metadata)
-            for value in _state_values(inputs):
-                if isinstance(value, BaseMessage):
+            for key, value in _state_items(inputs):
+                if isinstance(value, list):
+                    self._see_list(ns, key, value)
+                elif isinstance(value, BaseMessage):
                     if value.id is not None:
                         self.seen.add(value.id)
-                elif isinstance(value, Sequence) and not isinstance(value, str):
-                    for item in value:
-                        if isinstance(item, BaseMessage):
-                            if item.id is not None:
-                                self.seen.add(item.id)
+                elif not isinstance(value, (str, bytes, bytearray)) and isinstance(
+                    value, Sequence
+                ):
+                    self._see(value)
+
+    def _see(self, items: Iterable[Any]) -> None:
+        seen_add = self.seen.add
+        for item in items:
+            if isinstance(item, BaseMessage) and item.id is not None:
+                seen_add(item.id)
+
+    def _see_prefix(self, items: Sequence[Any]) -> int:
+        """Add message ids in `items` to `seen` and return the cacheable prefix length."""
+        seen_add = self.seen.add
+        prefix_end = len(items)
+        for i, item in enumerate(items):
+            if isinstance(item, BaseMessage):
+                msg_id = item.id
+                if msg_id:
+                    seen_add(msg_id)
+                else:
+                    if msg_id is not None:
+                        seen_add(msg_id)
+                    if prefix_end == len(items):
+                        prefix_end = i
+        return prefix_end
+
+    def _see_list(self, ns: tuple[str, ...], key: str, items: list[Any]) -> None:
+        """Add the ids of the messages in a node's input list to `seen`.
+
+        Successive nodes usually get the same list, or a new list that starts
+        with the same objects plus a few appended messages. When `items`
+        starts with the objects of the last list scanned for `(ns, key)` (or an
+        ancestor namespace), only the items after them are scanned; otherwise
+        all of `items` is. The comparison is by identity against a copy taken at
+        scan time, so a list changed in place is scanned again.
+
+        The copy stops before the first message with a missing or empty id: a
+        reducer may give that same object an id later (a message sent into a
+        subgraph, say), so it and everything after it are scanned again next
+        time. Child namespaces that match an ancestor's exact prefix reuse it
+        without copying.
+        """
+        if not items:
+            if (not ns and key in self._scanned) or (ns and ns in self._sub_scanned):
+                with self._scanned_lock:
+                    self._delete_scanned(ns, key)
+            return
+        with self._scanned_lock:
+            scanned, from_parent = self._lookup_scanned(ns, key)
+            if (
+                scanned is not None
+                and len(items) >= len(scanned)
+                and all(map(operator.is_, items, scanned))
+            ):
+                n = len(scanned)
+                if len(items) == n:
+                    return
+                new = items[n:]
+                cacheable = self._see_prefix(new)
+                if not cacheable:
+                    return
+                tail = new if cacheable == len(new) else new[:cacheable]
+                if from_parent:
+                    self._store_sub_scanned(ns, key, scanned + tail)
+                else:
+                    scanned.extend(tail)
+            else:
+                cacheable = self._see_prefix(items)
+                if cacheable:
+                    copied = (
+                        list(items) if cacheable == len(items) else items[:cacheable]
+                    )
+                    if not ns:
+                        self._scanned[key] = copied
+                    else:
+                        self._store_sub_scanned(ns, key, copied)
+                else:
+                    self._delete_scanned(ns, key)
 
     def on_chain_end(
         self,
@@ -263,21 +458,29 @@ class StreamMessagesHandler(BaseCallbackHandler, _StreamingCallbackHandler):
         **kwargs: Any,
     ) -> Any:
         if meta := self.metadata.pop(run_id, None):
-            # Handle Command node updates
-            if isinstance(response, Command):
-                self._find_and_emit_messages(meta, response.update)
-            # Handle list of Command updates
-            elif isinstance(response, Sequence) and any(
-                isinstance(value, Command) for value in response
-            ):
-                for value in response:
-                    if isinstance(value, Command):
-                        self._find_and_emit_messages(meta, value.update)
-                    else:
-                        self._find_and_emit_messages(meta, value)
-            # Handle basic updates / streaming
-            else:
-                self._find_and_emit_messages(meta, response)
+            try:
+                if isinstance(response, dict):
+                    if response:
+                        self._find_and_emit_messages(meta, response)
+                # Handle Command node updates
+                elif isinstance(response, Command):
+                    self._find_and_emit_messages(meta, response.update)
+                elif isinstance(response, (str, bytes, bytearray)):
+                    return
+                # Handle list of Command updates
+                elif isinstance(response, Sequence) and any(
+                    isinstance(value, Command) for value in response
+                ):
+                    for value in response:
+                        if isinstance(value, Command):
+                            self._find_and_emit_messages(meta, value.update)
+                        else:
+                            self._find_and_emit_messages(meta, value)
+                # Handle basic updates / streaming
+                else:
+                    self._find_and_emit_messages(meta, response)
+            finally:
+                self._evict_sub_scanned(meta)
 
     def on_chain_error(
         self,
@@ -287,7 +490,8 @@ class StreamMessagesHandler(BaseCallbackHandler, _StreamingCallbackHandler):
         parent_run_id: UUID | None = None,
         **kwargs: Any,
     ) -> Any:
-        self.metadata.pop(run_id, None)
+        if meta := self.metadata.pop(run_id, None):
+            self._evict_sub_scanned(meta)
 
 
 class StreamMessagesHandlerV2(StreamMessagesHandler, _V2StreamingCallbackHandler):
@@ -337,35 +541,23 @@ class StreamMessagesHandlerV2(StreamMessagesHandler, _V2StreamingCallbackHandler
     ) -> None:
         super().__init__(stream, subgraphs, parent_ns=parent_ns)
         self._streamed_run_ids: set[UUID] = set()
+        self._v2_metadata: dict[UUID, Meta] = {}
 
-    def _find_and_emit_messages(self, meta: Meta, response: Any) -> None:
-        """Like the v1 handler, but skip ToolMessage from node outputs.
+    def _emit_message(self, meta: Meta, message: BaseMessage) -> None:
+        """Skip `ToolMessage` from node outputs; v2 streams only emit chat messages."""
+        if message.id not in self.seen and not isinstance(message, ToolMessage):
+            self._emit(meta, message, dedupe=True)
 
-        Tool results belong on the tools channel / state in v3; v2-flagged streams
-        must not replay finalized ToolMessages as chat tokens (see MessagesTransformer).
-        Legacy v1-only `stream_mode="messages"` still emits ToolMessages (see subgraph
-        streaming tests).
-        """
-        if isinstance(response, BaseMessage) and not isinstance(response, ToolMessage):
-            self._emit(meta, response, dedupe=True)
-        elif isinstance(response, Sequence):
-            for value in response:
-                if isinstance(value, BaseMessage) and not isinstance(
-                    value, ToolMessage
-                ):
-                    self._emit(meta, value, dedupe=True)
-        else:
-            for value in _state_values(response):
-                if isinstance(value, BaseMessage) and not isinstance(
-                    value, ToolMessage
-                ):
-                    self._emit(meta, value, dedupe=True)
-                elif isinstance(value, Sequence):
-                    for item in value:
-                        if isinstance(item, BaseMessage) and not isinstance(
-                            item, ToolMessage
-                        ):
-                            self._emit(meta, item, dedupe=True)
+    def _emit_messages(self, meta: Meta, items: Sequence[Any]) -> None:
+        """Like the v1 handler, but skip `ToolMessage` from node outputs."""
+        seen = self.seen
+        for item in items:
+            if (
+                isinstance(item, BaseMessage)
+                and item.id not in seen
+                and not isinstance(item, ToolMessage)
+            ):
+                self._emit(meta, item, dedupe=True)
 
     def on_llm_end(
         self,
@@ -386,6 +578,7 @@ class StreamMessagesHandlerV2(StreamMessagesHandler, _V2StreamingCallbackHandler
                     else:
                         self._emit(meta, gen.message, dedupe=True)
         self._streamed_run_ids.discard(run_id)
+        self._v2_metadata.pop(run_id, None)
         self.metadata.pop(run_id, None)
 
     def on_llm_error(
@@ -397,6 +590,7 @@ class StreamMessagesHandlerV2(StreamMessagesHandler, _V2StreamingCallbackHandler
         **kwargs: Any,
     ) -> Any:
         self._streamed_run_ids.discard(run_id)
+        self._v2_metadata.pop(run_id, None)
         super().on_llm_error(
             error,
             run_id=run_id,
@@ -428,24 +622,39 @@ class StreamMessagesHandlerV2(StreamMessagesHandler, _V2StreamingCallbackHandler
         v2 handler is attached keeps the message channel's shape
         predictable for v1 callers.
         """
-        if meta := self.metadata.get(run_id):
-            # Record message_id on message-start so on_chain_end's
-            # dedupe skips the finalized AIMessage the node returns
-            # (otherwise the messages projection double-counts: once
-            # from streaming, once from the chain output).
-            if event.get("event") == "message-start":
-                self._streamed_run_ids.add(run_id)
-                msg_id = event.get("message_id")
-                if msg_id:
-                    self.seen.add(msg_id)
-            v2_meta = {**meta[1], "run_id": str(run_id)}
-            self.stream((meta[0], "messages", (event, v2_meta)))
+        v2_meta = self._v2_metadata.get(run_id)
+        if v2_meta is None:
+            meta = self.metadata.get(run_id)
+            if meta is None:
+                return
+            v2_meta = (meta[0], {**meta[1], "run_id": str(run_id)})
+            self._v2_metadata[run_id] = v2_meta
+        if event.get("event") == "message-start":
+            self._streamed_run_ids.add(run_id)
+            msg_id = event.get("message_id")
+            if msg_id:
+                self.seen.add(msg_id)
+        self.stream((v2_meta[0], "messages", (event, v2_meta[1])))
 
 
 # Defined here rather than in `langgraph.graph.message`, which re-exports it:
 # `ensure_message_ids` has to recognize it, and importing that module from the
 # loop would be an import cycle.
 REMOVE_ALL_MESSAGES = "__remove_all__"
+
+
+def _flatten_and_coerce_delta_writes(writes: Sequence[Any]) -> list[AnyMessage]:
+    flat: list[Any] = []
+    for w in writes:
+        if isinstance(w, list):
+            flat.extend(w)
+        else:
+            flat.append(w)
+    if not flat:
+        return []
+    if all(isinstance(m, BaseMessage) for m in flat):
+        return cast("list[AnyMessage]", flat)
+    return cast("list[AnyMessage]", convert_to_messages(flat))
 
 
 def _messages_delta_reducer(
@@ -474,24 +683,13 @@ def _messages_delta_reducer(
         class State(TypedDict):
             messages: Annotated[list, DeltaChannel(_messages_delta_reducer)]
     """
-
-    # Each write is either a list of message-likes or a single message-like
-    # (BaseMessage / dict / str / tuple). Only lists flatten; everything
-    # else is one message.
-    flat: list[Any] = []
-    for w in writes:
-        if isinstance(w, list):
-            flat.extend(w)
-        else:
-            flat.append(w)
-    # Steady state: the reducer's own output is already typed, so skip
-    # `convert_to_messages` on state when the first element is a BaseMessage.
-    # Only raw input (initial dicts, deserialized blobs) hits the slow path.
     if state and isinstance(state[0], BaseMessage):
         state_msgs = state
     else:
         state_msgs = cast("list[AnyMessage]", convert_to_messages(state))
-    msgs = cast("list[AnyMessage]", convert_to_messages(flat))
+    msgs = _flatten_and_coerce_delta_writes(writes)
+    if not msgs:
+        return list(state_msgs)
 
     for idx in range(len(msgs) - 1, -1, -1):
         m = msgs[idx]
@@ -500,24 +698,162 @@ def _messages_delta_reducer(
             msgs = msgs[idx + 1 :]
             break
 
-    index: dict[str, int] = {
-        m.id: i for i, m in enumerate(state_msgs) if m.id is not None
-    }
-    result: list[AnyMessage | None] = list(state_msgs)
+    if len(msgs) * 4 < len(state_msgs):
+        right_ids = {m.id for m in msgs if m.id is not None}
+        index: dict[str, int] = {}
+        if right_ids:
+            for i, m in enumerate(state_msgs):
+                if m.id in right_ids:
+                    index[m.id] = i
+    else:
+        index = {m.id: i for i, m in enumerate(state_msgs) if m.id is not None}
+
+    return _apply_delta_msgs(list(state_msgs), msgs, index, update_index=False)
+
+
+def _apply_delta_msgs(
+    result: list[AnyMessage | None],
+    msgs: list[AnyMessage],
+    index: dict[str, int],
+    *,
+    update_index: bool,
+    obj_ids: set[int] | None = None,
+) -> list[AnyMessage]:
+    removed = False
+    min_removed_idx: int | None = None
     for msg in msgs:
         mid = msg.id
         if mid is None:
             result.append(msg)
+            if obj_ids is not None:
+                obj_ids.add(id(msg))
         elif isinstance(msg, RemoveMessage):
-            if mid in index:
-                result[index[mid]] = None
-                del index[mid]
+            if (pos := index.pop(mid, None)) is not None:
+                if obj_ids is not None:
+                    obj_ids.discard(id(result[pos]))
+                result[pos] = None
+                removed = True
+                if min_removed_idx is None or pos < min_removed_idx:
+                    min_removed_idx = pos
         elif mid in index:
-            result[index[mid]] = msg
+            pos = index[mid]
+            if obj_ids is not None:
+                old = result[pos]
+                if old is not msg:
+                    obj_ids.discard(id(old))
+                    obj_ids.add(id(msg))
+            result[pos] = msg
         else:
             index[mid] = len(result)
             result.append(msg)
-    return [m for m in result if m is not None]
+            if obj_ids is not None:
+                obj_ids.add(id(msg))
+
+    if not removed:
+        return cast("list[AnyMessage]", result)
+    if update_index and min_removed_idx == len(result) - 1 and result[-1] is None:
+        result.pop()
+        return cast("list[AnyMessage]", result)
+    final = [m for m in result if m is not None]
+    if update_index:
+        assert min_removed_idx is not None
+        for j in range(min_removed_idx, len(final)):
+            mid = final[j].id
+            if mid is not None:
+                index[mid] = j
+    return final
+
+
+def _delta_writes_match_index(
+    result: list[Any],
+    msgs: list[AnyMessage],
+    index: dict[str, int],
+    obj_ids: set[int],
+) -> bool:
+    pending_new: set[str] | None = None
+    for msg in msgs:
+        mid = msg.id
+        if mid is None:
+            continue
+        existing_idx = index.get(mid)
+        if existing_idx is not None:
+            if result[existing_idx].id != mid:
+                return False
+        elif isinstance(msg, RemoveMessage):
+            if pending_new is None or mid not in pending_new:
+                return False
+        elif id(msg) in obj_ids:
+            return False
+        else:
+            if pending_new is None:
+                pending_new = set()
+            pending_new.add(mid)
+    return True
+
+
+def _messages_delta_indexed(
+    state: list[AnyMessage],
+    writes: Sequence[Any],
+    cached: tuple[list[Any], dict[str, int], set[int]] | None = None,
+) -> tuple[list[AnyMessage], dict[str, int] | None, set[int] | None]:
+    """Batch delta-message merge reusing a cached `(result, index, obj_ids)` when valid."""
+    msgs = _flatten_and_coerce_delta_writes(writes)
+    if cached is not None:
+        if not msgs:
+            return cast("list[AnyMessage]", cached[0]), cached[1], cached[2]
+        for idx in range(len(msgs) - 1, -1, -1):
+            m = msgs[idx]
+            if isinstance(m, RemoveMessage) and m.id == REMOVE_ALL_MESSAGES:
+                fresh_index: dict[str, int] = {}
+                fresh_obj_ids: set[int] = set()
+                return (
+                    _apply_delta_msgs(
+                        [],
+                        msgs[idx + 1 :],
+                        fresh_index,
+                        update_index=True,
+                        obj_ids=fresh_obj_ids,
+                    ),
+                    fresh_index,
+                    fresh_obj_ids,
+                )
+        result, index, obj_ids = cached
+        if _delta_writes_match_index(result, msgs, index, obj_ids):
+            return (
+                _apply_delta_msgs(
+                    result, msgs, index, update_index=True, obj_ids=obj_ids
+                ),
+                index,
+                obj_ids,
+            )
+
+    if state and isinstance(state[0], BaseMessage):
+        state_msgs = state
+    else:
+        state_msgs = cast("list[AnyMessage]", convert_to_messages(state))
+    for idx in range(len(msgs) - 1, -1, -1):
+        m = msgs[idx]
+        if isinstance(m, RemoveMessage) and m.id == REMOVE_ALL_MESSAGES:
+            state_msgs = []
+            msgs = msgs[idx + 1 :]
+            break
+
+    index = {}
+    non_none_count = 0
+    for i, m in enumerate(state_msgs):
+        mid = m.id
+        if mid is not None:
+            non_none_count += 1
+            index[mid] = i
+    has_dups = len(index) < non_none_count
+    obj_ids = None if has_dups else {id(m) for m in state_msgs}
+    final = _apply_delta_msgs(
+        list(state_msgs), msgs, index, update_index=not has_dups, obj_ids=obj_ids
+    )
+    return final, None if has_dups else index, obj_ids
+
+
+_messages_delta_reducer._langgraph_indexed_delta_reducer = _messages_delta_indexed  # type: ignore[attr-defined]
 
 
 # Known role values (OpenAI-style) and type values (LangChain serialisation)
@@ -591,7 +927,7 @@ def ensure_message_ids(
             new_value = _input_with_message_ids(channels, value, run_id, saved)
         else:
             new_value = _channel_value_with_message_ids(
-                channels.get(ch), value, _input_ids(run_id, ch, saved)
+                channels.get(ch), value, run_id, ch, saved
             )
         if new_value is not value:
             cast(MutableSequence[tuple[str, object]], writes)[i] = (ch, new_value)
@@ -658,15 +994,43 @@ def _dict_id(item: object) -> object:
 
 
 def _channel_value_with_message_ids(
-    spec: object, value: object, input_ids: InputIds | None = None
+    spec: object,
+    value: object,
+    run_id: UUID | None,
+    key: str,
+    saved: Mapping[str, BaseChannel],
 ) -> object:
     if isinstance(spec, DeltaChannel):
-        if spec.reducer is _messages_delta_reducer:
-            return _delta_messages_ids(value, input_ids)
-        return _delta_ids(value, input_ids)
-    if isinstance(spec, BinaryOperatorAggregate) and _is_add_messages(spec.operator):
-        return _add_messages_ids(value, input_ids)
-    return value
+        add = False
+        delta_messages = spec.reducer is _messages_delta_reducer
+    elif isinstance(spec, TranscriptChannel) or (
+        isinstance(spec, BinaryOperatorAggregate) and _is_add_messages(spec.operator)
+    ):
+        add = True
+        delta_messages = False
+    else:
+        return value
+
+    input_ids = _input_ids(run_id, key, saved)
+    is_overwrite, items = _unwrap(value)
+    many = _is_many(items, is_overwrite)
+    keep_empty = add and input_ids is None
+    if add:
+        step = _add_messages_item
+    elif delta_messages:
+        step = _delta_messages_list_item if many and not is_overwrite else _message
+    elif is_overwrite:
+        step = _stamped
+    else:
+        step = _delta_list_item if many else _dict_with_id
+
+    if many:
+        new = _map_messages(items, step, input_ids, keep_empty)
+    else:
+        new = step(items, input_ids, 0, keep_empty)
+        if delta_messages and is_overwrite and isinstance(new, BaseMessage):
+            new = [new]
+    return _rewrap(value, is_overwrite, items, new)
 
 
 def _input_with_message_ids(
@@ -677,18 +1041,15 @@ def _input_with_message_ids(
 ) -> object:
     if ROOT in channels:
         return _channel_value_with_message_ids(
-            channels[ROOT], value, _input_ids(run_id, ROOT, saved)
+            channels[ROOT], value, run_id, ROOT, saved
         )
-    changed = {
-        name: new
-        for name, old in _state_items(value)
-        if (
-            new := _channel_value_with_message_ids(
-                channels.get(name), old, _input_ids(run_id, name, saved)
-            )
+    changed = {}
+    for name, old in _state_items(value):
+        new = _channel_value_with_message_ids(
+            channels.get(name), old, run_id, name, saved
         )
-        is not old
-    }
+        if new is not old:
+            changed[name] = new
     if not changed:
         return value
     if isinstance(value, dict):
@@ -715,45 +1076,6 @@ def _is_add_messages(operator: object) -> bool:
     if isinstance(operator, partial):
         return operator.func is func
     return operator is add_messages
-
-
-def _add_messages_ids(value: object, input_ids: InputIds | None) -> object:
-    is_overwrite, items = _unwrap(value)
-    # The reducer keys an empty id like any other; an input id replaces it.
-    step = partial(_add_messages_item, keep_empty=input_ids is None)
-    if _is_many(items, is_overwrite):
-        new = _map_messages(items, step, input_ids)
-    else:
-        new = step(items, _id_at(input_ids, 0))
-    return _rewrap(value, is_overwrite, items, new)
-
-
-def _delta_messages_ids(value: object, input_ids: InputIds | None) -> object:
-    is_overwrite, items = _unwrap(value)
-    if not _is_many(items, is_overwrite):
-        new = _message(items, _id_at(input_ids, 0))
-        if is_overwrite and isinstance(new, BaseMessage):
-            new = [new]
-    elif is_overwrite:
-        new = _map_messages(items, _message, input_ids)
-    else:
-        new = _map_messages(items, _delta_messages_list_item, input_ids)
-    return _rewrap(value, is_overwrite, items, new)
-
-
-def _delta_ids(value: object, input_ids: InputIds | None) -> object:
-    """Other DeltaChannels may hold other data, so less is converted."""
-    is_overwrite, items = _unwrap(value)
-    if is_overwrite:
-        if _is_many(items, is_overwrite):
-            new = _map_messages(items, _stamped, input_ids)
-        else:
-            new = _stamped(items, _id_at(input_ids, 0))
-    elif isinstance(items, list):
-        new = _map_messages(items, _delta_list_item, input_ids)
-    else:
-        new = _dict_with_id(items, _id_at(input_ids, 0))
-    return _rewrap(value, is_overwrite, items, new)
 
 
 def _unwrap(value: object) -> tuple[bool, object]:
@@ -792,21 +1114,32 @@ def _is_message_pair(items: tuple[object, ...]) -> bool:
 
 def _map_messages(
     items: list[object] | tuple[object, ...],
-    step: Callable[[object, Callable[[], str]], object],
+    step: Callable[[object, InputIds | None, int, bool], object],
     input_ids: InputIds | None,
+    keep_empty: bool,
 ) -> list[object] | tuple[object, ...]:
-    mapped = [step(item, _id_at(input_ids, i)) for i, item in enumerate(items)]
-    if all(new is old for new, old in zip(mapped, items)):
+    mapped: list[object] | None = None
+    for i, item in enumerate(items):
+        if isinstance(item, BaseMessage):
+            id = item.id
+            if id is None or (not keep_empty and not id):
+                item.id = _new_id(input_ids, i)
+            if mapped is not None:
+                mapped.append(item)
+            continue
+        new = step(item, input_ids, i, keep_empty)
+        if mapped is not None:
+            mapped.append(new)
+        elif new is not item:
+            mapped = list(items[:i]) if isinstance(items, tuple) else items[:i]
+            mapped.append(new)
+    if mapped is None:
         return items
-    return mapped if isinstance(items, list) else tuple(mapped)
+    return tuple(mapped) if isinstance(items, tuple) else mapped
 
 
-def _new_id() -> str:
-    return str(uuid.uuid4())
-
-
-def _id_at(input_ids: InputIds | None, index: int) -> Callable[[], str]:
-    return _new_id if input_ids is None else partial(input_ids, index)
+def _new_id(input_ids: InputIds | None = None, index: int = 0) -> str:
+    return str(uuid.uuid4()) if input_ids is None else input_ids(index)
 
 
 def _needs_id(id: object, *, keep_empty: bool) -> bool:
@@ -814,35 +1147,40 @@ def _needs_id(id: object, *, keep_empty: bool) -> bool:
 
 
 def _stamped(
-    item: T, new_id: Callable[[], str] = _new_id, *, keep_empty: bool = False
+    item: T,
+    input_ids: InputIds | None,
+    index: int,
+    keep_empty: bool,
 ) -> T:
     if isinstance(item, BaseMessage) and _needs_id(item.id, keep_empty=keep_empty):
-        item.id = new_id()
+        item.id = _new_id(input_ids, index)
     return item
 
 
 def _dict_with_id(
     item: object,
-    new_id: Callable[[], str] = _new_id,
+    input_ids: InputIds | None,
+    index: int,
+    keep_empty: bool,
     *,
-    keep_empty: bool = False,
     messages_channel: bool = False,
 ) -> object:
     if not isinstance(item, dict):
-        return _stamped(item, new_id, keep_empty=keep_empty)
+        return _stamped(item, input_ids, index, keep_empty)
     if _is_message_dict(item, messages_channel=messages_channel) and _needs_id(
         item.get("id"), keep_empty=keep_empty
     ):
-        return {**item, "id": new_id()}
+        return {**item, "id": _new_id(input_ids, index)}
     return item
 
 
 def _message(
     item: object,
-    new_id: Callable[[], str] = _new_id,
+    input_ids: InputIds | None,
+    index: int,
+    keep_empty: bool,
     *,
     strict: bool = False,
-    keep_empty: bool = False,
 ) -> object:
     if not isinstance(item, BaseMessage):
         try:
@@ -851,7 +1189,7 @@ def _message(
             if strict:
                 raise
             return item
-    return _stamped(item, new_id, keep_empty=keep_empty)
+    return _stamped(item, input_ids, index, keep_empty)
 
 
 def _is_list_message_dict(
@@ -863,20 +1201,33 @@ def _is_list_message_dict(
     )
 
 
-def _delta_messages_list_item(item: object, new_id: Callable[[], str]) -> object:
+def _delta_messages_list_item(
+    item: object,
+    input_ids: InputIds | None,
+    index: int,
+    keep_empty: bool,
+) -> object:
     strict = _is_list_message_dict(item, messages_channel=True)
-    return _message(item, new_id, strict=strict)
+    return _message(item, input_ids, index, keep_empty, strict=strict)
 
 
-def _delta_list_item(item: object, new_id: Callable[[], str]) -> object:
+def _delta_list_item(
+    item: object,
+    input_ids: InputIds | None,
+    index: int,
+    keep_empty: bool,
+) -> object:
     if _is_list_message_dict(item):
-        return _message(item, new_id, strict=True)
-    return _dict_with_id(item, new_id)
+        return _message(item, input_ids, index, keep_empty, strict=True)
+    return _dict_with_id(item, input_ids, index, keep_empty)
 
 
 def _add_messages_item(
-    item: object, new_id: Callable[[], str], *, keep_empty: bool
+    item: object,
+    input_ids: InputIds | None,
+    index: int,
+    keep_empty: bool,
 ) -> object:
     if isinstance(item, dict):
-        return _dict_with_id(item, new_id, keep_empty=keep_empty, messages_channel=True)
-    return _message(item, new_id, keep_empty=keep_empty)
+        return _dict_with_id(item, input_ids, index, keep_empty, messages_channel=True)
+    return _message(item, input_ids, index, keep_empty)

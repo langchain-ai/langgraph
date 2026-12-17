@@ -1,0 +1,32 @@
+name: Log in to Docker Hub
+description: Use short-lived Docker Hub credentials when GitHub OIDC is available.
+
+runs:
+  using: composite
+  steps:
+    - name: Check GitHub OIDC availability
+      id: oidc
+      shell: bash
+      env:
+        CAN_USE_OIDC: ${{ github.repository == 'langchain-ai/langgraph' && github.actor != 'dependabot[bot]' && !github.event.pull_request.head.repo.fork }}
+      run: |
+        if [ "$CAN_USE_OIDC" = true ] && [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
+          echo "available=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "::notice::GitHub OIDC unavailable; using anonymous Docker Hub pulls"
+        fi
+
+    - name: Exchange the GitHub OIDC token
+      id: docker-token
+      if: steps.oidc.outputs.available == 'true'
+      uses: docker/oidc-action@96ba694c64860c7209bcd1ede7d698c71564ef78 # v1.2.0
+      with:
+        connection-id: a212aa9f-68b3-4e66-90e4-7ac36f949773
+        expires-in: '21600'
+
+    - name: Log in to Docker Hub
+      if: steps.oidc.outputs.available == 'true'
+      uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+      with:
+        username: langchain
+        password: ${{ steps.docker-token.outputs.token }}

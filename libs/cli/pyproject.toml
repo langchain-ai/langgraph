@@ -22,8 +22,7 @@ dependencies = [
 path = "langgraph_cli/__init__.py"
 [project.optional-dependencies]
 inmem = [
-    "langgraph-api>=0.5.35,<1.0.0",
-    "langgraph-runtime-inmem>=0.7",
+    "langgraph-api[inmem]>=0.20.1,<1.0.0",
 ]
 
 [project.urls]

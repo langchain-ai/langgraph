@@ -17,7 +17,7 @@ from collections.abc import AsyncIterator, Mapping
 from typing import Any, cast
 
 import httpx
-import orjson
+import meteorjson as orjson
 from langchain_protocol import Event
 
 from langgraph_sdk._shared.utilities import _quote_path_param

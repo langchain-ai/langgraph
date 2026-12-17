@@ -5,6 +5,7 @@ import json
 import logging
 import operator
 import random
+import sys
 import threading
 import time
 import uuid
@@ -71,6 +72,7 @@ from langgraph.pregel import (
     Pregel,
 )
 from langgraph.pregel._loop import PregelLoop, SyncPregelLoop
+from langgraph.pregel._messages import StreamMessagesHandler
 from langgraph.pregel._runner import PregelRunner
 from langgraph.runtime import RunControl
 from langgraph.types import (
@@ -246,6 +248,49 @@ def test_checkpoint_errors() -> None:
         graph.invoke(
             "", {"configurable": {"thread_id": "thread-1"}}, durability="async"
         )
+
+
+def test_a_run_stops_once_an_async_save_has_failed() -> None:
+    class State(TypedDict):
+        ran: Annotated[list[str], operator.add]
+
+    failed = threading.Event()
+    calls: list[str] = []
+
+    class FailsTheSaveAfterOne(InMemorySaver):
+        def put(
+            self, config: Any, checkpoint: Any, metadata: Any, new_versions: Any
+        ) -> Any:
+            if checkpoint["channel_values"].get("ran") == ["one"]:
+                failed.set()
+                raise ConnectionError("the save after one failed")
+            return super().put(config, checkpoint, metadata, new_versions)
+
+    def one(state: State) -> dict:
+        calls.append("one")
+        return {"ran": ["one"]}
+
+    def two(state: State) -> dict:
+        assert failed.wait(5), "the save after one never failed"
+        calls.append("two")
+        return {"ran": ["two"]}
+
+    def three(state: State) -> dict:
+        calls.append("three")
+        return {"ran": ["three"]}
+
+    graph = (
+        StateGraph(State)
+        .add_sequence([one, two, three])
+        .add_edge(START, "one")
+        .compile(checkpointer=FailsTheSaveAfterOne())
+    )
+
+    with pytest.raises(ConnectionError, match="the save after one failed"):
+        graph.invoke(
+            {"ran": []}, {"configurable": {"thread_id": "1"}}, durability="async"
+        )
+    assert "three" not in calls, calls
 
 
 def test_context_json_schema() -> None:
@@ -7465,6 +7510,317 @@ def test_stream_messages_dedupe_state(sync_checkpointer: BaseCheckpointSaver) ->
     assert len(chunks) == 1
     assert chunks[0][0] == AIMessage("bye again", id="2")
     assert chunks[0][1]["langgraph_node"] == "call_model"
+
+
+def test_stream_messages_dedupe_growing_history() -> None:
+    """Each message is emitted once, by the node that adds it, as the history
+    grows, is handed to a subgraph, and is replaced by a shorter list."""
+
+    def model(state):
+        return Command(update={"messages": [AIMessage("a1", id="a1")]})
+
+    def inner_model(state):
+        return {"messages": [*state["messages"], AIMessage("a2", id="a2")]}
+
+    subgraph = (
+        StateGraph(MessagesState)
+        .add_sequence(
+            [
+                ("inner_noop", lambda state: {}),
+                ("inner_model", inner_model),
+                ("inner_echo", lambda state: state),
+            ]
+        )
+        .add_edge(START, "inner_noop")
+        .compile()
+    )
+
+    def trim(state):
+        return {"messages": Overwrite(state["messages"][-2:])}
+
+    def after_trim(state):
+        return {"messages": [*state["messages"], AIMessage("a3", id="a3")]}
+
+    graph = (
+        StateGraph(MessagesState)
+        .add_sequence(
+            [
+                ("noop", lambda state: {}),
+                ("model", model),
+                ("echo", lambda state: state),
+                ("sub", subgraph),
+                ("trim", trim),
+                ("after_trim", after_trim),
+                ("final_echo", lambda state: state),
+            ]
+        )
+        .add_edge(START, "noop")
+        .compile()
+    )
+
+    history = [
+        HumanMessage(f"h{i}", id=f"h{i}")
+        if i % 2 == 0
+        else AIMessage(f"h{i}", id=f"h{i}")
+        for i in range(20)
+    ]
+    chunks = [
+        (msg.id, meta["langgraph_node"])
+        for _, (msg, meta) in graph.stream(
+            {"messages": history}, stream_mode="messages", subgraphs=True
+        )
+    ]
+
+    assert chunks == [("a1", "model"), ("a2", "inner_model"), ("a3", "after_trim")]
+
+
+def test_stream_messages_dedupe_input_list_changed_in_place() -> None:
+    """A message is deduped against the node's input as it is when the node
+    starts, including a message an earlier node put in the list in place."""
+
+    def swap(state):
+        state["messages"][0] = AIMessage("swapped", id="swapped")
+        return {}
+
+    def echo_swapped(state):
+        return {
+            "messages": [AIMessage("swapped", id="swapped"), AIMessage("new", id="new")]
+        }
+
+    graph = (
+        StateGraph(MessagesState)
+        .add_sequence(
+            [
+                ("noop", lambda state: {}),
+                ("swap", swap),
+                ("echo_swapped", echo_swapped),
+            ]
+        )
+        .add_edge(START, "noop")
+        .compile()
+    )
+
+    chunks = [
+        msg.id
+        for msg, _ in graph.stream(
+            {"messages": [HumanMessage("hi", id="hi")]}, stream_mode="messages"
+        )
+    ]
+
+    assert chunks == ["new"]
+
+
+def test_stream_messages_dedupe_message_sent_without_id() -> None:
+    """A message sent into a subgraph without an id is not emitted again after
+    the subgraph's reducer gives it one."""
+
+    def reply(state):
+        return {"messages": [AIMessage("done", id="done")]}
+
+    subgraph = (
+        StateGraph(MessagesState)
+        .add_sequence(
+            [
+                ("inner_noop", lambda state: {}),
+                ("reply", reply),
+                ("inner_echo", lambda state: state),
+            ]
+        )
+        .add_edge(START, "inner_noop")
+        .compile()
+    )
+    graph = (
+        StateGraph(MessagesState)
+        .add_node("fan_out", lambda state: {})
+        .add_node("sub", subgraph)
+        .add_edge(START, "fan_out")
+        .add_conditional_edges(
+            "fan_out",
+            lambda state: [Send("sub", {"messages": [HumanMessage("task")]})],
+        )
+        .compile()
+    )
+
+    chunks = [
+        msg.content
+        for _, (msg, _) in graph.stream(
+            {"messages": [HumanMessage("hi", id="hi")]},
+            stream_mode="messages",
+            subgraphs=True,
+        )
+    ]
+
+    assert chunks == ["done"]
+
+
+def test_stream_messages_dedupe_handoff_from_subgraph() -> None:
+    """A message a subgraph hands to its parent with `Command.PARENT` is not
+    emitted by a later parent node that returns the history."""
+
+    def handoff(state):
+        return Command(
+            graph=Command.PARENT,
+            goto="echo",
+            update={"messages": [AIMessage("handoff", id="handoff")]},
+        )
+
+    subgraph = (
+        StateGraph(MessagesState)
+        .add_node("handoff", handoff)
+        .add_edge(START, "handoff")
+        .compile()
+    )
+    graph = (
+        StateGraph(MessagesState)
+        .add_node("noop", lambda state: {})
+        .add_node("sub", subgraph, destinations=("echo",))
+        .add_node("echo", lambda state: {"messages": state["messages"]})
+        .add_edge(START, "noop")
+        .add_edge("noop", "sub")
+        .compile()
+    )
+
+    chunks = [
+        msg.id
+        for msg, _ in graph.stream(
+            {"messages": [HumanMessage("hi", id="hi")]}, stream_mode="messages"
+        )
+    ]
+
+    assert chunks == []
+
+
+def test_stream_messages_dedupe_in_place_output_mutation() -> None:
+    """In-place mutations to the input list before returning `state` must still
+    be emitted by `on_chain_end`."""
+
+    def swap_and_return(state):
+        state["messages"][0] = AIMessage("swapped", id="swapped")
+        return state
+
+    def append_and_return(state):
+        state["messages"].append(AIMessage("appended", id="appended"))
+        return state
+
+    graph = (
+        StateGraph(MessagesState)
+        .add_sequence(
+            [
+                ("swap_and_return", swap_and_return),
+                ("append_and_return", append_and_return),
+                ("echo", lambda state: state),
+            ]
+        )
+        .add_edge(START, "swap_and_return")
+        .compile()
+    )
+
+    chunks = [
+        (msg.id, meta["langgraph_node"])
+        for msg, meta in graph.stream(
+            {"messages": [HumanMessage("hi", id="hi")]}, stream_mode="messages"
+        )
+    ]
+
+    assert chunks == [("swapped", "swap_and_return"), ("appended", "append_and_return")]
+
+
+def test_stream_messages_handler_namespace_isolation_and_eviction() -> None:
+    """Subgraph namespaces share parent prefixes without copying, keep separate
+    lists isolated from the parent cache, evict on subgraph completion, stay
+    bounded under fan-out, and ignore `str`/`bytes` outputs."""
+
+    emitted: list[Any] = []
+    handler = StreamMessagesHandler(emitted.append, subgraphs=True)
+    parent_msgs = [HumanMessage(f"p{i}", id=f"p{i}") for i in range(10)]
+    sub_msgs = [HumanMessage("s0", id="s0")]
+    parent_meta = {"langgraph_node": "p", "langgraph_checkpoint_ns": "p:1"}
+    sub_root_meta = {"langgraph_node": "sub", "langgraph_checkpoint_ns": "sub:1"}
+    sub_inner_meta = {"langgraph_node": "s", "langgraph_checkpoint_ns": "sub:1|s:2"}
+
+    r_parent = uuid.uuid4()
+    handler.on_chain_start(
+        {}, {"messages": parent_msgs}, run_id=r_parent, name="p", metadata=parent_meta
+    )
+    assert len(handler._scanned["messages"]) == 10
+
+    # Child receiving the parent's exact prefix reuses it without copying.
+    r_sub_same = uuid.uuid4()
+    handler.on_chain_start(
+        {},
+        {"messages": parent_msgs},
+        run_id=r_sub_same,
+        name="s",
+        metadata={"langgraph_node": "s", "langgraph_checkpoint_ns": "same:1|s:2"},
+    )
+    assert handler._sub_scanned == {}
+    handler.on_chain_end({"messages": parent_msgs}, run_id=r_sub_same)
+    assert emitted == []
+
+    # Child with its own list stays isolated from the parent cache and is evicted
+    # when the parent's subgraph node finishes.
+    r_sub_root, r_sub_inner = uuid.uuid4(), uuid.uuid4()
+    handler.on_chain_start(
+        {},
+        {"messages": parent_msgs},
+        run_id=r_sub_root,
+        name="sub",
+        metadata=sub_root_meta,
+    )
+    handler.on_chain_start(
+        {},
+        {"messages": sub_msgs},
+        run_id=r_sub_inner,
+        name="s",
+        metadata=sub_inner_meta,
+    )
+    assert len(handler._scanned["messages"]) == 10
+    assert len(handler._sub_scanned[("sub:1",)]["messages"]) == 1
+    handler.on_chain_end("plain string", run_id=r_sub_inner)
+    handler.on_chain_end({}, run_id=r_sub_root)
+    assert ("sub:1",) not in handler._sub_scanned
+
+    handler.on_chain_end(
+        {"text": "hello", "raw": b"bytes", "buf": bytearray(b"buf")}, run_id=r_parent
+    )
+    assert emitted == []
+
+    # Concurrent fan-out to many distinct subgraph namespaces stays bounded.
+    for i in range(64):
+        rid = uuid.uuid4()
+        handler.on_chain_start(
+            {},
+            {"messages": [HumanMessage(f"f{i}", id=f"f{i}")]},
+            run_id=rid,
+            name="s",
+            metadata={"langgraph_node": "s", "langgraph_checkpoint_ns": f"fan:{i}|s:1"},
+        )
+    assert len(handler._sub_scanned) <= 32
+
+    base = [HumanMessage(f"m{i}", id=f"m{i}") for i in range(500)]
+    prev_interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-5)
+    try:
+        for _ in range(25):
+            h = StreamMessagesHandler(lambda _: None, subgraphs=False)
+            h._see_list((), "messages", base)
+            a = [*base, AIMessage("a", id="a")]
+            b = [*base, AIMessage("b", id="b")]
+            barrier = threading.Barrier(2)
+
+            def scan(items: list[Any]) -> None:
+                barrier.wait()
+                h._see_list((), "messages", items)
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f1 = pool.submit(scan, a)
+                f2 = pool.submit(scan, b)
+                f1.result()
+                f2.result()
+
+            assert "a" in h.seen and "b" in h.seen
+    finally:
+        sys.setswitchinterval(prev_interval)
 
 
 def test_stream_messages_dedupe_pydantic_subgraph_interrupt(

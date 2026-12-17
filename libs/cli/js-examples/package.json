@@ -21,13 +21,16 @@
     "test:all": "yarn test && yarn test:int && yarn lint:langgraph"
   },
   "dependencies": {
-    "@langchain/core": "^1.5.1",
-    "@langchain/langgraph": "^1.7.5"
+    "@langchain/core": "^1.5.2",
+    "@langchain/langgraph": "^1.7.7"
   },
   "resolutions": {
     "@langchain/langgraph-checkpoint": "1.0.4",
     "jest/**/js-yaml": "3.15.2",
-    "@eslint/eslintrc/js-yaml": "4.3.2"
+    "@eslint/eslintrc/js-yaml": "4.3.2",
+    "**/babel-plugin-istanbul/test-exclude": "8.0.0",
+    "**/glob/minimatch": "11.0.10",
+    "**/test-exclude/minimatch": "11.0.10"
   },
   "devDependencies": {
     "@eslint/eslintrc": "^3.3.7",
@@ -43,7 +46,7 @@
     "eslint-plugin-no-instanceof": "^1.0.1",
     "eslint-plugin-prettier": "^5.5.7",
     "jest": "^30.5.2",
-    "prettier": "^3.10.1",
+    "prettier": "^3.10.2",
     "ts-jest": "^29.4.15",
     "typescript": "^7.0.2"
   }
