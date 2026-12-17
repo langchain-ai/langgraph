@@ -1395,6 +1395,127 @@ def test_config_to_docker_python_priority_not_in_dependencies():
         )
 
 
+@pytest.mark.parametrize(
+    "shared_is_real_pkg", [True, False], ids=["real-pkg", "faux-pkg"]
+)
+def test_config_to_docker_python_monorepo_shared_dep_callback_paths(
+    shared_is_real_pkg: bool,
+):
+    with tempfile.TemporaryDirectory() as tmpdir:
+        root = pathlib.Path(tmpdir).resolve()
+        agent_dir = root / "apps" / "agent"
+        agent_dir.mkdir(parents=True)
+        (agent_dir / "graph.py").write_text("graph = None\n")
+        config_path = agent_dir / "langgraph.json"
+
+        shared_dir = root / "libs" / "shared"
+        shared_dir.mkdir(parents=True)
+        if shared_is_real_pkg:
+            (shared_dir / "pyproject.toml").write_text(
+                '[project]\nname = "shared"\nversion = "0.1.0"\n'
+            )
+            expected_prefix = "/deps/shared"
+        else:
+            (shared_dir / "__init__.py").write_text("")
+            expected_prefix = "/deps/outer-shared/shared"
+
+        for filename in ("auth.py", "encryption.py", "priority.py", "checkpointer.py"):
+            (shared_dir / filename).write_text("obj = None\n")
+
+        docker, additional_contexts = config_to_docker(
+            config_path,
+            validate_config(
+                {
+                    "python_version": "3.11",
+                    "dependencies": [".", "../../libs/shared"],
+                    "graphs": {"agent": "./graph.py:graph"},
+                    "auth": {"path": "../../libs/shared/auth.py:obj"},
+                    "encryption": {"path": "../../libs/shared/encryption.py:obj"},
+                    "priority": {"path": "../../libs/shared/priority.py:obj"},
+                    "checkpointer": {"path": "../../libs/shared/checkpointer.py:obj"},
+                }
+            ),
+            base_image="langchain/langgraph-api",
+        )
+
+        assert (
+            f"""ENV LANGGRAPH_AUTH='{{"path": "{expected_prefix}/auth.py:obj"}}'"""
+            in docker
+        )
+        assert (
+            f"""ENV LANGGRAPH_ENCRYPTION='{{"path": "{expected_prefix}/encryption.py:obj"}}'"""
+            in docker
+        )
+        assert (
+            f"""ENV LANGGRAPH_PRIORITY='{{"path": "{expected_prefix}/priority.py:obj"}}'"""
+            in docker
+        )
+        assert (
+            f"""ENV LANGGRAPH_CHECKPOINTER='{{"path": "{expected_prefix}/checkpointer.py:obj"}}'"""
+            in docker
+        )
+        expected_context_key = "shared" if shared_is_real_pkg else "outer-shared"
+        assert additional_contexts == {expected_context_key: str(shared_dir)}
+
+
+def test_config_to_docker_python_parent_callback_not_in_dependencies():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        root = pathlib.Path(tmpdir).resolve()
+        agent_dir = root / "apps" / "agent"
+        agent_dir.mkdir(parents=True)
+        (agent_dir / "graph.py").write_text("graph = None\n")
+        config_path = agent_dir / "langgraph.json"
+
+        shared_dir = root / "libs" / "shared"
+        shared_dir.mkdir(parents=True)
+        (shared_dir / "priority.py").write_text("priority = None\n")
+
+        with pytest.raises(
+            ValueError, match="Priority file .* not covered by dependencies"
+        ):
+            config_to_docker(
+                config_path,
+                validate_config(
+                    {
+                        "python_version": "3.11",
+                        "dependencies": ["."],
+                        "graphs": {"agent": "./graph.py:graph"},
+                        "priority": {"path": "../../libs/shared/priority.py:priority"},
+                    }
+                ),
+                base_image="langchain/langgraph-api",
+            )
+
+
+def test_config_to_docker_python_nested_dependency_prefers_most_specific():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        root = pathlib.Path(tmpdir).resolve()
+        (root / "graph.py").write_text("graph = None\n")
+        shared_dir = root / "shared"
+        shared_dir.mkdir()
+        (shared_dir / "pyproject.toml").write_text(
+            '[project]\nname = "shared"\nversion = "0.1.0"\n'
+        )
+        (shared_dir / "priority.py").write_text("priority = None\n")
+
+        docker, _ = config_to_docker(
+            root / "langgraph.json",
+            validate_config(
+                {
+                    "python_version": "3.11",
+                    "dependencies": [".", "./shared"],
+                    "graphs": {"agent": "./graph.py:graph"},
+                    "priority": {"path": "./shared/priority.py:priority"},
+                }
+            ),
+            base_image="langchain/langgraph-api",
+        )
+        assert (
+            """ENV LANGGRAPH_PRIORITY='{"path": "/deps/shared/priority.py:priority"}'"""
+            in docker
+        )
+
+
 def test_config_to_docker_nodejs_internal_docker_tag():
     graphs = {"agent": "./graphs/agent.js:graph"}
     actual_docker_stdin, additional_contexts = config_to_docker(

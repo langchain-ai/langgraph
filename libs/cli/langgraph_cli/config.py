@@ -983,27 +983,13 @@ def _update_graph_paths(
             elif not resolved.is_file():
                 raise IsADirectoryError(f"Local module must be a file: {resolved}")
             else:
-                for path in local_deps.real_pkgs:
-                    if resolved.is_relative_to(path):
-                        container_path = (
-                            pathlib.Path("/deps")
-                            / path.name
-                            / resolved.relative_to(path)
-                        )
-                        module_str = container_path.as_posix()
-                        break
-                else:
-                    for faux_pkg, (_, destpath) in local_deps.faux_pkgs.items():
-                        if resolved.is_relative_to(faux_pkg):
-                            container_subpath = resolved.relative_to(faux_pkg)
-                            # Construct the final path, ensuring POSIX style
-                            module_str = f"{destpath}/{container_subpath.as_posix()}"
-                            break
-                    else:
-                        raise ValueError(
-                            f"Module '{import_str}' not found in 'dependencies' list. "
-                            "Add its containing package to 'dependencies' list."
-                        )
+                container_str = _resolve_container_path(resolved, local_deps)
+                if container_str is None:
+                    raise ValueError(
+                        f"Module '{import_str}' not found in 'dependencies' list. "
+                        "Add its containing package to 'dependencies' list."
+                    )
+                module_str = container_str
             # update the config
             if isinstance(data, dict):
                 config["graphs"][graph_id]["path"] = f"{module_str}:{attr_str}"
@@ -1011,44 +997,67 @@ def _update_graph_paths(
                 config["graphs"][graph_id] = f"{module_str}:{attr_str}"
 
 
-def _update_auth_path(
-    config_path: pathlib.Path, config: Config, local_deps: LocalDeps
+def _resolve_container_path(
+    resolved: pathlib.Path, local_deps: LocalDeps
+) -> str | None:
+    """Return the in-container POSIX path for a resolved host file, if covered."""
+    best_match: tuple[int, str] | None = None
+    for real_path, (_, container_name) in local_deps.real_pkgs.items():
+        if resolved.is_relative_to(real_path):
+            depth = len(real_path.parts)
+            if best_match is None or depth > best_match[0]:
+                rel = resolved.relative_to(real_path).as_posix()
+                best_match = (depth, f"/deps/{container_name}/{rel}")
+    for faux_path, (_, destpath) in local_deps.faux_pkgs.items():
+        if resolved.is_relative_to(faux_path):
+            depth = len(faux_path.parts)
+            if best_match is None or depth > best_match[0]:
+                rel = resolved.relative_to(faux_path).as_posix()
+                best_match = (depth, f"{destpath}/{rel}")
+    return best_match[1] if best_match is not None else None
+
+
+def _update_component_path(
+    config_path: pathlib.Path,
+    config: Config,
+    local_deps: LocalDeps,
+    *,
+    section: str,
+    label: str,
 ) -> None:
-    """Update auth.path to use Docker container paths."""
-    auth_conf = config.get("auth")
-    if not auth_conf or not (path_str := auth_conf.get("path")):
+    """Update `<section>.path` to use Docker container paths."""
+    section_conf = config.get(section)
+    if not section_conf or not isinstance(section_conf, dict):
+        return
+    if not (path_str := section_conf.get("path")):
         return
 
     module_str, sep, attr_str = path_str.partition(":")
     if not sep or not module_str.startswith("."):
         return  # Already validated or absolute path
 
-    resolved = config_path.parent / module_str
+    resolved = (config_path.parent / module_str).resolve()
     if not resolved.exists():
-        raise FileNotFoundError(f"Auth file not found: {resolved} (from {path_str})")
+        raise FileNotFoundError(f"{label} file not found: {resolved} (from {path_str})")
     if not resolved.is_file():
-        raise IsADirectoryError(f"Auth path must be a file: {resolved}")
+        raise IsADirectoryError(f"{label} path must be a file: {resolved}")
 
-    # Check faux packages first (higher priority)
-    for faux_path, (_, destpath) in local_deps.faux_pkgs.items():
-        if resolved.is_relative_to(faux_path):
-            new_path = f"{destpath}/{resolved.relative_to(faux_path)}:{attr_str}"
-            auth_conf["path"] = new_path
-            return
+    container_path = _resolve_container_path(resolved, local_deps)
+    if container_path is None:
+        raise ValueError(
+            f"{label} file '{resolved}' not covered by dependencies.\n"
+            "Add its parent directory to the 'dependencies' array in your config.\n"
+            f"Current dependencies: {config['dependencies']}"
+        )
+    section_conf["path"] = f"{container_path}:{attr_str}"
 
-    # Check real packages
-    for real_path in local_deps.real_pkgs:
-        if resolved.is_relative_to(real_path):
-            new_path = (
-                f"/deps/{real_path.name}/{resolved.relative_to(real_path)}:{attr_str}"
-            )
-            auth_conf["path"] = new_path
-            return
 
-    raise ValueError(
-        f"Auth file '{resolved}' not covered by dependencies.\n"
-        "Add its parent directory to the 'dependencies' array in your config.\n"
-        f"Current dependencies: {config['dependencies']}"
+def _update_auth_path(
+    config_path: pathlib.Path, config: Config, local_deps: LocalDeps
+) -> None:
+    """Update auth.path to use Docker container paths."""
+    _update_component_path(
+        config_path, config, local_deps, section="auth", label="Auth"
     )
 
 
@@ -1056,42 +1065,8 @@ def _update_encryption_path(
     config_path: pathlib.Path, config: Config, local_deps: LocalDeps
 ) -> None:
     """Update encryption.path to use Docker container paths."""
-    encryption_conf = config.get("encryption")
-    if not encryption_conf or not (path_str := encryption_conf.get("path")):
-        return
-
-    module_str, sep, attr_str = path_str.partition(":")
-    if not sep or not module_str.startswith("."):
-        return  # Already validated or absolute path
-
-    resolved = config_path.parent / module_str
-    if not resolved.exists():
-        raise FileNotFoundError(
-            f"Encryption file not found: {resolved} (from {path_str})"
-        )
-    if not resolved.is_file():
-        raise IsADirectoryError(f"Encryption path must be a file: {resolved}")
-
-    # Check faux packages first (higher priority)
-    for faux_path, (_, destpath) in local_deps.faux_pkgs.items():
-        if resolved.is_relative_to(faux_path):
-            new_path = f"{destpath}/{resolved.relative_to(faux_path)}:{attr_str}"
-            encryption_conf["path"] = new_path
-            return
-
-    # Check real packages
-    for real_path in local_deps.real_pkgs:
-        if resolved.is_relative_to(real_path):
-            new_path = (
-                f"/deps/{real_path.name}/{resolved.relative_to(real_path)}:{attr_str}"
-            )
-            encryption_conf["path"] = new_path
-            return
-
-    raise ValueError(
-        f"Encryption file '{resolved}' not covered by dependencies.\n"
-        "Add its parent directory to the 'dependencies' array in your config.\n"
-        f"Current dependencies: {config['dependencies']}"
+    _update_component_path(
+        config_path, config, local_deps, section="encryption", label="Encryption"
     )
 
 
@@ -1099,42 +1074,8 @@ def _update_priority_path(
     config_path: pathlib.Path, config: Config, local_deps: LocalDeps
 ) -> None:
     """Update priority.path to use Docker container paths."""
-    priority_conf = config.get("priority")
-    if not priority_conf or not (path_str := priority_conf.get("path")):
-        return
-
-    module_str, sep, attr_str = path_str.partition(":")
-    if not sep or not module_str.startswith("."):
-        return  # Already validated or absolute path
-
-    resolved = config_path.parent / module_str
-    if not resolved.exists():
-        raise FileNotFoundError(
-            f"Priority file not found: {resolved} (from {path_str})"
-        )
-    if not resolved.is_file():
-        raise IsADirectoryError(f"Priority path must be a file: {resolved}")
-
-    # Check faux packages first (they take precedence)
-    for faux_path, (_, destpath) in local_deps.faux_pkgs.items():
-        if resolved.is_relative_to(faux_path):
-            new_path = f"{destpath}/{resolved.relative_to(faux_path)}:{attr_str}"
-            priority_conf["path"] = new_path
-            return
-
-    # Check real packages
-    for real_path in local_deps.real_pkgs:
-        if resolved.is_relative_to(real_path):
-            new_path = (
-                f"/deps/{real_path.name}/{resolved.relative_to(real_path)}:{attr_str}"
-            )
-            priority_conf["path"] = new_path
-            return
-
-    raise ValueError(
-        f"Priority file '{resolved}' not covered by dependencies.\n"
-        "Add its parent directory to the 'dependencies' array in your config.\n"
-        f"Current dependencies: {config['dependencies']}"
+    _update_component_path(
+        config_path, config, local_deps, section="priority", label="Priority"
     )
 
 
@@ -1142,44 +1083,8 @@ def _update_checkpointer_path(
     config_path: pathlib.Path, config: Config, local_deps: LocalDeps
 ) -> None:
     """Update checkpointer.path to use Docker container paths."""
-    checkpointer_conf = config.get("checkpointer")
-    if not checkpointer_conf or not isinstance(checkpointer_conf, dict):
-        return
-    if not (path_str := checkpointer_conf.get("path")):
-        return
-
-    module_str, sep, attr_str = path_str.partition(":")
-    if not sep or not module_str.startswith("."):
-        return  # Already validated or absolute path
-
-    resolved = config_path.parent / module_str
-    if not resolved.exists():
-        raise FileNotFoundError(
-            f"Checkpointer file not found: {resolved} (from {path_str})"
-        )
-    if not resolved.is_file():
-        raise IsADirectoryError(f"Checkpointer path must be a file: {resolved}")
-
-    # Check faux packages first (higher priority)
-    for faux_path, (_, destpath) in local_deps.faux_pkgs.items():
-        if resolved.is_relative_to(faux_path):
-            new_path = f"{destpath}/{resolved.relative_to(faux_path)}:{attr_str}"
-            checkpointer_conf["path"] = new_path
-            return
-
-    # Check real packages
-    for real_path in local_deps.real_pkgs:
-        if resolved.is_relative_to(real_path):
-            new_path = (
-                f"/deps/{real_path.name}/{resolved.relative_to(real_path)}:{attr_str}"
-            )
-            checkpointer_conf["path"] = new_path
-            return
-
-    raise ValueError(
-        f"Checkpointer file '{resolved}' not covered by dependencies.\n"
-        "Add its parent directory to the 'dependencies' array in your config.\n"
-        f"Current dependencies: {config['dependencies']}"
+    _update_component_path(
+        config_path, config, local_deps, section="checkpointer", label="Checkpointer"
     )
 
 
@@ -1213,25 +1118,13 @@ def _update_http_app_path(
         elif not resolved.is_file():
             raise IsADirectoryError(f"HTTP app module must be a file: {resolved}")
         else:
-            for path in local_deps.real_pkgs:
-                if resolved.is_relative_to(path):
-                    container_path = (
-                        pathlib.Path("/deps") / path.name / resolved.relative_to(path)
-                    )
-                    module_str = container_path.as_posix()
-                    break
-            else:
-                for faux_pkg, (_, destpath) in local_deps.faux_pkgs.items():
-                    if resolved.is_relative_to(faux_pkg):
-                        container_subpath = resolved.relative_to(faux_pkg)
-                        # Construct the final path, ensuring POSIX style
-                        module_str = f"{destpath}/{container_subpath.as_posix()}"
-                        break
-                else:
-                    raise ValueError(
-                        f"HTTP app module '{app_str}' not found in 'dependencies' list. "
-                        "Add its containing package to 'dependencies' list."
-                    )
+            container_str = _resolve_container_path(resolved, local_deps)
+            if container_str is None:
+                raise ValueError(
+                    f"HTTP app module '{app_str}' not found in 'dependencies' list. "
+                    "Add its containing package to 'dependencies' list."
+                )
+            module_str = container_str
         # update the config
         http_config["app"] = f"{module_str}:{attr_str}"
 
