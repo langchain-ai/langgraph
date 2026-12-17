@@ -55,9 +55,79 @@ logger = logging.getLogger(__name__)
 # Dedup is best-effort: racing threads may each emit once for the same key,
 # and warnings are silently dropped once _MAX_WARNED_TYPES is reached.
 _MAX_WARNED_TYPES = 1000
+_MAX_SUBCLASS_CACHE_SIZE = 1024
 _warned_unregistered_types: set[tuple[str, str]] = set()
 _warned_blocked_types: set[tuple[str, str]] = set()
 _warned_unreconstructable_types: set[tuple[str, str]] = set()
+
+_DISALLOWED_SUBCLASS_BASE_MODULES: frozenset[str] = frozenset(
+    {
+        "builtins",
+        "typing",
+        "typing_extensions",
+        "collections.abc",
+        "abc",
+        "enum",
+    }
+)
+
+_DISALLOWED_SUBCLASS_BASES: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("pydantic", "BaseModel"),
+        ("pydantic.main", "BaseModel"),
+        ("pydantic", "RootModel"),
+        ("pydantic.root_model", "RootModel"),
+        ("pydantic.generics", "GenericModel"),
+        ("pydantic.v1", "BaseModel"),
+        ("pydantic.v1.main", "BaseModel"),
+        ("pydantic.v1.generics", "GenericModel"),
+    }
+)
+
+
+def _resolve_loaded_class(module: str, name: str) -> type | None:
+    """Resolve a class from an already-loaded module without importing anything."""
+    mod = sys.modules.get(module)
+    if mod is None or not hasattr(mod, "__dict__"):
+        return None
+    # Use vars(mod).get() instead of getattr() to avoid PEP 562 lazy imports.
+    cls = vars(mod).get(name)
+    return cls if isinstance(cls, type) else None
+
+
+def _is_disallowed_subclass_base(cls: type) -> bool:
+    """Return True if cls is a framework/stdlib root that must not act as a base."""
+    key = (cls.__module__, cls.__name__)
+    return (
+        cls.__module__ in _DISALLOWED_SUBCLASS_BASE_MODULES
+        or key in _DISALLOWED_SUBCLASS_BASES
+        or key in _lg_msgpack.SAFE_MSGPACK_TYPES
+    )
+
+
+def _is_allowed_subclass(
+    module: str,
+    name: str,
+    candidate_bases: tuple[tuple[str, str], ...],
+    cache: set[tuple[str, str]],
+) -> bool:
+    """Return True if (module, name) is a loaded nominal subclass of an allowed base."""
+    key = (module, name)
+    if key in cache:
+        return True
+    cls = _resolve_loaded_class(module, name)
+    if cls is None:
+        return False
+    mro = cls.__mro__
+    for base_mod, base_name in candidate_bases:
+        base_cls = _resolve_loaded_class(base_mod, base_name)
+        if base_cls is None or _is_disallowed_subclass_base(base_cls):
+            continue
+        if base_cls in mro:
+            if len(cache) < _MAX_SUBCLASS_CACHE_SIZE:
+                cache.add(key)
+            return True
+    return False
 
 
 def _is_safe_json_type(id_list: list[str]) -> bool:
@@ -126,6 +196,7 @@ class JsonPlusSerializer(SerializerProtocol):
         allowed_msgpack_modules: (
             AllowedMsgpackModules | Literal[True] | None
         ) = _lg_msgpack._SENTINEL,
+        msgpack_allow_subclasses: bool = True,
         __unpack_ext_hook__: Callable[[int, bytes], Any] | None = None,
     ) -> None:
         if allowed_msgpack_modules is _lg_msgpack._SENTINEL:
@@ -141,12 +212,16 @@ class JsonPlusSerializer(SerializerProtocol):
             _normalize_allowlist(allowed_json_modules)
         )
         self._allowed_msgpack_modules = _normalize_allowlist(allowed_msgpack_modules)
+        self._msgpack_allow_subclasses = msgpack_allow_subclasses
 
         self._custom_unpack_ext_hook = __unpack_ext_hook__ is not None
         self._unpack_ext_hook = (
             __unpack_ext_hook__
             if __unpack_ext_hook__ is not None
-            else _create_msgpack_ext_hook(self._allowed_msgpack_modules)
+            else _create_msgpack_ext_hook(
+                self._allowed_msgpack_modules,
+                allow_subclasses=self._msgpack_allow_subclasses,
+            )
         )
 
     def with_msgpack_allowlist(
@@ -177,7 +252,8 @@ class JsonPlusSerializer(SerializerProtocol):
         clone._allowed_msgpack_modules = _normalize_allowlist(allowed_msgpack_modules)
         if not clone._custom_unpack_ext_hook:
             clone._unpack_ext_hook = _create_msgpack_ext_hook(
-                clone._allowed_msgpack_modules
+                clone._allowed_msgpack_modules,
+                allow_subclasses=clone._msgpack_allow_subclasses,
             )
         return clone
 
@@ -605,16 +681,31 @@ def _send_from_args(args: Sequence[Any]) -> Any:
 
 def _create_msgpack_ext_hook(
     allowed_modules: set[tuple[str, ...]] | Literal[True] | None,
+    *,
+    allow_subclasses: bool = True,
 ) -> Callable[[int, bytes], Any]:
     """Create msgpack ext hook with allowlist.
 
     Args:
         allowed_modules: Set of (module, name) tuples that are allowed to be
         deserialized, or True to allow all with warnings for unregistered types, or None to only allow safe types.
+        allow_subclasses: Whether loaded nominal subclasses of user-allowlisted
+        types are also permitted when strict mode is active.
 
     Returns:
         An ext_hook function for use with ormsgpack.unpackb.
     """
+    candidate_base_entries: tuple[tuple[str, str], ...] = ()
+    if allow_subclasses and allowed_modules is not None and allowed_modules is not True:
+        candidate_base_entries = tuple(
+            (entry[0], entry[1])
+            for entry in allowed_modules
+            if len(entry) == 2
+            and entry not in _lg_msgpack.SAFE_MSGPACK_TYPES
+            and entry not in _DISALLOWED_SUBCLASS_BASES
+            and entry[0] not in _DISALLOWED_SUBCLASS_BASE_MODULES
+        )
+    allowed_subclass_cache: set[tuple[str, str]] = set()
 
     def _check_allowed(module: str, name: str) -> bool:
         """Check if type is allowed. Returns True if allowed, False if blocked."""
@@ -647,6 +738,10 @@ def _create_msgpack_ext_hook(
             return True
         if allowed_modules is not None:
             if key in allowed_modules:
+                return True
+            if candidate_base_entries and _is_allowed_subclass(
+                module, name, candidate_base_entries, allowed_subclass_cache
+            ):
                 return True
         # strict mode blocks unregistered types
         emit_serde_event(

@@ -442,3 +442,38 @@ def test_with_allowlist_uses_copy_protocol() -> None:
     assert updated is not saver
     assert updated.copy_was_used is True
     assert saver.copy_was_used is False
+
+
+class _BasePet(BaseModel):
+    name: str
+
+
+class _SubDog(_BasePet):
+    good_boy: bool = True
+
+
+def test_encrypted_serializer_preserves_subclass_allowlist() -> None:
+    inner = JsonPlusSerializer(allowed_msgpack_modules=None)
+    encrypted = EncryptedSerializer.from_pycryptodome_aes(
+        serde=inner, key=b"1234567890123456"
+    )
+    updated = _with_msgpack_allowlist(encrypted, [_BasePet])
+
+    dog = _SubDog(name="rex", good_boy=True)
+    dumped = updated.dumps_typed(dog)
+    result = updated.loads_typed(dumped)
+
+    assert isinstance(result, _SubDog)
+    assert result == dog
+
+    disabled_inner = JsonPlusSerializer(
+        allowed_msgpack_modules=None, msgpack_allow_subclasses=False
+    )
+    disabled_encrypted = EncryptedSerializer.from_pycryptodome_aes(
+        serde=disabled_inner, key=b"1234567890123456"
+    )
+    disabled_updated = _with_msgpack_allowlist(disabled_encrypted, [_BasePet])
+    assert disabled_updated.loads_typed(disabled_updated.dumps_typed(dog)) == {
+        "name": "rex",
+        "good_boy": True,
+    }

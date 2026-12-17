@@ -1,4 +1,5 @@
 import dataclasses
+import importlib
 import json
 import logging
 import os
@@ -14,6 +15,7 @@ from datetime import UTC, date, datetime, time, timezone
 from decimal import Decimal
 from enum import Enum
 from ipaddress import IPv4Address
+from typing import Protocol
 from zoneinfo import ZoneInfo
 
 import dataclasses_json
@@ -1411,3 +1413,167 @@ def test_msgpack_failed_reconstruction_returns_payload(
     )
 
     assert serde.loads_typed(("msgpack", payload)) == expected
+
+
+class _AnimalBase(BaseModel):
+    name: str
+
+
+class _DogSub(_AnimalBase):
+    good_boy: bool = True
+
+
+class _UnrelatedModel(BaseModel):
+    label: str
+
+
+@dataclasses.dataclass
+class _BaseDataclass:
+    x: int
+
+
+@dataclasses.dataclass
+class _SubDataclass(_BaseDataclass):
+    y: str
+
+
+def test_msgpack_allowlist_permits_pydantic_subclass(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    serde = JsonPlusSerializer(allowed_msgpack_modules=[_AnimalBase])
+    dog = _DogSub(name="rex", good_boy=True)
+
+    caplog.clear()
+    result = serde.loads_typed(serde.dumps_typed(dog))
+
+    assert "blocked" not in caplog.text.lower()
+    assert isinstance(result, _DogSub)
+    assert result == dog
+
+
+def test_msgpack_allowlist_permits_dataclass_subclass() -> None:
+    serde = JsonPlusSerializer(allowed_msgpack_modules=[_BaseDataclass])
+    item = _SubDataclass(x=1, y="ok")
+
+    result = serde.loads_typed(serde.dumps_typed(item))
+
+    assert isinstance(result, _SubDataclass)
+    assert result == item
+
+
+def test_msgpack_allowlist_blocks_unrelated_class(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    serde = JsonPlusSerializer(allowed_msgpack_modules=[_AnimalBase])
+    unrelated = _UnrelatedModel(label="nope")
+
+    caplog.set_level(logging.WARNING, logger="langgraph.checkpoint.serde.jsonplus")
+    result = serde.loads_typed(serde.dumps_typed(unrelated))
+
+    assert "blocked" in caplog.text.lower()
+    assert result == {"label": "nope"}
+
+
+def test_msgpack_allowlist_does_not_import_unloaded_subclass_module(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mod_name = "unloaded_subclass_mod_for_test"
+    mod = types.ModuleType(mod_name)
+
+    class LazyDog(_AnimalBase):
+        breed: str = "mutt"
+
+    LazyDog.__module__ = mod_name
+    mod.LazyDog = LazyDog  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, mod_name, mod)
+
+    serde = JsonPlusSerializer(allowed_msgpack_modules=[_AnimalBase])
+    dumped = serde.dumps_typed(LazyDog(name="ghost", breed="husky"))
+
+    monkeypatch.delitem(sys.modules, mod_name)
+
+    def fail_import(name: str, *args: object, **kwargs: object) -> object:
+        if name == mod_name:
+            raise AssertionError("import_module must not be called for unloaded module")
+        return original_import(name, *args, **kwargs)
+
+    original_import = importlib.import_module
+    monkeypatch.setattr(importlib, "import_module", fail_import)
+
+    result = serde.loads_typed(dumped)
+    assert result == {"name": "ghost", "breed": "husky"}
+    assert mod_name not in sys.modules
+
+
+def test_msgpack_allowlist_never_treats_framework_or_safe_types_as_bases(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    alias_mod = types.ModuleType("alias_framework_mod")
+    alias_mod.BaseModelAlias = BaseModel  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "alias_framework_mod", alias_mod)
+
+    serde = JsonPlusSerializer(
+        allowed_msgpack_modules=[
+            ("pydantic", "BaseModel"),
+            ("pydantic.main", "BaseModel"),
+            ("builtins", "object"),
+            ("enum", "Enum"),
+            ("alias_framework_mod", "BaseModelAlias"),
+            ("langchain_core.messages.ai", "AIMessage"),
+        ]
+    )
+    dog = _DogSub(name="rex", good_boy=False)
+    result = serde.loads_typed(serde.dumps_typed(dog))
+    assert result == {"name": "rex", "good_boy": False}
+
+
+def test_msgpack_allowlist_ignores_protocol_base_without_typeerror(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proto_mod = types.ModuleType("proto_test_mod")
+
+    class MyProto(Protocol):
+        name: str
+
+    MyProto.__module__ = "proto_test_mod"
+    proto_mod.MyProto = MyProto  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "proto_test_mod", proto_mod)
+
+    serde = JsonPlusSerializer(allowed_msgpack_modules=[("proto_test_mod", "MyProto")])
+    unrelated = _UnrelatedModel(label="x")
+    assert serde.loads_typed(serde.dumps_typed(unrelated)) == {"label": "x"}
+
+
+def test_msgpack_allowlist_subclasses_disabled_when_flag_false() -> None:
+    serde = JsonPlusSerializer(
+        allowed_msgpack_modules=[_AnimalBase],
+        msgpack_allow_subclasses=False,
+    )
+    dog = _DogSub(name="rex", good_boy=True)
+    result = serde.loads_typed(serde.dumps_typed(dog))
+    assert result == {"name": "rex", "good_boy": True}
+
+
+def test_with_msgpack_allowlist_preserves_allow_subclasses_flag() -> None:
+    serde_enabled = JsonPlusSerializer(
+        allowed_msgpack_modules=None, msgpack_allow_subclasses=True
+    ).with_msgpack_allowlist([_AnimalBase])
+    serde_disabled = JsonPlusSerializer(
+        allowed_msgpack_modules=None, msgpack_allow_subclasses=False
+    ).with_msgpack_allowlist([_AnimalBase])
+
+    dog = _DogSub(name="rex", good_boy=True)
+    dumped = serde_enabled.dumps_typed(dog)
+
+    assert isinstance(serde_enabled.loads_typed(dumped), _DogSub)
+    assert serde_disabled.loads_typed(dumped) == {"name": "rex", "good_boy": True}
+
+
+def test_msgpack_permissive_mode_unaffected_by_allow_subclasses_flag() -> None:
+    serde = JsonPlusSerializer(
+        allowed_msgpack_modules=True, msgpack_allow_subclasses=False
+    )
+    dog = _DogSub(name="rex", good_boy=True)
+    result = serde.loads_typed(serde.dumps_typed(dog))
+    assert isinstance(result, _DogSub)
+    assert result == dog

@@ -16,13 +16,17 @@ from typing import (
 )
 
 import pytest
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from pydantic import BaseModel
 from typing_extensions import TypedDict
 
+from langgraph._internal import _serde
 from langgraph._internal._serde import (
     collect_allowlist_from_schemas,
     curated_core_allowlist,
 )
+from langgraph.graph import END, START, StateGraph
 
 
 class Color(Enum):
@@ -167,3 +171,86 @@ def test_collect_allowlist_typing_union_optional() -> None:
     allowlist = collect_allowlist_from_schemas(schemas=[typing_optional, typing_union])
     assert (InnerDataclass.__module__, InnerDataclass.__name__) in allowlist
     assert (InnerModel.__module__, InnerModel.__name__) in allowlist
+
+
+class _Animal(BaseModel):
+    name: str
+
+
+class _Dog(_Animal):
+    good_boy: bool = True
+
+
+class _TypedDictPetState(TypedDict):
+    pet: _Animal
+
+
+class _PydanticPetState(BaseModel):
+    pet: _Animal
+
+
+@pytest.mark.parametrize("schema", [_TypedDictPetState, _PydanticPetState])
+def test_strict_msgpack_resume_preserves_state_subclass(
+    schema: type[Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_serde, "STRICT_MSGPACK_ENABLED", True)
+    observed: list[Any] = []
+
+    def make(_state: Any) -> dict[str, Any]:
+        return {"pet": _Dog(name="rex", good_boy=True)}
+
+    def use(state: Any) -> dict[str, Any]:
+        pet = state.pet if isinstance(state, BaseModel) else state["pet"]
+        observed.append(pet)
+        return {}
+
+    builder = StateGraph(schema)
+    builder.add_node("make", make)
+    builder.add_node("use", use)
+    builder.add_edge(START, "make")
+    builder.add_edge("make", "use")
+    builder.add_edge("use", END)
+
+    saver = InMemorySaver(serde=JsonPlusSerializer(allowed_msgpack_modules=None))
+    app = builder.compile(checkpointer=saver, interrupt_before=["use"])
+    cfg = {"configurable": {"thread_id": f"t-{schema.__name__}"}}
+
+    app.invoke({"pet": _Animal(name="x")}, cfg)
+    app.invoke(None, cfg)
+
+    assert len(observed) == 1
+    assert isinstance(observed[0], _Dog)
+    assert observed[0].good_boy is True
+
+
+@pytest.mark.anyio
+async def test_strict_msgpack_aresume_preserves_state_subclass(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(_serde, "STRICT_MSGPACK_ENABLED", True)
+    observed: list[Any] = []
+
+    def make(_state: Any) -> dict[str, Any]:
+        return {"pet": _Dog(name="rex", good_boy=True)}
+
+    def use(state: Any) -> dict[str, Any]:
+        observed.append(state["pet"])
+        return {}
+
+    builder = StateGraph(_TypedDictPetState)
+    builder.add_node("make", make)
+    builder.add_node("use", use)
+    builder.add_edge(START, "make")
+    builder.add_edge("make", "use")
+    builder.add_edge("use", END)
+
+    saver = InMemorySaver(serde=JsonPlusSerializer(allowed_msgpack_modules=None))
+    app = builder.compile(checkpointer=saver, interrupt_before=["use"])
+    cfg = {"configurable": {"thread_id": "t-async"}}
+
+    await app.ainvoke({"pet": _Animal(name="x")}, cfg)
+    await app.ainvoke(None, cfg)
+
+    assert len(observed) == 1
+    assert isinstance(observed[0], _Dog)
+    assert observed[0].good_boy is True
