@@ -1243,3 +1243,21 @@ def test_non_ascii(fake_embeddings: CharacterEmbeddings) -> None:
     assert result3[0].key == "3"
     assert result4[0].key == "4"
     assert result5[0].key == "5"
+
+
+def test_search_skips_embedding_without_candidates() -> None:
+    class CountingEmbeddings(CharacterEmbeddings):
+        def __init__(self) -> None:
+            super().__init__(dims=1)
+            self.query_calls = 0
+
+        def embed_query(self, text: str) -> list[float]:
+            self.query_calls += 1
+            return [1.0]
+
+    embeddings = CountingEmbeddings()
+    store = InMemoryStore(index={"dims": 1, "embed": embeddings})
+    assert store.search(("places",), query="coffee") == []
+    store.put(("places",), "cafe", {"name": "coffee"})
+    assert store.search(("places",), query="tea", filter={"name": "tea"}) == []
+    assert embeddings.query_calls == 0
