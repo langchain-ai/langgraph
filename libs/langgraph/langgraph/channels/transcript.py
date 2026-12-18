@@ -190,6 +190,10 @@ class TranscriptChannel(BaseChannel[list, Any, Any]):
         if self._plain:
             self._value = new
             return True
+        if not new and self._transcript_id is None:
+            # Still empty with nothing stored: no version, so a load has no
+            # history to replay.
+            return False
         if not isinstance(new, list):
             raise InvalidUpdateError(
                 f"Channel '{self.key}' needs a list of messages, got "

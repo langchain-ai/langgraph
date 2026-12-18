@@ -51,6 +51,8 @@ else:
     try:
         from langgraph.checkpoint.base import TranscriptConflictError
         from langgraph.checkpoint.serde.types import _TranscriptRef, _TranscriptWrite
+
+        from langgraph.channels.transcript import TranscriptChannel
     except ImportError:
         # The `langgraph-checkpoint>=4.3.0` floor predates transcript storage.
         # No checkpoint such a release stores holds a transcript, and no saver
@@ -60,6 +62,8 @@ else:
         class _TranscriptRef: ...
 
         class _TranscriptWrite: ...
+
+        class TranscriptChannel: ...
 
 
 LATEST_VERSION = 4
@@ -443,21 +447,25 @@ def _delta_channels_to_replay(
     one; a walk for it would find no snapshot to stop at and read every
     ancestor, every time the thread is loaded.
 
-    A `BinaryOperatorAggregate` stores its value at every version, so one with
-    nothing stored was written as a `DeltaChannel` before its annotation
-    changed, and is rebuilt the same way.
+    A `BinaryOperatorAggregate` stores its value at every version, and a
+    `TranscriptChannel` a pointer, so one with nothing stored was written as a
+    `DeltaChannel` before its annotation changed, and is rebuilt the same way.
     """
     return [
         k
         for k, spec in specs.items()
-        if isinstance(spec, (DeltaChannel, BinaryOperatorAggregate))
+        if isinstance(spec, (DeltaChannel, BinaryOperatorAggregate, TranscriptChannel))
         and k in checkpoint["channel_versions"]
         and checkpoint["channel_values"].get(k, MISSING) is MISSING
     ]
 
 
 def _replay(spec: BaseChannel, history: DeltaChannelHistory) -> BaseChannel:
-    ch = spec.from_checkpoint(history.get("seed", MISSING))
+    seed = history.get("seed", MISSING)
+    if isinstance(spec, TranscriptChannel) and seed is MISSING:
+        # A thread written as a `DeltaChannel` stays a plain list.
+        seed = []
+    ch = spec.from_checkpoint(seed)
     if isinstance(ch, DeltaChannel):
         ch.replay_writes(history["writes"])
     else:
@@ -478,6 +486,10 @@ def _require_saver_for_history(
             f"DeltaChannel {delta_channels} has history to replay but no "
             "checkpointer or config was passed to read it"
         )
+
+
+def _entry_values(transcript: _Transcript) -> list[Any]:
+    return [e.value for e in transcript.entries]
 
 
 def _transcript_refs(
@@ -649,23 +661,31 @@ def channels_from_checkpoint(
 
     delta_channels = _delta_channels_to_replay(channel_specs, checkpoint)
     _require_saver_for_history(delta_channels, saver, config)
-    histories: Mapping[str, DeltaChannelHistory] = {}
+    histories: dict[str, DeltaChannelHistory] = {}
     if delta_channels and saver is not None and config is not None:
-        histories = saver.get_delta_channel_history(
-            config=config, channels=delta_channels
+        histories = dict(
+            saver.get_delta_channel_history(config=config, channels=delta_channels)
         )
     transcripts: dict[str, _Transcript] = {}
     if saver is not None and config is not None:
         for k, ref in _transcript_refs(channel_specs, checkpoint).items():
             transcripts[k] = saver.get_transcript(config=config, ref=ref)
+        for k, history in histories.items():
+            # A thread whose channel was a `TranscriptChannel` before.
+            if isinstance(ref := history.get("seed"), _TranscriptRef):
+                transcript = saver.get_transcript(config=config, ref=ref)
+                histories[k] = {**history, "seed": _entry_values(transcript)}
 
     channels: dict[str, BaseChannel] = {}
     for k, spec in channel_specs.items():
         ch: BaseChannel
         if k in histories:
             ch = _replay(spec, histories[k])
-        elif k in transcripts:
+        elif k in transcripts and isinstance(spec, TranscriptChannel):
             ch = spec.from_checkpoint(transcripts[k])
+        elif k in transcripts:
+            # A channel that was a `TranscriptChannel` loads its messages.
+            ch = spec.from_checkpoint(_entry_values(transcripts[k]))
         else:
             ch = spec.from_checkpoint(checkpoint["channel_values"].get(k, MISSING))
         channels[k] = ch
@@ -690,23 +710,33 @@ async def achannels_from_checkpoint(
 
     delta_channels = _delta_channels_to_replay(channel_specs, checkpoint)
     _require_saver_for_history(delta_channels, saver, config)
-    histories: Mapping[str, DeltaChannelHistory] = {}
+    histories: dict[str, DeltaChannelHistory] = {}
     if delta_channels and saver is not None and config is not None:
-        histories = await saver.aget_delta_channel_history(
-            config=config, channels=delta_channels
+        histories = dict(
+            await saver.aget_delta_channel_history(
+                config=config, channels=delta_channels
+            )
         )
     transcripts: dict[str, _Transcript] = {}
     if saver is not None and config is not None:
         for k, ref in _transcript_refs(channel_specs, checkpoint).items():
             transcripts[k] = await saver.aget_transcript(config=config, ref=ref)
+        for k, history in histories.items():
+            # A thread whose channel was a `TranscriptChannel` before.
+            if isinstance(ref := history.get("seed"), _TranscriptRef):
+                transcript = await saver.aget_transcript(config=config, ref=ref)
+                histories[k] = {**history, "seed": _entry_values(transcript)}
 
     channels: dict[str, BaseChannel] = {}
     for k, spec in channel_specs.items():
         ch: BaseChannel
         if k in histories:
             ch = _replay(spec, histories[k])
-        elif k in transcripts:
+        elif k in transcripts and isinstance(spec, TranscriptChannel):
             ch = spec.from_checkpoint(transcripts[k])
+        elif k in transcripts:
+            # A channel that was a `TranscriptChannel` loads its messages.
+            ch = spec.from_checkpoint(_entry_values(transcripts[k]))
         else:
             ch = spec.from_checkpoint(checkpoint["channel_values"].get(k, MISSING))
         channels[k] = ch
