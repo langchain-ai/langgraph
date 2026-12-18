@@ -1839,6 +1839,20 @@ class TestDrainOnConsume:
         assert list(a) == [0, 1, 2]
         assert list(b) == [0, 1, 2]
 
+    def test_tee_propagates_errors_to_all_sync_branches(self) -> None:
+        log: StreamChannel[int] = StreamChannel()
+        log._bind(is_async=False)
+        a, b = log.tee(2)
+        log.push(1)
+        log.fail(ValueError("boom"))
+
+        for branch in (a, b):
+            items: list[int] = []
+            with pytest.raises(ValueError, match="boom"):
+                for item in branch:
+                    items.append(item)
+            assert items == [1]
+
     @pytest.mark.anyio
     async def test_atee_fans_out(self) -> None:
         log: StreamChannel[int] = StreamChannel()
