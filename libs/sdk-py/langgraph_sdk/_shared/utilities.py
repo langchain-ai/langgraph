@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import math
 import os
 import random
 import re
@@ -219,7 +220,10 @@ def _reconnect_delay(attempt: int, *, base: float, cap: float) -> float:
 
     Exponential backoff capped at `cap`, plus up to 25% jitter.
     """
-    delay = min(cap, base * (2**attempt))
+    try:
+        delay = min(cap, math.ldexp(base, attempt))
+    except OverflowError:
+        delay = cap
     return delay + random.uniform(0, delay * 0.25)
 
 
