@@ -182,6 +182,32 @@ def test_append_writes_only_the_tail() -> None:
     assert entries(second) == [(3, "h1", "h1")]
 
 
+def test_entries_carry_search_text() -> None:
+    messages = [
+        HumanMessage("find the invoice", id="h"),
+        AIMessage(
+            [{"type": "text", "text": "found it"}],
+            tool_calls=[{"name": "search", "args": {"q": "x"}, "id": "c1"}],
+            id="a",
+        ),
+        ToolMessage("raw rows", tool_call_id="c1", id="t"),
+    ]
+
+    def search_text(ch: TranscriptChannel) -> list[str | None]:
+        ch.update([messages])
+        return [e.search_text for e in ch.checkpoint().entries]
+
+    assert search_text(TranscriptChannel(list)) == [
+        "find the invoice",
+        "found it",
+        None,
+    ]
+    assert search_text(TranscriptChannel(list, search_text=None)) == [None] * 3
+    upper = TranscriptChannel(list, search_text=lambda m: m.id.upper())
+    assert search_text(upper.copy()) == ["H", "A", "T"]
+    assert search_text(upper.from_checkpoint(MISSING)) == ["H", "A", "T"]
+
+
 def test_resend_unchanged_makes_a_version_but_stores_nothing() -> None:
     thread = Thread()
     first = thread.step([[h("h0"), a("a0")]])

@@ -27,9 +27,15 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.serde.types import _TranscriptRef, _TranscriptWrite
 from typing_extensions import TypedDict
 
+from langgraph.channels.delta import DeltaChannel
 from langgraph.channels.transcript import TranscriptChannel
 from langgraph.graph import START, StateGraph
-from langgraph.graph.message import REMOVE_ALL_MESSAGES, add_messages, input_message_id
+from langgraph.graph.message import (
+    REMOVE_ALL_MESSAGES,
+    _messages_delta_reducer,
+    add_messages,
+    input_message_id,
+)
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import (
     Command,
@@ -1518,3 +1524,74 @@ async def test_async_an_update_saved_after_a_run_appended_keeps_both_as_with_add
 
     assert saver.conflicts == 1, "the update's save never conflicted"
     assert await ahistory(graph) == await ahistory(plain)
+
+
+class DeltaState(TypedDict):
+    messages: Annotated[list[AnyMessage], DeltaChannel(_messages_delta_reducer)]
+
+
+def echo(schema: type, saver: InMemorySaver) -> CompiledStateGraph:
+    def reply(state: dict) -> dict:
+        return {"messages": [AIMessage(f"echo {state['messages'][-1].content}")]}
+
+    return (
+        StateGraph(schema)
+        .add_node("reply", reply)
+        .add_edge(START, "reply")
+        .compile(checkpointer=saver)
+    )
+
+
+def contents(graph: CompiledStateGraph, config: RunnableConfig) -> list[str]:
+    return [m.content for m in graph.get_state(config).values["messages"]]
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        (DeltaState, State),
+        (PlainState, State),
+        (State, DeltaState),
+        (State, PlainState),
+    ],
+    ids=["delta-to-transcript", "plain-to-transcript", "to-delta", "to-plain"],
+)
+def test_a_thread_keeps_its_messages_when_the_channel_changes(
+    before: type, after: type
+) -> None:
+    saver = InMemorySaver()
+    config: RunnableConfig = {"configurable": {"thread_id": "t"}}
+    for content in ("one", "two"):
+        echo(before, saver).invoke({"messages": [("human", content)]}, config)
+
+    echo(after, saver).invoke({"messages": [("human", "three")]}, config)
+
+    assert contents(echo(after, saver), config) == [
+        "one",
+        "echo one",
+        "two",
+        "echo two",
+        "three",
+        "echo three",
+    ]
+    if after is State:
+        # The old messages stay where they are: the thread writes no transcript.
+        stored = saver.get_tuple(config).checkpoint["channel_values"]["messages"]
+        assert isinstance(stored, list)
+
+
+def test_a_new_thread_whose_first_write_is_empty_writes_a_transcript() -> None:
+    saver = InMemorySaver()
+    config: RunnableConfig = {"configurable": {"thread_id": "t"}}
+    graph = (
+        StateGraph(State)
+        .add_node("noop", lambda state: {"messages": []})
+        .add_edge(START, "noop")
+        .compile(checkpointer=saver)
+    )
+    graph.invoke({"messages": []}, config)
+
+    echo(State, saver).invoke({"messages": [("human", "hi")]}, config)
+
+    stored = saver.get_tuple(config).checkpoint["channel_values"]["messages"]
+    assert isinstance(stored, _TranscriptRef)
