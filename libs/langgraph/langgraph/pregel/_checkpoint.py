@@ -473,9 +473,6 @@ def _replay(spec: BaseChannel, history: DeltaChannelHistory) -> BaseChannel:
         # call would reject a second Overwrite and drop the writes after one.
         for _, _, value in history["writes"]:
             ch.update([value])
-    if isinstance(ch, TranscriptChannel) and not ch.get():
-        # Nothing to keep: a new thread's first write was empty.
-        return spec.from_checkpoint(MISSING)
     return ch
 
 

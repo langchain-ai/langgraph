@@ -1546,7 +1546,7 @@ def contents(graph: CompiledStateGraph, config: RunnableConfig) -> list[str]:
     return [m.content for m in graph.get_state(config).values["messages"]]
 
 
-@pytest.mark.parametrize(
+SWITCHES = pytest.mark.parametrize(
     ("before", "after"),
     [
         (DeltaState, State),
@@ -1561,6 +1561,9 @@ def contents(graph: CompiledStateGraph, config: RunnableConfig) -> list[str]:
         "transcript-to-plain",
     ],
 )
+
+
+@SWITCHES
 def test_a_thread_keeps_its_messages_when_the_channel_changes(
     before: type, after: type
 ) -> None:
@@ -1583,6 +1586,28 @@ def test_a_thread_keeps_its_messages_when_the_channel_changes(
         # The old messages stay where they are: the thread writes no transcript.
         stored = saver.get_tuple(config).checkpoint["channel_values"]["messages"]
         assert isinstance(stored, list)
+
+
+@SWITCHES
+async def test_async_a_thread_keeps_its_messages_when_the_channel_changes(
+    before: type, after: type
+) -> None:
+    saver = InMemorySaver()
+    config: RunnableConfig = {"configurable": {"thread_id": "t"}}
+    for content in ("one", "two"):
+        await echo(before, saver).ainvoke({"messages": [("human", content)]}, config)
+
+    await echo(after, saver).ainvoke({"messages": [("human", "three")]}, config)
+
+    state = await echo(after, saver).aget_state(config)
+    assert [m.content for m in state.values["messages"]] == [
+        "one",
+        "echo one",
+        "two",
+        "echo two",
+        "three",
+        "echo three",
+    ]
 
 
 def test_a_thread_whose_writes_are_all_empty_loads_without_its_history() -> None:
