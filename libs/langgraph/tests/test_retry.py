@@ -658,6 +658,44 @@ def _make_task(
     )
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize(
+    ("initial", "cap", "intervals"),
+    [
+        (0.5, 2.0, [0.5, 2.0, 2.0]),
+        (0.0, 2.0, [0.0, 0.0, 0.0]),
+        (1e-300, 1e110, [1e-300, 1e-100, 1e100]),
+    ],
+)
+async def test_retry_backoff_does_not_overflow(is_async, initial, cap, intervals):
+    def fail(_):
+        raise ValueError("node failed")
+
+    async def afail(_):
+        fail(None)
+
+    policy = RetryPolicy(
+        initial_interval=initial,
+        backoff_factor=1e200,
+        max_interval=cap,
+        max_attempts=4,
+        jitter=False,
+        retry_on=ValueError,
+    )
+    task = _make_task(RunnableCallable(fail, afail), retry_policy=(policy,))
+    sleep_target = "asyncio.sleep" if is_async else "time.sleep"
+    with patch(sleep_target) as sleep, pytest.raises(ValueError, match="node failed"):
+        if is_async:
+            await arun_with_retry(task, None)
+        else:
+            run_with_retry(task, None)
+
+    assert [call.args[0] for call in sleep.call_args_list] == pytest.approx(
+        intervals, rel=1e-12, abs=0.0
+    )
+
+
 def _idle_timeout(value: float | timedelta) -> TimeoutPolicy:
     return TimeoutPolicy(idle_timeout=value)
 
