@@ -1554,7 +1554,12 @@ def contents(graph: CompiledStateGraph, config: RunnableConfig) -> list[str]:
         (State, DeltaState),
         (State, PlainState),
     ],
-    ids=["delta-to-transcript", "plain-to-transcript", "to-delta", "to-plain"],
+    ids=[
+        "delta-to-transcript",
+        "plain-to-transcript",
+        "transcript-to-delta",
+        "transcript-to-plain",
+    ],
 )
 def test_a_thread_keeps_its_messages_when_the_channel_changes(
     before: type, after: type
@@ -1578,6 +1583,29 @@ def test_a_thread_keeps_its_messages_when_the_channel_changes(
         # The old messages stay where they are: the thread writes no transcript.
         stored = saver.get_tuple(config).checkpoint["channel_values"]["messages"]
         assert isinstance(stored, list)
+
+
+def test_a_thread_whose_writes_are_all_empty_loads_without_its_history() -> None:
+    walked: list[Sequence[str]] = []
+
+    class Saver(InMemorySaver):
+        def get_delta_channel_history(self, *, config, channels):
+            walked.append(channels)
+            return super().get_delta_channel_history(config=config, channels=channels)
+
+    saver = Saver()
+    config: RunnableConfig = {"configurable": {"thread_id": "t"}}
+    graph = (
+        StateGraph(State)
+        .add_node("noop", lambda state: {"messages": []})
+        .add_edge(START, "noop")
+        .compile(checkpointer=saver)
+    )
+    for _ in range(3):
+        graph.invoke({"messages": []}, config)
+    graph.get_state(config)
+
+    assert not any("messages" in channels for channels in walked)
 
 
 def test_a_new_thread_whose_first_write_is_empty_writes_a_transcript() -> None:
