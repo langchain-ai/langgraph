@@ -823,6 +823,34 @@ class DataclassState:
     items: Annotated[list[str], operator.add]
 
 
+class _PartialInput(TypedDict):
+    a: int
+
+
+class _PartialPydanticState(BaseModel):
+    a: int
+    b: str
+
+
+@dataclass
+class _PartialDataclassState:
+    a: int
+    b: str
+
+
+class _InnerDistinctState(BaseModel):
+    inner_val: str
+
+
+class _OuterDistinctState(BaseModel):
+    outer_val: str = ""
+    inner_val: str
+
+
+class _OuterDistinctInput(TypedDict):
+    inner_val: str
+
+
 class TestV2TypeSafeStreaming:
     """Test that v2 streaming coerces values to pydantic/dataclass instances
     and separates interrupts into a dedicated field."""
@@ -1106,6 +1134,136 @@ class TestV2TypeSafeStreaming:
         # which runs with default version="v1", so no coercion
         sub_values = [c for c in chunks if c["type"] == "values" and c["ns"] != ()]
         assert len(sub_values) >= 1
+
+    @pytest.mark.anyio
+    async def test_multistep_pydantic_state(self) -> None:
+        """v2 streaming coerces once all channels are populated across multiple steps."""
+
+        def first(state: _PartialInput) -> dict[str, Any]:
+            return {"a": state["a"] + 1}
+
+        def second(state: _PartialInput) -> dict[str, Any]:
+            return {"b": "done"}
+
+        builder: StateGraph = StateGraph(
+            _PartialPydanticState, input_schema=_PartialInput
+        )
+        builder.add_node("first", first)
+        builder.add_node("second", second)
+        builder.add_edge(START, "first")
+        builder.add_edge("first", "second")
+        builder.add_edge("second", END)
+        graph = builder.compile(checkpointer=InMemorySaver())
+
+        def make_config(suffix: str) -> Any:
+            return {"configurable": {"thread_id": f"test-v2-multistep-{suffix}"}}
+
+        result = graph.invoke({"a": 1}, make_config("invoke"), version="v2")
+        assert isinstance(result, GraphOutput)
+        assert isinstance(result.value, _PartialPydanticState)
+        assert result.value == _PartialPydanticState(a=2, b="done")
+
+        aresult = await graph.ainvoke({"a": 1}, make_config("ainvoke"), version="v2")
+        assert isinstance(aresult.value, _PartialPydanticState)
+        assert aresult.value == _PartialPydanticState(a=2, b="done")
+
+        chunks = list(
+            graph.stream(
+                {"a": 1}, make_config("stream"), stream_mode="values", version="v2"
+            )
+        )
+        assert [c["data"] for c in chunks] == [
+            {"a": 1},
+            {"a": 2},
+            _PartialPydanticState(a=2, b="done"),
+        ]
+
+        achunks = [
+            c
+            async for c in graph.astream(
+                {"a": 1}, make_config("astream"), stream_mode="values", version="v2"
+            )
+        ]
+        assert [c["data"] for c in achunks] == [c["data"] for c in chunks]
+
+        ckpt_chunks = list(
+            graph.stream(
+                {"a": 1}, make_config("ckpt"), stream_mode="checkpoints", version="v2"
+            )
+        )
+        assert isinstance(ckpt_chunks[-1]["data"]["values"], _PartialPydanticState)
+
+        debug_chunks = list(
+            graph.stream(
+                {"a": 1}, make_config("debug"), stream_mode="debug", version="v2"
+            )
+        )
+        ckpt_debug = [c for c in debug_chunks if c["data"].get("type") == "checkpoint"]
+        assert isinstance(
+            ckpt_debug[-1]["data"]["payload"]["values"], _PartialPydanticState
+        )
+
+    def test_multistep_dataclass_state(self) -> None:
+        """v2 values + multi-step dataclass state -> coerced on final step."""
+
+        def first(state: _PartialInput) -> dict[str, Any]:
+            return {"a": state["a"] + 1}
+
+        def second(state: _PartialInput) -> dict[str, Any]:
+            return {"b": "done"}
+
+        builder: StateGraph = StateGraph(
+            _PartialDataclassState, input_schema=_PartialInput
+        )
+        builder.add_node("first", first)
+        builder.add_node("second", second)
+        builder.add_edge(START, "first")
+        builder.add_edge("first", "second")
+        builder.add_edge("second", END)
+        graph = builder.compile()
+
+        chunks = list(graph.stream({"a": 1}, stream_mode="values", version="v2"))
+        assert [c["data"] for c in chunks] == [
+            {"a": 1},
+            {"a": 2},
+            _PartialDataclassState(a=2, b="done"),
+        ]
+
+    def test_values_subgraph_distinct_pydantic_fields(self) -> None:
+        """Subgraph values are not coerced with the parent graph's schema."""
+
+        def inner_node(state: _InnerDistinctState) -> dict[str, Any]:
+            return {"inner_val": state.inner_val + "_inner"}
+
+        def outer_node(state: _OuterDistinctInput) -> dict[str, Any]:
+            return {"outer_val": "out"}
+
+        inner_builder: StateGraph = StateGraph(_InnerDistinctState)
+        inner_builder.add_node("inner_node", inner_node)
+        inner_builder.add_edge(START, "inner_node")
+        inner_builder.add_edge("inner_node", END)
+        inner_graph = inner_builder.compile()
+
+        outer_builder: StateGraph = StateGraph(_OuterDistinctState)
+        outer_builder.add_node("outer_node", outer_node)
+        outer_builder.add_node("inner", inner_graph)
+        outer_builder.add_edge(START, "outer_node")
+        outer_builder.add_edge("outer_node", "inner")
+        outer_builder.add_edge("inner", END)
+        outer = outer_builder.compile()
+
+        chunks = list(
+            outer.stream(
+                {"inner_val": "in"},
+                stream_mode="values",
+                subgraphs=True,
+                version="v2",
+            )
+        )
+        assert isinstance(chunks[-1]["data"], _OuterDistinctState)
+        assert chunks[-1]["data"] == _OuterDistinctState(
+            outer_val="out", inner_val="in_inner"
+        )
 
 
 # --- v2 validation errors ---
