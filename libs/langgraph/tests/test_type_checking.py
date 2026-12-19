@@ -1,14 +1,15 @@
 from dataclasses import dataclass
 from operator import add
-from typing import Annotated, Any
+from typing import Annotated, Any, get_args
 
 import pytest
 from langchain_core.runnables import RunnableConfig
+from langgraph.checkpoint.base import BaseCheckpointSaver
 from pydantic import BaseModel
 from typing_extensions import TypedDict
 
 from langgraph.graph import StateGraph
-from langgraph.types import Command
+from langgraph.types import Checkpointer, Command
 
 
 def test_typed_dict_state() -> None:
@@ -159,3 +160,8 @@ def test_add_node_with_explicit_input_schema() -> None:
     # because it violates the principles of contravariance
     workflow.add_node("a_narrow", a, input_schema=ANarrow)  # type: ignore[arg-type]
     workflow.add_node("b_narrow", b, input_schema=BNarrow)  # type: ignore[arg-type]
+
+
+def test_checkpointer_alias_parameterizes_base_saver() -> None:
+    assert BaseCheckpointSaver[Any] in get_args(Checkpointer)
+    assert BaseCheckpointSaver not in get_args(Checkpointer)
