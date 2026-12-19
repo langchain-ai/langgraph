@@ -16,10 +16,10 @@ T = TypeVar("T")
 CacheStatus = Literal["miss", "fresh", "stale", "expired"]
 
 try:
-    from langgraph_api.cache import (  # ty: ignore[unresolved-import]
+    from langgraph_api.cache import (  # ty: ignore[import-not-found]
         cache_get as _cache_get,
     )
-    from langgraph_api.cache import (  # ty: ignore[unresolved-import]
+    from langgraph_api.cache import (  # ty: ignore[import-not-found]
         cache_set as _cache_set,
     )
 except ImportError:
@@ -28,8 +28,8 @@ except ImportError:
 
 
 try:
-    from langgraph_api.cache import SWRResult  # ty: ignore[unresolved-import]
-    from langgraph_api.cache import swr as _api_swr  # ty: ignore[unresolved-import]
+    from langgraph_api.cache import SWRResult  # ty: ignore[import-not-found]
+    from langgraph_api.cache import swr as _api_swr  # ty: ignore[import-not-found]
 
 except ImportError:
     _api_swr = None
@@ -43,7 +43,7 @@ except ImportError:
         async def mutate(
             self,
             value: T = ...,  # ty: ignore[invalid-parameter-default]
-        ) -> T:  # ty: ignore[empty-body]
+        ) -> T:  # ty: ignore[invalid-implicit-return-in-function-with-stub-body]
             """Update or revalidate the cached value."""
             ...
 
