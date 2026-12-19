@@ -2761,6 +2761,32 @@ class Pregel(
             durability,
         )
 
+    def _resolve_stream_mappers(
+        self,
+        version: Literal["v1", "v2"],
+        output_keys: str | Sequence[str],
+    ) -> tuple[
+        Callable[[Any], Any] | None,
+        Callable[[Any], Any] | None,
+        frozenset[str] | None,
+        frozenset[str] | None,
+    ]:
+        if version != "v2":
+            return None, None, None, None
+        output_mapper = None if isinstance(output_keys, str) else self._output_mapper
+        expected_output_keys = (
+            None
+            if output_mapper is None or isinstance(self.output_channels, str)
+            else frozenset(self.output_channels)
+        )
+        state_mapper = self._state_mapper
+        expected_state_keys = (
+            None
+            if state_mapper is None or isinstance(self.stream_channels_asis, str)
+            else frozenset(self.stream_channels_asis)
+        )
+        return output_mapper, state_mapper, expected_output_keys, expected_state_keys
+
     @overload
     def stream(
         self,
@@ -3043,8 +3069,12 @@ class Pregel(
             config[CONF][CONFIG_KEY_RUNTIME] = runtime
 
             # resolve mappers for v2 stream coercion
-            _output_mapper = self._output_mapper if version == "v2" else None
-            _state_mapper = self._state_mapper if version == "v2" else None
+            (
+                _output_mapper,
+                _state_mapper,
+                _expected_output_keys,
+                _expected_state_keys,
+            ) = self._resolve_stream_mappers(version, output_keys)
 
             def emit_graph_lifecycle_events(loop: SyncPregelLoop) -> None:
                 while (event := loop._pop_lifecycle_event()) is not None:
@@ -3139,6 +3169,8 @@ class Pregel(
                             version,
                             _output_mapper,
                             _state_mapper,
+                            _expected_output_keys,
+                            _expected_state_keys,
                         )
                     loop.after_tick()
                     emit_graph_lifecycle_events(loop)
@@ -3156,6 +3188,8 @@ class Pregel(
                 version,
                 _output_mapper,
                 _state_mapper,
+                _expected_output_keys,
+                _expected_state_keys,
             )
             # handle exit
             if loop.status == "out_of_steps":
@@ -3477,8 +3511,12 @@ class Pregel(
             config[CONF][CONFIG_KEY_RUNTIME] = runtime
 
             # resolve mappers for v2 stream coercion
-            _output_mapper = self._output_mapper if version == "v2" else None
-            _state_mapper = self._state_mapper if version == "v2" else None
+            (
+                _output_mapper,
+                _state_mapper,
+                _expected_output_keys,
+                _expected_state_keys,
+            ) = self._resolve_stream_mappers(version, output_keys)
 
             async def aemit_graph_lifecycle_events(loop: AsyncPregelLoop) -> None:
                 while (event := loop._pop_lifecycle_event()) is not None:
@@ -3610,6 +3648,8 @@ class Pregel(
                                 version,
                                 _output_mapper,
                                 _state_mapper,
+                                _expected_output_keys,
+                                _expected_state_keys,
                             ):
                                 yield o
                         loop.after_tick()
@@ -3634,6 +3674,8 @@ class Pregel(
                 version,
                 _output_mapper,
                 _state_mapper,
+                _expected_output_keys,
+                _expected_state_keys,
             ):
                 yield o
             # handle exit
@@ -4457,6 +4499,8 @@ def _output(
     version: Literal["v1", "v2"] = "v1",
     output_mapper: Callable[[Any], Any] | None = None,
     state_mapper: Callable[[Any], Any] | None = None,
+    expected_output_keys: frozenset[str] | None = None,
+    expected_state_keys: frozenset[str] | None = None,
 ) -> Iterator:
     while True:
         try:
@@ -4485,18 +4529,28 @@ def _output(
                 )
         if mode in stream_mode:
             if version == "v2":
+                is_root = ns == ()
                 if mode == "values":
-                    # pop __interrupt__ into typed field, coerce data
+                    # pop __interrupt__ into typed field, coerce complete root data
                     ints: tuple[Interrupt, ...] = ()
                     if isinstance(payload, dict):
                         ints = payload.pop(INTERRUPT, ())
-                        if output_mapper:
+                        if (
+                            is_root
+                            and output_mapper is not None
+                            and (
+                                expected_output_keys is None
+                                or expected_output_keys <= payload.keys()
+                            )
+                        ):
                             payload = output_mapper(payload)
                     yield {"type": mode, "ns": ns, "data": payload, "interrupts": ints}
                 elif mode in ("checkpoints", "debug"):
-                    # coerce state values in checkpoint/debug payloads
-                    if state_mapper:
-                        _coerce_checkpoint_values(payload, state_mapper)
+                    # coerce complete root state values in checkpoint/debug payloads
+                    if is_root and state_mapper is not None:
+                        _coerce_checkpoint_values(
+                            payload, state_mapper, expected_state_keys
+                        )
                     yield {"type": mode, "ns": ns, "data": payload}
                 else:
                     yield {"type": mode, "ns": ns, "data": payload}
@@ -4510,29 +4564,34 @@ def _output(
                 yield payload
 
 
-def _coerce_checkpoint_values(payload: Any, mapper: Callable[[Any], Any]) -> None:
+def _coerce_checkpoint_values(
+    payload: Any,
+    mapper: Callable[[Any], Any],
+    expected_keys: frozenset[str] | None = None,
+) -> None:
     """Coerce `values` dicts inside checkpoint or debug payloads in-place.
 
-    Skips the initial checkpoint (where next contains ``__start__``) because
-    not all channels are populated yet and coercion would fail.
+    Skips checkpoints where ``__start__`` is in ``next`` or where not all
+    expected state channels are populated yet, because coercion would fail
+    on incomplete intermediate states.
     """
     _START = "__start__"
+    if not isinstance(payload, dict):
+        return
     # debug wrapper: {"type": "checkpoint", "payload": {"values": dict, ...}}
-    if (
-        isinstance(payload, dict)
-        and payload.get("type") == "checkpoint"
-        and isinstance(payload.get("payload"), dict)
-        and isinstance(payload["payload"].get("values"), dict)
-        and _START not in payload["payload"].get("next", ())
-    ):
-        payload["payload"]["values"] = mapper(payload["payload"]["values"])
+    if payload.get("type") == "checkpoint" and isinstance(payload.get("payload"), dict):
+        ckpt = payload["payload"]
     # direct checkpoint payload: {"values": dict, ...}
-    elif (
-        isinstance(payload, dict)
-        and isinstance(payload.get("values"), dict)
-        and _START not in payload.get("next", ())
+    else:
+        ckpt = payload
+
+    values = ckpt.get("values")
+    if (
+        isinstance(values, dict)
+        and _START not in ckpt.get("next", ())
+        and (expected_keys is None or expected_keys <= values.keys())
     ):
-        payload["values"] = mapper(payload["values"])
+        ckpt["values"] = mapper(values)
 
 
 def _streams_only_its_graph(handler: object) -> bool:

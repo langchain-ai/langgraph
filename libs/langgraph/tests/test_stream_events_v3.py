@@ -1107,6 +1107,250 @@ class TestV2TypeSafeStreaming:
         sub_values = [c for c in chunks if c["type"] == "values" and c["ns"] != ()]
         assert len(sub_values) >= 1
 
+    def test_values_incomplete_intermediate_state(self) -> None:
+        """v2 values with multi-step graph keeps incomplete intermediate chunks as dicts."""
+
+        class PartialState(TypedDict, total=False):
+            a: int
+            b: int
+
+        class TwoFieldState(BaseModel):
+            a: int
+            b: int
+
+        def first(state: PartialState) -> dict[str, Any]:
+            return {"a": 2}
+
+        def second(state: PartialState) -> dict[str, Any]:
+            return {"b": 3}
+
+        builder: StateGraph = StateGraph(TwoFieldState)
+        builder.add_node("first", first, input_schema=PartialState)
+        builder.add_node("second", second, input_schema=PartialState)
+        builder.add_edge(START, "first")
+        builder.add_edge("first", "second")
+        builder.add_edge("second", END)
+        graph = builder.compile()
+
+        chunks = list(graph.stream({}, stream_mode="values", version="v2"))
+        assert len(chunks) >= 2
+        intermediate_chunks = [
+            c
+            for c in chunks[:-1]
+            if isinstance(c["data"], dict) and "b" not in c["data"]
+        ]
+        assert len(intermediate_chunks) >= 1
+        for c in intermediate_chunks:
+            assert type(c["data"]) is dict
+        final_chunk = chunks[-1]
+        assert isinstance(final_chunk["data"], TwoFieldState)
+        assert final_chunk["data"] == TwoFieldState(a=2, b=3)
+
+        # v1 remains plain dicts throughout
+        v1_chunks = list(graph.stream({}, stream_mode="values"))
+        assert all(type(c) is dict for c in v1_chunks)
+
+    def test_checkpoints_and_debug_incomplete_intermediate_state(self) -> None:
+        """v2 checkpoints/debug skips coercion on incomplete intermediate states."""
+
+        class PartialState(TypedDict, total=False):
+            a: int
+            b: int
+
+        class TwoFieldState(BaseModel):
+            a: int
+            b: int
+
+        def first(state: PartialState) -> dict[str, Any]:
+            return {"a": 2}
+
+        def second(state: PartialState) -> dict[str, Any]:
+            return {"b": 3}
+
+        builder: StateGraph = StateGraph(TwoFieldState)
+        builder.add_node("first", first, input_schema=PartialState)
+        builder.add_node("second", second, input_schema=PartialState)
+        builder.add_edge(START, "first")
+        builder.add_edge("first", "second")
+        builder.add_edge("second", END)
+        graph = builder.compile(checkpointer=InMemorySaver())
+
+        ckpt_chunks = list(
+            graph.stream(
+                {},
+                {"configurable": {"thread_id": "v2-incomplete-ckpt"}},
+                stream_mode="checkpoints",
+                version="v2",
+            )
+        )
+        intermediate_ckpts = [
+            c for c in ckpt_chunks if list(c["data"]["next"]) == ["second"]
+        ]
+        assert len(intermediate_ckpts) == 1
+        assert type(intermediate_ckpts[0]["data"]["values"]) is dict
+        assert intermediate_ckpts[0]["data"]["values"] == {"a": 2}
+
+        final_ckpts = [c for c in ckpt_chunks if not c["data"]["next"]]
+        assert len(final_ckpts) == 1
+        assert final_ckpts[0]["data"]["values"] == TwoFieldState(a=2, b=3)
+
+        debug_chunks = list(
+            graph.stream(
+                {},
+                {"configurable": {"thread_id": "v2-incomplete-debug"}},
+                stream_mode="debug",
+                version="v2",
+            )
+        )
+        ckpt_debug = [c for c in debug_chunks if c["data"]["type"] == "checkpoint"]
+        inter_debug = [
+            c for c in ckpt_debug if list(c["data"]["payload"]["next"]) == ["second"]
+        ]
+        assert len(inter_debug) == 1
+        assert type(inter_debug[0]["data"]["payload"]["values"]) is dict
+        assert inter_debug[0]["data"]["payload"]["values"] == {"a": 2}
+
+        final_debug = [c for c in ckpt_debug if not c["data"]["payload"]["next"]]
+        assert len(final_debug) == 1
+        assert final_debug[0]["data"]["payload"]["values"] == TwoFieldState(a=2, b=3)
+
+    def test_subgraph_incompatible_schema_not_coerced_by_root_mapper(self) -> None:
+        """Subgraph chunks (ns != ()) must not be coerced with the root graph mapper."""
+
+        class InnerState(BaseModel):
+            sub_val: str
+
+        class OuterState(BaseModel):
+            value: str
+
+        def inner_node(state: InnerState) -> dict[str, Any]:
+            return {"sub_val": state.sub_val + "_inner"}
+
+        inner_builder: StateGraph = StateGraph(InnerState)
+        inner_builder.add_node("inner_node", inner_node)
+        inner_builder.add_edge(START, "inner_node")
+        inner_builder.add_edge("inner_node", END)
+        inner_graph = inner_builder.compile()
+
+        def call_sub(state: OuterState) -> dict[str, Any]:
+            result = inner_graph.invoke({"sub_val": state.value})
+            return {"value": result["sub_val"]}
+
+        outer_builder: StateGraph = StateGraph(OuterState)
+        outer_builder.add_node("call_sub", call_sub)
+        outer_builder.add_edge(START, "call_sub")
+        outer_builder.add_edge("call_sub", END)
+        outer = outer_builder.compile(checkpointer=InMemorySaver())
+
+        chunks = list(
+            outer.stream(
+                {"value": "x"},
+                {"configurable": {"thread_id": "v2-subgraph-ns"}},
+                stream_mode=["values", "checkpoints", "debug"],
+                subgraphs=True,
+                version="v2",
+            )
+        )
+        root_values = [c for c in chunks if c["type"] == "values" and c["ns"] == ()]
+        assert len(root_values) >= 1
+        assert all(isinstance(c["data"], OuterState) for c in root_values)
+
+        sub_values = [c for c in chunks if c["type"] == "values" and c["ns"] != ()]
+        assert len(sub_values) >= 1
+        assert all(type(c["data"]) is dict for c in sub_values)
+
+        sub_ckpts = [c for c in chunks if c["type"] == "checkpoints" and c["ns"] != ()]
+        assert all(type(c["data"]["values"]) is dict for c in sub_ckpts)
+
+        sub_debug_ckpts = [
+            c
+            for c in chunks
+            if c["type"] == "debug"
+            and c["ns"] != ()
+            and c["data"]["type"] == "checkpoint"
+        ]
+        assert all(
+            type(c["data"]["payload"]["values"]) is dict for c in sub_debug_ckpts
+        )
+
+    @pytest.mark.anyio
+    async def test_astream_incomplete_intermediate_state_and_subgraph(self) -> None:
+        """Async v2 stream handles incomplete intermediate states and subgraph namespaces."""
+
+        class PartialState(TypedDict, total=False):
+            a: int
+            b: int
+
+        class TwoFieldState(BaseModel):
+            a: int
+            b: int
+
+        class InnerState(BaseModel):
+            sub_val: str
+
+        def inner_node(state: InnerState) -> dict[str, Any]:
+            return {"sub_val": state.sub_val + "_done"}
+
+        inner_builder: StateGraph = StateGraph(InnerState)
+        inner_builder.add_node("inner_node", inner_node)
+        inner_builder.add_edge(START, "inner_node")
+        inner_builder.add_edge("inner_node", END)
+        inner_graph = inner_builder.compile()
+
+        async def first(state: PartialState) -> dict[str, Any]:
+            await inner_graph.ainvoke({"sub_val": "hi"})
+            return {"a": 2}
+
+        async def second(state: PartialState) -> dict[str, Any]:
+            return {"b": 3}
+
+        builder: StateGraph = StateGraph(TwoFieldState)
+        builder.add_node("first", first, input_schema=PartialState)
+        builder.add_node("second", second, input_schema=PartialState)
+        builder.add_edge(START, "first")
+        builder.add_edge("first", "second")
+        builder.add_edge("second", END)
+        graph = builder.compile(checkpointer=InMemorySaver())
+
+        chunks = [
+            c
+            async for c in graph.astream(
+                {},
+                {"configurable": {"thread_id": "v2-async-incomplete"}},
+                stream_mode=["values", "checkpoints", "debug"],
+                subgraphs=True,
+                version="v2",
+            )
+        ]
+        root_values = [c for c in chunks if c["type"] == "values" and c["ns"] == ()]
+        assert len(root_values) >= 2
+        assert any(
+            type(c["data"]) is dict and c["data"] == {"a": 2} for c in root_values[:-1]
+        )
+        assert root_values[-1]["data"] == TwoFieldState(a=2, b=3)
+
+        sub_values = [c for c in chunks if c["type"] == "values" and c["ns"] != ()]
+        assert len(sub_values) >= 1
+        assert all(type(c["data"]) is dict for c in sub_values)
+
+        inter_ckpts = [
+            c
+            for c in chunks
+            if c["type"] == "checkpoints"
+            and c["ns"] == ()
+            and list(c["data"]["next"]) == ["second"]
+        ]
+        assert len(inter_ckpts) == 1
+        assert type(inter_ckpts[0]["data"]["values"]) is dict
+
+        final_ckpts = [
+            c
+            for c in chunks
+            if c["type"] == "checkpoints" and c["ns"] == () and not c["data"]["next"]
+        ]
+        assert len(final_ckpts) == 1
+        assert final_ckpts[0]["data"]["values"] == TwoFieldState(a=2, b=3)
+
 
 # --- v2 validation errors ---
 
