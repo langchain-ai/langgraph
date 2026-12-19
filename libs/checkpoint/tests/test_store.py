@@ -1243,3 +1243,16 @@ def test_non_ascii(fake_embeddings: CharacterEmbeddings) -> None:
     assert result3[0].key == "3"
     assert result4[0].key == "4"
     assert result5[0].key == "5"
+
+
+def test_numeric_filter_ignores_missing_and_non_numeric_values() -> None:
+    store = InMemoryStore()
+    store.put(("docs",), "a", {"score": 10})
+    store.put(("docs",), "b", {"title": "no score field"})
+    store.put(("docs",), "c", {"score": "not-a-number"})
+    store.put(("docs",), "d", {"score": True})
+
+    for op in ("$gt", "$gte", "$lt", "$lte"):
+        expected = ["a"] if op in ("$gt", "$gte") else []
+        results = store.search(("docs",), filter={"score": {op: 5}})
+        assert [item.key for item in results] == expected
