@@ -1760,7 +1760,8 @@ def _calculate_relative_workdir(config_path: pathlib.Path, build_context: str) -
 
     try:
         relative_path = config_dir.relative_to(build_context_path)
-        return str(relative_path) if str(relative_path) != "." else ""
+        relative_posix = relative_path.as_posix()
+        return "" if relative_posix == "." else relative_posix
     except ValueError as _:
         raise ValueError(
             f"Configuration file {config_path} is not under the build context {build_context}. "

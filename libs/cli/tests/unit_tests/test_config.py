@@ -11,6 +11,7 @@ import pytest
 
 from langgraph_cli.config import (
     _BUILD_TOOLS,
+    _calculate_relative_workdir,
     _get_pip_cleanup_lines,
     config_to_compose,
     config_to_docker,
@@ -3815,3 +3816,67 @@ class TestHasDisallowedBuildCommandContent:
     )
     def test_valid_commands_allowed(self, cmd: str) -> None:
         assert not has_disallowed_build_command_content(cmd)
+
+
+class TestCalculateRelativeWorkdir:
+    """Tests for _calculate_relative_workdir."""
+
+    def test_uses_posix_separators_on_windows_paths(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        resolved = {
+            pathlib.Path("/repo/apps/agent"): pathlib.PureWindowsPath(
+                r"C:\repo\apps\agent"
+            ),
+            pathlib.Path("/repo"): pathlib.PureWindowsPath(r"C:\repo"),
+        }
+        monkeypatch.setattr(pathlib.Path, "resolve", lambda self: resolved[self])
+
+        result = _calculate_relative_workdir(
+            pathlib.Path("/repo/apps/agent/langgraph.json"), "/repo"
+        )
+        assert result == "apps/agent"
+        assert "\\" not in result
+
+    def test_same_directory_returns_empty_string(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        win_root = pathlib.PureWindowsPath(r"C:\repo")
+        monkeypatch.setattr(pathlib.Path, "resolve", lambda self: win_root)
+
+        result = _calculate_relative_workdir(
+            pathlib.Path("/repo/langgraph.json"), "/repo"
+        )
+        assert result == ""
+
+    def test_node_config_to_docker_monorepo_workdir_uses_posix_separators(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        repo_root = tmp_path / "repo"
+        agent_dir = repo_root / "apps" / "agent"
+        agent_dir.mkdir(parents=True)
+        config_path = agent_dir / "langgraph.json"
+        config_path.write_text("{}", encoding="utf-8")
+
+        orig_relative_to = pathlib.Path.relative_to
+
+        def windows_relative_to(
+            self: pathlib.Path, *other: pathlib.Path
+        ) -> pathlib.PureWindowsPath:
+            rel = orig_relative_to(self, *other)
+            return pathlib.PureWindowsPath(*rel.parts)
+
+        monkeypatch.setattr(pathlib.Path, "relative_to", windows_relative_to)
+
+        dockerfile, _ = config_to_docker(
+            config_path=config_path,
+            config=validate_config(
+                {
+                    "node_version": "20",
+                    "graphs": {"agent": "./src/index.ts:graph"},
+                }
+            ),
+            build_context=str(repo_root),
+        )
+        assert "WORKDIR /deps/repo/apps/agent" in dockerfile
+        assert "WORKDIR /deps/repo/apps\\agent" not in dockerfile
