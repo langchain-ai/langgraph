@@ -11,6 +11,7 @@ import pytest
 
 from langgraph_cli.config import (
     _BUILD_TOOLS,
+    _calculate_relative_workdir,
     _get_pip_cleanup_lines,
     config_to_compose,
     config_to_docker,
@@ -1600,6 +1601,13 @@ WORKDIR /deps/outer-unit_tests/unit_tests"""
 
     assert clean_empty_lines(actual_docker_stdin) == expected_docker_stdin
     assert additional_contexts == {}
+
+
+def test_calculate_relative_workdir_uses_posix_separators_on_windows():
+    root = pathlib.PureWindowsPath("C:/repo")
+    config = pathlib.Path("repo/apps/agent/langgraph.json")
+    with patch.object(pathlib.Path, "resolve", side_effect=[root / "apps/agent", root]):
+        assert _calculate_relative_workdir(config, "repo") == "apps/agent"
 
 
 def test_config_to_docker_gen_ui_python_uses_workdir_with_special_chars():
