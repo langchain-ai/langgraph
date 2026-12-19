@@ -281,7 +281,7 @@ def test_up_deprecation_warning(mocker) -> None:
         "For local development, use `langgraph dev` with langgraph-api 0.19.0 or later. "
         "To run in production, build an image with `langgraph build` and deploy it via "
         "LangSmith or as a standalone Agent Server.",
-        "Starting January 4, 2027, `langgraph up` usage is billed as a self-hosted standalone Agent Server.",
+        "Starting February 1, 2027, `langgraph up` usage is billed as a self-hosted standalone Agent Server.",
         "Error: Docker is unavailable",
     ]
 

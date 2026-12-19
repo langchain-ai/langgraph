@@ -368,7 +368,7 @@ def up(
         fg="yellow",
     )
     click.secho(
-        "Starting January 4, 2027, `langgraph up` usage is billed as a self-hosted standalone Agent Server.",
+        "Starting February 1, 2027, `langgraph up` usage is billed as a self-hosted standalone Agent Server.",
         err=True,
         fg="yellow",
     )
