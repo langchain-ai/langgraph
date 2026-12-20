@@ -16,13 +16,17 @@ from typing import (
 )
 
 import pytest
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from pydantic import BaseModel
 from typing_extensions import TypedDict
 
+from langgraph._internal import _serde
 from langgraph._internal._serde import (
     collect_allowlist_from_schemas,
     curated_core_allowlist,
 )
+from langgraph.graph import START, StateGraph
 
 
 class Color(Enum):
@@ -167,3 +171,84 @@ def test_collect_allowlist_typing_union_optional() -> None:
     allowlist = collect_allowlist_from_schemas(schemas=[typing_optional, typing_union])
     assert (InnerDataclass.__module__, InnerDataclass.__name__) in allowlist
     assert (InnerModel.__module__, InnerModel.__name__) in allowlist
+
+
+class Animal(BaseModel):
+    name: str
+
+
+class Dog(Animal):
+    good_boy: bool
+
+
+class Puppy(Dog):
+    parent: Animal
+    tag: InnerDataclass
+
+
+class PetState(TypedDict):
+    pet: Animal
+
+
+class PetModel(BaseModel):
+    pet: Animal
+
+
+def test_collect_model_descendants() -> None:
+    allowlist = collect_allowlist_from_schemas(schemas=[PetState])
+    assert allowlist == {
+        (__name__, cls.__name__) for cls in (Animal, Dog, Puppy, InnerDataclass)
+    }
+
+
+def test_collect_dataclass_and_enum_descendants() -> None:
+    class Status(Enum):
+        pass
+
+    class TaskStatus(Status):
+        DONE = "done"
+
+    @dataclass
+    class Task:
+        pass
+
+    @dataclass
+    class NamedTask(Task):
+        owner: InnerModel
+
+    allowlist = collect_allowlist_from_schemas(schemas=[Task, Status])
+    assert allowlist == {
+        (__name__, cls.__name__)
+        for cls in (Task, NamedTask, InnerModel, Status, TaskStatus)
+    }
+
+
+def test_broad_types_do_not_allow_descendants() -> None:
+    allowlist = collect_allowlist_from_schemas(schemas=[BaseModel, Enum, object])
+    assert (__name__, "Animal") not in allowlist
+    assert (__name__, "Color") not in allowlist
+
+
+@pytest.mark.parametrize("schema", [PetState, PetModel])
+def test_strict_msgpack_resume_subclass(
+    schema: type, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_serde, "STRICT_MSGPACK_ENABLED", True)
+    saver = InMemorySaver(serde=JsonPlusSerializer(allowed_msgpack_modules=None))
+    received = []
+
+    def use(state: Any) -> dict:
+        received.append(state.pet if isinstance(state, PetModel) else state["pet"])
+        return {}
+
+    graph = StateGraph(schema)
+    graph.add_node("make", lambda _: {"pet": Dog(name="rex", good_boy=True)})
+    graph.add_node("use", use)
+    graph.add_edge(START, "make")
+    graph.add_edge("make", "use")
+    app = graph.compile(checkpointer=saver, interrupt_before=["use"])
+    config = {"configurable": {"thread_id": "1"}}
+    app.invoke({"pet": Animal(name="x")}, config)
+    assert not received
+    app.invoke(None, config)
+    assert received == [Dog(name="rex", good_boy=True)]

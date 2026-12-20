@@ -173,6 +173,9 @@ def _collect_from_type(
             _collect_from_type(field_type, allowlist, seen, seen_ids)
         return
 
+    if typ is BaseModel or typ is Enum:
+        return
+
     if _is_pydantic_model(typ):
         allowlist.add((typ.__module__, typ.__name__))
         field_types = _safe_get_type_hints(typ)
@@ -182,9 +185,8 @@ def _collect_from_type(
         else:
             for field_type in _pydantic_field_types(typ):
                 _collect_from_type(field_type, allowlist, seen, seen_ids)
-        return
 
-    if dataclasses.is_dataclass(typ):
+    elif dataclasses.is_dataclass(typ):
         if typ_name := getattr(typ, "__name__", None):
             allowlist.add((typ.__module__, typ_name))
         field_types = _safe_get_type_hints(typ)
@@ -194,11 +196,21 @@ def _collect_from_type(
         else:
             for field in dataclasses.fields(typ):
                 _collect_from_type(field.type, allowlist, seen, seen_ids)
+
+    elif isinstance(typ, type) and issubclass(typ, Enum):
+        allowlist.add((typ.__module__, typ.__name__))
+
+    else:
         return
 
-    if isinstance(typ, type) and issubclass(typ, Enum):
-        allowlist.add((typ.__module__, typ.__name__))
-        return
+    # Keep framework types from implicitly allowing unrelated descendants.
+    if (
+        isinstance(typ, type)
+        and typ.__module__ != "enum"
+        and not typ.__module__.startswith("langchain_core.messages.")
+    ):
+        for subclass in typ.__subclasses__():
+            _collect_from_type(subclass, allowlist, seen, seen_ids)
 
 
 def _already_seen(typ: Any, seen: set[Any], seen_ids: set[int]) -> bool:
@@ -236,7 +248,7 @@ def _is_pydantic_model(typ: Any) -> bool:
         from pydantic.v1 import BaseModel as BaseModelV1
     except Exception:
         return False
-    return issubclass(typ, BaseModelV1)
+    return typ is not BaseModelV1 and issubclass(typ, BaseModelV1)
 
 
 def _pydantic_field_types(typ: type[Any]) -> list[Any]:
