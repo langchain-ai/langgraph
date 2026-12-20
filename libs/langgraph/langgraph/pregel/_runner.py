@@ -104,6 +104,7 @@ class FuturesDict(Generic[F, E], dict[F, PregelExecutableTask | None]):
         self.counter = 0
         self.done: set[F] = set()
         self.failed: set[F] = set()
+        self._error_commits: dict[F, concurrent.futures.Future[None]] = {}
 
     def __setitem__(
         self,
@@ -122,7 +123,28 @@ class FuturesDict(Generic[F, E], dict[F, PregelExecutableTask | None]):
         task: PregelExecutableTask,
         fut: F,
     ) -> None:
-        # Called automatically by future.add_done_callback registered in __setitem__.
+        if fut.cancelled() or fut.exception() is not None:
+            self.commit_error(task, fut)
+        else:
+            self._commit(task, fut)
+
+    def commit_error(self, task: PregelExecutableTask, fut: F) -> None:
+        # wait() can return before the done callback starts or finishes. Let
+        # either caller commit and share its outcome with the other.
+        completion = concurrent.futures.Future[None]()
+        with self.lock:
+            pending = self._error_commits.setdefault(fut, completion)
+        if pending is not completion:
+            return pending.result()
+        try:
+            self._commit(task, fut)
+        except BaseException as exc:
+            completion.set_exception(exc)
+            raise
+        else:
+            completion.set_result(None)
+
+    def _commit(self, task: PregelExecutableTask, fut: F) -> None:
         try:
             if cb := self.callback():
                 cb(task, _exception(fut))
@@ -313,6 +335,7 @@ class PregelRunner:
                     self._handled_exception_ids.add(id(task_exc))
                     SKIP_RERAISE_SET.add(fut)
                     handled_futures.add(fut)
+                    futures.commit_error(task, fut)
                     if self.schedule_error_handler is not None:
                         if handler_task := self.schedule_error_handler(task, task_exc):
                             handler_fut = self.submit()(  # type: ignore[misc]
@@ -515,6 +538,7 @@ class PregelRunner:
                     self._handled_exception_ids.add(id(task_exc))
                     SKIP_RERAISE_SET.add(fut)
                     handled_futures.add(fut)
+                    futures.commit_error(task, fut)
                     if self.aschedule_error_handler is not None:
                         if handler_task := await self.aschedule_error_handler(
                             task, task_exc

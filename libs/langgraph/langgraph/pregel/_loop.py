@@ -1852,6 +1852,8 @@ class SyncPregelLoop(PregelLoop, AbstractContextManager):
         if self._error_handler_write_futs:
             futs, self._error_handler_write_futs = self._error_handler_write_futs, []
             concurrent.futures.wait(futs)
+            for fut in futs:
+                fut.result()
         handler_task = prepare_node_error_handler_task(
             failed_task,
             handler_node_name=handler_node,

@@ -32,6 +32,7 @@ from langgraph._internal._constants import (
     CONFIG_KEY_TASK_ID,
     CONFIG_KEY_THREAD_ID,
     CONFIG_KEY_TIMED_ATTEMPT_OBSERVER,
+    ERROR_SOURCE_NODE,
 )
 from langgraph._internal._runnable import RunnableCallable
 from langgraph._internal._timeout import coerce_timeout_policy
@@ -56,6 +57,7 @@ from langgraph.pregel._retry import (
     arun_with_retry,
     run_with_retry,
 )
+from langgraph.pregel._runner import FuturesDict
 from langgraph.pregel.protocol import StreamProtocol
 from langgraph.runtime import DEFAULT_RUNTIME, ExecutionInfo, Runtime
 from langgraph.types import (
@@ -2115,6 +2117,76 @@ def test_graph_error_handler_recovers_on_the_executor_path(
     )
 
     assert [c[-1] for c in chunks if c[-2] == "values"][-1] == {"x": "handled"}
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize("sibling", [False, True])
+@pytest.mark.parametrize("fail_write", [False, True])
+@pytest.mark.anyio
+async def test_error_handler_waits_for_durable_marker(
+    use_async: bool, sibling: bool, fail_write: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class State(TypedDict):
+        x: str
+
+    class Saver(InMemorySaver):
+        attempts = 0
+        saved = False
+
+        def put_writes(self, config, writes, task_id, task_path=""):
+            marker = (ERROR_SOURCE_NODE, "failing") in writes
+            if marker:
+                self.attempts += 1
+                if fail_write:
+                    raise OSError("marker write failed")
+            super().put_writes(config, writes, task_id, task_path)
+            if marker:
+                self.saved = True
+
+    saver = Saver()
+    seen = []
+
+    def failing(state: State) -> State:
+        raise ValueError("boom")
+
+    def handler(state: State) -> State:
+        seen.append(saver.saved)
+        return {"x": "handled"}
+
+    builder = (
+        StateGraph(State)
+        .add_node("failing", failing, error_handler=handler)
+        .add_edge(START, "failing")
+    )
+    if sibling:
+        builder.add_node("sibling", lambda state: {}).add_edge(START, "sibling")
+        # Exercise the ordering where wait() sees the failure before commit().
+        on_done = FuturesDict.on_done
+
+        def defer_commit(futures, task, fut):
+            if task.name != "failing":
+                on_done(futures, task, fut)
+            elif use_async:
+                asyncio.get_running_loop().call_later(0, on_done, futures, task, fut)
+            else:
+                threading.Timer(0.02, on_done, (futures, task, fut)).start()
+
+        monkeypatch.setattr(FuturesDict, "on_done", defer_commit)
+
+    graph = builder.compile(checkpointer=saver)
+    config: RunnableConfig = {"configurable": {"thread_id": "t"}}
+    with (
+        pytest.raises(OSError, match="marker write failed")
+        if fail_write
+        else contextlib.nullcontext()
+    ):
+        if use_async:
+            await graph.ainvoke({"x": ""}, config, durability="sync")
+        else:
+            graph.invoke({"x": ""}, config, durability="sync")
+
+    assert saver.attempts == 1
+    assert seen == ([] if fail_write else [True])
 
 
 def test_graph_error_handler_failure_fails_run():
