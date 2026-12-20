@@ -7,6 +7,7 @@ import operator
 import random
 import threading
 import uuid
+import weakref
 from collections import Counter, defaultdict, deque
 from dataclasses import replace
 from time import perf_counter
@@ -1206,6 +1207,43 @@ async def test_node_not_cancelled_on_other_node_interrupted(
 
     assert not inner_task_cancelled
     assert awhiles == 1
+
+
+@pytest.mark.parametrize("task_failed", [False, True])
+async def test_atick_step_timeout(mocker: MockerFixture, task_failed: bool) -> None:
+    pending = asyncio.create_task(asyncio.Event().wait())
+    futures: list[asyncio.Future[Any]] = [pending]
+    if task_failed:
+        failed = asyncio.get_running_loop().create_future()
+        failed.set_exception(ValueError("task failed"))
+        futures.append(failed)
+
+    submit = mocker.Mock(side_effect=futures)
+    put_writes = mocker.Mock()
+    runner = PregelRunner(
+        submit=weakref.ref(submit), put_writes=weakref.ref(put_writes)
+    )
+    ticks = runner.atick(
+        [mocker.Mock() for _ in futures],
+        timeout=1e-9,
+        schedule_task=mocker.AsyncMock(),
+    )
+    try:
+        await anext(ticks)  # initial yield
+        await anext(ticks)  # final yield before cancellation
+        await asyncio.sleep(0)
+        assert not pending.done()
+        if task_failed:
+            with pytest.raises(ValueError, match="^task failed$"):
+                await anext(ticks)
+        else:
+            with pytest.raises(asyncio.TimeoutError, match="^Timed out$"):
+                await anext(ticks)
+        await asyncio.sleep(0)
+        assert pending.cancelled()
+    finally:
+        pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
 
 
 @pytest.mark.parametrize("stream_hang_s", [0.3, 0.6])

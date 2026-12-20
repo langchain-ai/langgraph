@@ -557,10 +557,14 @@ class PregelRunner:
             # give control back to the caller
             yield
         # wait for done callbacks
-        await asyncio.wait_for(
-            futures.event.wait(),
-            timeout=(max(0, end_time - loop.time()) if end_time else None),
-        )
+        try:
+            await asyncio.wait_for(
+                futures.event.wait(),
+                timeout=(max(0, end_time - loop.time()) if end_time else None),
+            )
+        except TimeoutError:
+            # Like tick(), leave timeout and task errors to _panic_or_proceed.
+            pass
         # give control back to the caller
         yield
         # cancel waiter task
