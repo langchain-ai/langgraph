@@ -90,7 +90,7 @@ from langgraph.pregel._tools import _tool_call_writer
 from langgraph.runtime import ExecutionInfo, ServerInfo
 from langgraph.store.base import BaseStore
 from langgraph.types import Command, Send, StreamWriter
-from pydantic import BaseModel, ValidationError
+from pydantic import AliasChoices, AliasPath, BaseModel, ValidationError
 from typing_extensions import TypeVar, Unpack
 
 if TYPE_CHECKING:
@@ -2066,10 +2066,24 @@ def _get_all_injected_args(tool: BaseTool) -> _InjectedArgs:
     all_injected_keys: set[str] = set()
     _optional_state_args: set[str] = set()
 
+    fields = getattr(full_schema, "model_fields", None)
+    if fields is None:  # Pydantic v1
+        fields = full_schema.__fields__
+
     for name, type_ in all_annotations.items():
         # Track all InjectedToolArg-annotated params (including custom subclasses)
-        if _is_injected_arg_type(type_):
+        if name == "runtime" or _is_injected_arg_type(type_):
             all_injected_keys.add(name)
+            # Pydantic resolves validation aliases before field names. Reserve
+            # each input key, including the root of a nested validation path.
+            if field := fields.get(name):
+                alias = getattr(field, "validation_alias", field.alias)
+                choices = alias.choices if isinstance(alias, AliasChoices) else [alias]
+                for choice in choices:
+                    if isinstance(choice, AliasPath):
+                        all_injected_keys.add(choice.path[0])
+                    elif isinstance(choice, str):
+                        all_injected_keys.add(choice)
 
         # Check for runtime (special case: parameter named "runtime")
         if name == "runtime":
@@ -2079,9 +2093,15 @@ def _get_all_injected_args(tool: BaseTool) -> _InjectedArgs:
         if state_inj := _get_injection_from_type(type_, InjectedState):
             if isinstance(state_inj, InjectedState) and state_inj.field:
                 state_args[name] = state_inj.field
-                field_info = full_schema.model_fields.get(name)
-                if field_info and not field_info.is_required():
-                    _optional_state_args.add(name)
+                field_info = fields.get(name)
+                if field_info:
+                    required = (
+                        field_info.is_required()
+                        if hasattr(field_info, "is_required")
+                        else field_info.required
+                    )
+                    if not required:
+                        _optional_state_args.add(name)
             else:
                 state_args[name] = None
 

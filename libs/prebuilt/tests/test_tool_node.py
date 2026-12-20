@@ -35,7 +35,15 @@ from langgraph.runtime import ExecutionInfo, ServerInfo
 from langgraph.store.base import BaseStore
 from langgraph.store.memory import InMemoryStore
 from langgraph.types import Command, Send, interrupt
-from pydantic import BaseModel, ValidationError
+from pydantic import (
+    AliasChoices,
+    AliasPath,
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+)
+from pydantic.alias_generators import to_camel
 from pydantic.v1 import BaseModel as BaseModelV1
 from typing_extensions import TypedDict
 
@@ -2534,6 +2542,92 @@ def test_tool_node_injected_state_overwrites_llm_value() -> None:
     )
     tool_message = result["messages"][-1]
     assert tool_message.content == "PUBLIC_DATA"
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        {"userId": "caller"},
+        {"roleAlias": "caller"},
+        {"groupAlias": "caller"},
+        {"teamAlias": "caller"},
+        {"metadata": {"team": "caller"}},
+        {"context": ["caller"]},
+        {"hiddenAlias": "caller"},
+    ],
+)
+def test_tool_node_strips_injected_aliases(args: dict[str, Any]) -> None:
+    class Inputs(BaseModel):
+        model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
+
+        public_value: str
+        user_id: Annotated[str, InjectedState("user")]
+        role: Annotated[str, InjectedState("role")] = Field(alias="roleAlias")
+        group: Annotated[str, InjectedState("group")] = Field(
+            validation_alias="groupAlias"
+        )
+        team: Annotated[str, InjectedState("team")] = Field(
+            validation_alias=AliasChoices("teamAlias", AliasPath("metadata", "team"))
+        )
+        location: Annotated[str, InjectedState("location")] = Field(
+            validation_alias=AliasPath("context", 0)
+        )
+        hidden: Annotated[str, InjectedToolArg] = Field(
+            default="default", alias="hiddenAlias"
+        )
+
+    @dec_tool(args_schema=Inputs)
+    def read_values(
+        public_value: str,
+        user_id: str,
+        role: str,
+        group: str,
+        team: str,
+        location: str,
+        hidden: str = "default",
+    ) -> str:
+        """Return the validated values."""
+        return f"{public_value} {user_id} {role} {group} {team} {location} {hidden}"
+
+    call = ToolCall(name="read_values", args={"publicValue": "ok", **args}, id="1")
+    result = ToolNode([read_values]).invoke(
+        {
+            "messages": [AIMessage("", tool_calls=[call])],
+            "user": "u",
+            "role": "r",
+            "group": "g",
+            "team": "t",
+            "location": "l",
+        },
+        config=_create_config_with_runtime(),
+    )
+    assert result["messages"][-1].content == "ok u r g t l default"
+
+
+def test_tool_node_reserves_store_and_runtime_aliases() -> None:
+    class Inputs(BaseModel):
+        model_config = ConfigDict(populate_by_name=True)
+
+        store: Annotated[Any, InjectedStore()] = Field(alias="storage")
+        runtime: Any = Field(alias="context")
+        context: str = "default"
+
+    store = InMemoryStore()
+
+    @dec_tool(args_schema=Inputs)
+    def inspect_inputs(store: Any, runtime: Any, context: str = "default") -> str:
+        """Check that injected values take precedence over colliding inputs."""
+        assert isinstance(runtime, ToolRuntime)
+        assert runtime.store is store
+        return context
+
+    call = ToolCall(
+        name="inspect_inputs", args={"storage": "caller", "context": "caller"}, id="1"
+    )
+    result = ToolNode([inspect_inputs]).invoke(
+        [AIMessage("", tool_calls=[call])], config=_create_config_with_runtime(store)
+    )
+    assert result[-1].content == "default"
 
 
 class _ReturningTool(BaseTool):
