@@ -514,3 +514,125 @@ class TestSubgraphNamespacePropagation:
         for ns, _ in events:
             assert ns  # non-empty
             assert ns[0].startswith("sub:")
+
+    def test_nested_tool_delta_suppressed_when_subgraphs_false(self) -> None:
+        @tool
+        def inner_tool(x: int, runtime: ToolRuntime) -> str:
+            """inner tool."""
+            runtime.emit_output_delta(f"inner-{x}")
+            return "inner"
+
+        inner_graph = _build_graph(
+            _caller_sync("inner_tool", {"x": 7}, tc_id="inner_call"),
+            [inner_tool],
+        )
+
+        @tool
+        def outer_tool(q: str, runtime: ToolRuntime) -> str:
+            """outer tool."""
+            runtime.emit_output_delta("outer-start")
+            inner_graph.invoke({"messages": []})
+            runtime.emit_output_delta("outer-end")
+            return "outer"
+
+        graph = _build_graph(
+            _caller_sync("outer_tool", {"q": "go"}, tc_id="outer_call"),
+            [outer_tool],
+        )
+
+        deltas = [
+            (payload["tool_call_id"], payload["delta"])
+            for payload in graph.stream({"messages": []}, stream_mode="tools")
+            if payload["event"] == "tool-output-delta"
+        ]
+        assert deltas == [
+            ("outer_call", "outer-start"),
+            ("outer_call", "outer-end"),
+        ]
+
+        subgraph_deltas = [
+            (payload["tool_call_id"], payload["delta"])
+            for _, payload in _tool_events(
+                graph.stream({"messages": []}, stream_mode=["tools"], subgraphs=True)
+            )
+            if payload["event"] == "tool-output-delta"
+        ]
+        assert subgraph_deltas == [
+            ("outer_call", "outer-start"),
+            ("inner_call", "inner-7"),
+            ("outer_call", "outer-end"),
+        ]
+
+    @pytest.mark.anyio
+    async def test_nested_async_tool_delta_suppressed_when_subgraphs_false(
+        self,
+    ) -> None:
+        @tool
+        async def ainner_tool(x: int, runtime: ToolRuntime) -> str:
+            """async inner tool."""
+            runtime.emit_output_delta(f"inner-{x}")
+            return "inner"
+
+        inner_graph = _build_graph(
+            _caller_async("ainner_tool", {"x": 7}, tc_id="inner_call"),
+            [ainner_tool],
+        )
+
+        @tool
+        async def aouter_tool(q: str, runtime: ToolRuntime) -> str:
+            """async outer tool."""
+            runtime.emit_output_delta("outer-start")
+            await inner_graph.ainvoke({"messages": []})
+            runtime.emit_output_delta("outer-end")
+            return "outer"
+
+        graph = _build_graph(
+            _caller_async("aouter_tool", {"q": "go"}, tc_id="outer_call"),
+            [aouter_tool],
+        )
+
+        deltas = [
+            (payload["tool_call_id"], payload["delta"])
+            async for payload in graph.astream({"messages": []}, stream_mode="tools")
+            if payload["event"] == "tool-output-delta"
+        ]
+        assert deltas == [
+            ("outer_call", "outer-start"),
+            ("outer_call", "outer-end"),
+        ]
+
+    def test_nested_tool_error_restores_outer_writer_when_subgraphs_false(self) -> None:
+        @tool
+        def failing_inner(runtime: ToolRuntime) -> str:
+            """emits then fails."""
+            runtime.emit_output_delta("inner-before-error")
+            raise ValueError("inner failed")
+
+        inner_graph = _build_graph(
+            _caller_sync("failing_inner", {}, tc_id="inner_call"),
+            [failing_inner],
+        )
+
+        @tool
+        def catching_outer(runtime: ToolRuntime) -> str:
+            """catches inner failure."""
+            runtime.emit_output_delta("outer-before")
+            with contextlib.suppress(ValueError):
+                inner_graph.invoke({"messages": []})
+            runtime.emit_output_delta("outer-after")
+            return "recovered"
+
+        graph = _build_graph(
+            _caller_sync("catching_outer", {}, tc_id="outer_call"),
+            [catching_outer],
+        )
+
+        events = list(graph.stream({"messages": []}, stream_mode="tools"))
+        assert [
+            (p["event"], p.get("tool_call_id"), p.get("delta")) for p in events
+        ] == [
+            ("tool-started", "outer_call", None),
+            ("tool-output-delta", "outer_call", "outer-before"),
+            ("tool-output-delta", "outer_call", "outer-after"),
+            ("tool-finished", "outer_call", None),
+        ]

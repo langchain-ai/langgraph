@@ -82,7 +82,8 @@ class StreamToolCallHandler(BaseCallbackHandler, _StreamingCallbackHandler):
         # `on_tool_end` does not receive `tool_call_id` in kwargs, so
         # we correlate by `run_id` which is present on every callback.
         self._run_to_call: dict[
-            UUID, tuple[tuple[str, ...], str, Token[ToolCallWriter | None]]
+            UUID,
+            tuple[tuple[str, ...] | None, str | None, Token[ToolCallWriter | None]],
         ] = {}
 
     def _ns_for_emit(
@@ -127,6 +128,9 @@ class StreamToolCallHandler(BaseCallbackHandler, _StreamingCallbackHandler):
     ) -> None:
         ns = self._ns_for_emit(metadata, tags)
         if ns is None:
+            # Mask any enclosing tool's writer so suppressed nested calls
+            # don't emit deltas under the outer tool_call_id.
+            self._run_to_call[run_id] = (None, None, _tool_call_writer.set(None))
             return
         tool_call_id = cast("str | None", kwargs.get("tool_call_id")) or str(run_id)
         tool_name = (
@@ -160,12 +164,21 @@ class StreamToolCallHandler(BaseCallbackHandler, _StreamingCallbackHandler):
             payload["input"] = inputs
         self.stream((ns, "tools", payload))
 
-    def _end(self, output: Any, *, run_id: UUID) -> None:
+    def _pop_call(self, run_id: UUID) -> tuple[tuple[str, ...], str] | None:
         info = self._run_to_call.pop(run_id, None)
         if info is None:
-            return
+            return None
         ns, tool_call_id, token = info
         self._reset_writer(token)
+        if ns is None or tool_call_id is None:
+            return None
+        return ns, tool_call_id
+
+    def _end(self, output: Any, *, run_id: UUID) -> None:
+        call = self._pop_call(run_id)
+        if call is None:
+            return
+        ns, tool_call_id = call
         self.stream(
             (
                 ns,
@@ -179,11 +192,10 @@ class StreamToolCallHandler(BaseCallbackHandler, _StreamingCallbackHandler):
         )
 
     def _error(self, error: BaseException, *, run_id: UUID) -> None:
-        info = self._run_to_call.pop(run_id, None)
-        if info is None:
+        call = self._pop_call(run_id)
+        if call is None:
             return
-        ns, tool_call_id, token = info
-        self._reset_writer(token)
+        ns, tool_call_id = call
         # An interrupted or drained tool is paused, not failed: it runs again
         # on resume and reports its start and end then.
         if isinstance(error, (GraphInterrupt, GraphDrained)):
