@@ -18,16 +18,29 @@ from langgraph.checkpoint.base import (
     CheckpointTuple,
     DeltaChannelHistory,
     SerializerProtocol,
+    TranscriptConflictError,
     get_checkpoint_id,
     get_checkpoint_metadata,
 )
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+from langgraph.checkpoint.serde.types import _Transcript, _TranscriptRef
 
 from langgraph.checkpoint.sqlite._delta import (
     DELTA_STAGE1_SQL,
     build_delta_channels_writes_history,
     build_delta_stage2_sql,
     step_walk_with_row,
+)
+from langgraph.checkpoint.sqlite._transcript import (
+    DELETE_THREAD_TRANSCRIPTS,
+    INSERT_CHECKPOINT,
+    INSERT_ENTRY,
+    INSERT_TRANSCRIPT,
+    TRANSCRIPT_TABLES,
+    holds_transcript,
+    plan_get,
+    plan_put,
+    run_sync,
 )
 from langgraph.checkpoint.sqlite.utils import (
     load_pending_writes,
@@ -167,6 +180,7 @@ class SqliteSaver(BaseCheckpointSaver[str]):
                 PRIMARY KEY (thread_id, checkpoint_ns, checkpoint_id, task_id, idx)
             );
             """
+            + TRANSCRIPT_TABLES
         )
         # sqlite has no ADD COLUMN IF NOT EXISTS; this migrates databases
         # created before `task_path` existed and is a no-op on the rest.
@@ -430,23 +444,53 @@ class SqliteSaver(BaseCheckpointSaver[str]):
         """
         thread_id = config["configurable"]["thread_id"]
         checkpoint_ns = config["configurable"]["checkpoint_ns"]
-        type_, serialized_checkpoint = self.serde.dumps_typed(checkpoint)
         serialized_metadata = json.dumps(
             get_checkpoint_metadata(config, metadata), ensure_ascii=False
         ).encode("utf-8", "ignore")
-        with self.cursor() as cur:
-            cur.execute(
-                "INSERT OR REPLACE INTO checkpoints (thread_id, checkpoint_ns, checkpoint_id, parent_checkpoint_id, type, checkpoint, metadata) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (
-                    str(config["configurable"]["thread_id"]),
-                    checkpoint_ns,
-                    checkpoint["id"],
-                    config["configurable"].get("checkpoint_id"),
-                    type_,
-                    serialized_checkpoint,
-                    serialized_metadata,
-                ),
-            )
+        row = (
+            str(config["configurable"]["thread_id"]),
+            checkpoint_ns,
+            checkpoint["id"],
+            config["configurable"].get("checkpoint_id"),
+        )
+        if not holds_transcript(checkpoint["channel_values"]):
+            type_, serialized_checkpoint = self.serde.dumps_typed(checkpoint)
+            with self.cursor() as cur:
+                cur.execute(
+                    INSERT_CHECKPOINT,
+                    (*row, type_, serialized_checkpoint, serialized_metadata),
+                )
+        else:
+            with self.cursor() as cur:
+                # Check the transcript writes and store their entries in the
+                # checkpoint's transaction, as `InMemorySaver` does.
+                plan = run_sync(
+                    plan_put(
+                        self.serde,
+                        config,
+                        checkpoint["id"],
+                        checkpoint["channel_values"],
+                        new_versions,
+                    ),
+                    cur,
+                )
+                type_, serialized_checkpoint = self.serde.dumps_typed(
+                    {**checkpoint, "channel_values": plan.values}
+                )
+                try:
+                    cur.executemany(INSERT_TRANSCRIPT, plan.transcripts)
+                    cur.executemany(INSERT_ENTRY, plan.entries)
+                    cur.execute(
+                        INSERT_CHECKPOINT,
+                        (*row, type_, serialized_checkpoint, serialized_metadata),
+                    )
+                except sqlite3.IntegrityError as e:
+                    # Another writer stored an entry at one of these seqs first.
+                    self.conn.rollback()
+                    raise TranscriptConflictError(str(e)) from e
+                except BaseException:
+                    self.conn.rollback()
+                    raise
         return {
             "configurable": {
                 "thread_id": thread_id,
@@ -513,6 +557,20 @@ class SqliteSaver(BaseCheckpointSaver[str]):
                 "DELETE FROM writes WHERE thread_id = ?",
                 (str(thread_id),),
             )
+            for query in DELETE_THREAD_TRANSCRIPTS:
+                cur.execute(query, (str(thread_id),))
+
+    def get_transcript(
+        self, *, config: RunnableConfig, ref: _TranscriptRef
+    ) -> _Transcript:
+        """Read a transcript up to `ref.head` in the thread and namespace of `config`.
+
+        !!! warning "Beta"
+
+            Part of transcript support; in beta.
+        """
+        with self.cursor(transaction=False) as cur:
+            return run_sync(plan_get(self.serde, config, ref), cur)
 
     def get_delta_channel_history(
         self, *, config: RunnableConfig, channels: Sequence[str]

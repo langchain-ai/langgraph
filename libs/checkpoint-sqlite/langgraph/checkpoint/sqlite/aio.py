@@ -26,16 +26,29 @@ from langgraph.checkpoint.base import (
     CheckpointTuple,
     DeltaChannelHistory,
     SerializerProtocol,
+    TranscriptConflictError,
     get_checkpoint_id,
     get_checkpoint_metadata,
 )
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+from langgraph.checkpoint.serde.types import _Transcript, _TranscriptRef
 
 from langgraph.checkpoint.sqlite._delta import (
     DELTA_STAGE1_SQL,
     build_delta_channels_writes_history,
     build_delta_stage2_sql,
     step_walk_with_row,
+)
+from langgraph.checkpoint.sqlite._transcript import (
+    DELETE_THREAD_TRANSCRIPTS,
+    INSERT_CHECKPOINT,
+    INSERT_ENTRY,
+    INSERT_TRANSCRIPT,
+    TRANSCRIPT_TABLES,
+    holds_transcript,
+    plan_get,
+    plan_put,
+    run_async,
 )
 from langgraph.checkpoint.sqlite.utils import (
     load_pending_writes,
@@ -291,6 +304,24 @@ class AsyncSqliteSaver(BaseCheckpointSaver[str]):
             self.adelete_thread(thread_id), self.loop
         ).result()
 
+    def get_transcript(
+        self, *, config: RunnableConfig, ref: _TranscriptRef
+    ) -> _Transcript:
+        """Sync bridge to `aget_transcript`, with the same guard as `get_tuple`."""
+        try:
+            if asyncio.get_running_loop() is self.loop:
+                raise asyncio.InvalidStateError(
+                    "Synchronous calls to AsyncSqliteSaver are only allowed from a "
+                    "different thread. From the main thread, use the async interface. "
+                    "For example, use `await checkpointer.aget_transcript(...)` or "
+                    "`await graph.ainvoke(...)`."
+                )
+        except RuntimeError:
+            pass
+        return asyncio.run_coroutine_threadsafe(
+            self.aget_transcript(config=config, ref=ref), self.loop
+        ).result()
+
     def get_delta_channel_history(
         self, *, config: RunnableConfig, channels: Sequence[str]
     ) -> Mapping[str, DeltaChannelHistory]:
@@ -351,6 +382,7 @@ class AsyncSqliteSaver(BaseCheckpointSaver[str]):
                     PRIMARY KEY (thread_id, checkpoint_ns, checkpoint_id, task_id, idx)
                 );
                 """
+                + TRANSCRIPT_TABLES
             ):
                 await self.conn.commit()
 
@@ -552,26 +584,57 @@ class AsyncSqliteSaver(BaseCheckpointSaver[str]):
         await self.setup()
         thread_id = config["configurable"]["thread_id"]
         checkpoint_ns = config["configurable"]["checkpoint_ns"]
-        type_, serialized_checkpoint = self.serde.dumps_typed(checkpoint)
         serialized_metadata = json.dumps(
             get_checkpoint_metadata(config, metadata), ensure_ascii=False
         ).encode("utf-8", "ignore")
-        async with (
-            self.lock,
-            self.conn.execute(
-                "INSERT OR REPLACE INTO checkpoints (thread_id, checkpoint_ns, checkpoint_id, parent_checkpoint_id, type, checkpoint, metadata) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (
-                    str(config["configurable"]["thread_id"]),
-                    checkpoint_ns,
-                    checkpoint["id"],
-                    config["configurable"].get("checkpoint_id"),
-                    type_,
-                    serialized_checkpoint,
-                    serialized_metadata,
+        row = (
+            str(config["configurable"]["thread_id"]),
+            checkpoint_ns,
+            checkpoint["id"],
+            config["configurable"].get("checkpoint_id"),
+        )
+        if not holds_transcript(checkpoint["channel_values"]):
+            type_, serialized_checkpoint = self.serde.dumps_typed(checkpoint)
+            async with (
+                self.lock,
+                self.conn.execute(
+                    INSERT_CHECKPOINT,
+                    (*row, type_, serialized_checkpoint, serialized_metadata),
                 ),
-            ),
-        ):
-            await self.conn.commit()
+            ):
+                await self.conn.commit()
+        else:
+            async with self.lock, self.conn.cursor() as cur:
+                # Check the transcript writes and store their entries in the
+                # checkpoint's transaction, as `InMemorySaver` does.
+                plan = await run_async(
+                    plan_put(
+                        self.serde,
+                        config,
+                        checkpoint["id"],
+                        checkpoint["channel_values"],
+                        new_versions,
+                    ),
+                    cur,
+                )
+                type_, serialized_checkpoint = self.serde.dumps_typed(
+                    {**checkpoint, "channel_values": plan.values}
+                )
+                try:
+                    await cur.executemany(INSERT_TRANSCRIPT, plan.transcripts)
+                    await cur.executemany(INSERT_ENTRY, plan.entries)
+                    await cur.execute(
+                        INSERT_CHECKPOINT,
+                        (*row, type_, serialized_checkpoint, serialized_metadata),
+                    )
+                except aiosqlite.IntegrityError as e:
+                    # Another writer stored an entry at one of these seqs first.
+                    await self.conn.rollback()
+                    raise TranscriptConflictError(str(e)) from e
+                except BaseException:
+                    await self.conn.rollback()
+                    raise
+                await self.conn.commit()
         return {
             "configurable": {
                 "thread_id": thread_id,
@@ -640,7 +703,22 @@ class AsyncSqliteSaver(BaseCheckpointSaver[str]):
                 "DELETE FROM writes WHERE thread_id = ?",
                 (str(thread_id),),
             )
+            for query in DELETE_THREAD_TRANSCRIPTS:
+                await cur.execute(query, (str(thread_id),))
             await self.conn.commit()
+
+    async def aget_transcript(
+        self, *, config: RunnableConfig, ref: _TranscriptRef
+    ) -> _Transcript:
+        """Read a transcript up to `ref.head` in the thread and namespace of `config`.
+
+        !!! warning "Beta"
+
+            Part of transcript support; in beta.
+        """
+        await self.setup()
+        async with self.lock, self.conn.cursor() as cur:
+            return await run_async(plan_get(self.serde, config, ref), cur)
 
     async def aget_delta_channel_history(
         self, *, config: RunnableConfig, channels: Sequence[str]
