@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import queue
 import time
 from collections.abc import Generator
 from typing import Any, cast
@@ -634,3 +635,86 @@ def test_sync_tool_calls_interleaved_concurrent_calls_both_surface():
             for call in thread.tool_calls:
                 seen.append(call.tool_call_id)
     assert sorted(seen) == ["call-a", "call-b"]
+
+
+def test_sync_tool_call_handle_overflow_deltas_finish_and_fail_do_not_raise(
+    caplog: pytest.LogCaptureFixture,
+):
+    """Overflowing unread deltas must not raise queue.Full, warn once, and terminate cleanly."""
+    handle_ok = SyncToolCallHandle(
+        tool_call_id="tc-ok", name="search", max_queue_size=4
+    )
+    with caplog.at_level("WARNING", logger="langgraph_sdk._sync.stream"):
+        for i in range(10):
+            handle_ok._push_delta(f"chunk-{i}")
+    handle_ok._finish({"ok": True})
+
+    assert handle_ok.done is True
+    assert handle_ok.output == {"ok": True}
+    assert list(handle_ok.deltas) == ["chunk-0", "chunk-1", "chunk-2", "chunk-3"]
+    assert len([r for r in caplog.records if "tc-ok" in r.message]) == 1
+
+    handle_err = SyncToolCallHandle(
+        tool_call_id="tc-err", name="search", max_queue_size=1
+    )
+    handle_err._push_delta("only-one")
+    handle_err._push_delta("dropped")
+    handle_err._fail(RuntimeError("tool failed"))
+
+    assert handle_err.done is True
+    assert list(handle_err.deltas) == ["only-one"]
+    with pytest.raises(RuntimeError, match="tool failed"):
+        _ = handle_err.output
+
+
+def test_sync_tool_call_handle_delta_iter_does_not_drop_final_delta_on_completion_race(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A final delta + _finish() racing after get_nowait() raises Empty must still be yielded."""
+    handle = SyncToolCallHandle(tool_call_id="tc-race", name="search", max_queue_size=4)
+    real_get_nowait = handle._deltas.get_nowait
+    triggered = False
+
+    def racing_get_nowait() -> str | None:
+        nonlocal triggered
+        try:
+            return real_get_nowait()
+        except queue.Empty:
+            if not triggered:
+                triggered = True
+                handle._push_delta("final-delta")
+                handle._finish({"ok": True})
+            raise
+
+    monkeypatch.setattr(handle._deltas, "get_nowait", racing_get_nowait)
+    assert list(handle.deltas) == ["final-delta"]
+    assert handle.output == {"ok": True}
+
+
+def test_sync_tool_calls_projection_handles_over_1024_unread_deltas():
+    """End-to-end sync projection must not raise queue.Full when >=1024 deltas arrive unread."""
+    events = [
+        lifecycle_started_event(seq=0),
+        tool_started_event(seq=1, tool_call_id="call-big", tool_name="stream_logs"),
+        *(
+            tool_output_delta_event(seq=2 + i, tool_call_id="call-big", delta=f"d-{i}")
+            for i in range(1030)
+        ),
+        tool_finished_event(seq=1032, tool_call_id="call-big", output={"lines": 1030}),
+        lifecycle_completed_event(seq=1033),
+    ]
+    fake = SyncFakeServer()
+    fake.script(events)
+    fake.set_state({})
+    with httpx.Client(transport=fake.transport, base_url="http://test") as raw:
+        threads = SyncThreadsClient(SyncHttpClient(raw))
+        with threads.stream(thread_id="t-1", assistant_id="agent") as thread:
+            thread.run.start(input={})
+            calls = list(thread.tool_calls)
+
+    assert len(calls) == 1
+    assert calls[0].output == {"lines": 1030}
+    drained = list(calls[0].deltas)
+    assert len(drained) == 1024
+    assert drained[0] == "d-0"
+    assert drained[-1] == "d-1023"

@@ -998,6 +998,7 @@ class ToolCallHandle:
         self.output: asyncio.Future[Any] = loop.create_future()
         self._deltas: asyncio.Queue[str | None] = asyncio.Queue(maxsize=max_queue_size)
         self._deltas_consumed = False
+        self._deltas_overflow_warned = False
 
     @property
     def deltas(self) -> AsyncIterator[str]:
@@ -1016,7 +1017,13 @@ class ToolCallHandle:
 
     async def _delta_iter(self) -> AsyncGenerator[str, None]:
         while True:
-            item = await self._deltas.get()
+            done = self.done
+            try:
+                item = self._deltas.get_nowait()
+            except asyncio.QueueEmpty:
+                if done:
+                    return
+                item = await self._deltas.get()
             if item is None:
                 return  # errors surface via output, not deltas
             yield item
@@ -1024,7 +1031,18 @@ class ToolCallHandle:
     def _push_delta(self, delta: str) -> None:
         if self.done:
             return
-        self._deltas.put_nowait(delta)
+        try:
+            self._deltas.put_nowait(delta)
+        except asyncio.QueueFull:
+            if not self._deltas_overflow_warned:
+                self._deltas_overflow_warned = True
+                logger.warning(
+                    "Tool call %s (%s) delta queue is full (maxsize=%d); "
+                    "dropping unread deltas.",
+                    self.tool_call_id,
+                    self.name,
+                    self._deltas.maxsize,
+                )
 
     def _finish(self, output: Any) -> None:
         if self.done:
@@ -1032,7 +1050,8 @@ class ToolCallHandle:
         self.done = True
         if not self.output.done():
             self.output.set_result(output)
-        self._deltas.put_nowait(None)
+        with contextlib.suppress(asyncio.QueueFull):
+            self._deltas.put_nowait(None)
 
     def _fail(self, err: BaseException) -> None:
         if self.done:
@@ -1041,7 +1060,8 @@ class ToolCallHandle:
         self.error = err
         if not self.output.done():
             self.output.set_exception(err)
-        self._deltas.put_nowait(None)
+        with contextlib.suppress(asyncio.QueueFull):
+            self._deltas.put_nowait(None)
 
 
 class _ToolCallsProjection:

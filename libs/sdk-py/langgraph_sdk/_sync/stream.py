@@ -13,6 +13,7 @@ Sync mirror of `libs/sdk-py/langgraph_sdk/_async/stream.py`.
 from __future__ import annotations
 
 import contextlib
+import logging
 import queue
 import threading
 from collections.abc import Iterator, Mapping
@@ -51,6 +52,8 @@ from langgraph_sdk.stream.transport import (
     SyncProtocolTransport,
     SyncProtocolWebSocketTransport,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class InterruptPayload(TypedDict):
@@ -497,6 +500,7 @@ class SyncToolCallHandle:
         self._result: _BlockingResult = _BlockingResult()
         self._deltas: queue.Queue[str | None] = queue.Queue(maxsize=max_queue_size)
         self._deltas_consumed: bool = False
+        self._deltas_overflow_warned: bool = False
 
     @property
     def output(self) -> Any:
@@ -520,7 +524,13 @@ class SyncToolCallHandle:
 
     def _delta_iter(self) -> Iterator[str]:
         while True:
-            item = self._deltas.get()
+            done = self.done
+            try:
+                item = self._deltas.get_nowait()
+            except queue.Empty:
+                if done:
+                    return
+                item = self._deltas.get()
             if item is None:
                 return
             yield item
@@ -528,14 +538,26 @@ class SyncToolCallHandle:
     def _push_delta(self, delta: str) -> None:
         if self.done:
             return
-        self._deltas.put_nowait(delta)
+        try:
+            self._deltas.put_nowait(delta)
+        except queue.Full:
+            if not self._deltas_overflow_warned:
+                self._deltas_overflow_warned = True
+                logger.warning(
+                    "Tool call %s (%s) delta queue is full (maxsize=%d); "
+                    "dropping unread deltas.",
+                    self.tool_call_id,
+                    self.name,
+                    self._deltas.maxsize,
+                )
 
     def _finish(self, output: Any) -> None:
         if self.done:
             return
         self.done = True
         self._result.set_result(output)
-        self._deltas.put_nowait(None)
+        with contextlib.suppress(queue.Full):
+            self._deltas.put_nowait(None)
 
     def _fail(self, err: BaseException) -> None:
         if self.done:
@@ -543,7 +565,8 @@ class SyncToolCallHandle:
         self.done = True
         self.error = err
         self._result.set_exception(err)
-        self._deltas.put_nowait(None)
+        with contextlib.suppress(queue.Full):
+            self._deltas.put_nowait(None)
 
 
 class _SyncToolCallsProjection:

@@ -268,3 +268,70 @@ def test_tool_call_handle_deltas_single_consumer_guard():
             _ = handle.deltas
 
     asyncio.run(_run())
+
+
+async def test_tool_call_handle_overflow_deltas_finish_and_fail_do_not_raise(
+    caplog: pytest.LogCaptureFixture,
+):
+    """Overflowing unread deltas must not crash _push_delta/_finish/_fail or hang iteration."""
+    handle_ok = ToolCallHandle(tool_call_id="tc-ok", name="search", max_queue_size=4)
+    with caplog.at_level("WARNING", logger="langgraph_sdk._async.stream"):
+        for i in range(10):
+            handle_ok._push_delta(f"chunk-{i}")
+    handle_ok._finish({"ok": True})
+
+    assert handle_ok.done is True
+    assert await handle_ok.output == {"ok": True}
+    deltas = await asyncio.wait_for(
+        _collect_async(handle_ok.deltas),
+        timeout=1.0,
+    )
+    assert deltas == ["chunk-0", "chunk-1", "chunk-2", "chunk-3"]
+    assert len([r for r in caplog.records if "tc-ok" in r.message]) == 1
+
+    handle_err = ToolCallHandle(tool_call_id="tc-err", name="search", max_queue_size=1)
+    handle_err._push_delta("only-one")
+    handle_err._push_delta("dropped")
+    handle_err._fail(RuntimeError("tool failed"))
+
+    assert handle_err.done is True
+    err_deltas = await asyncio.wait_for(
+        _collect_async(handle_err.deltas),
+        timeout=1.0,
+    )
+    assert err_deltas == ["only-one"]
+    with pytest.raises(RuntimeError, match="tool failed"):
+        await handle_err.output
+
+
+async def _collect_async(ait) -> list[str]:
+    return [item async for item in ait]
+
+
+async def test_tool_calls_projection_handles_over_1024_unread_deltas():
+    """End-to-end projection must not raise QueueFull when >=1024 deltas arrive unread."""
+    events = [
+        lifecycle_started_event(seq=0),
+        tool_started_event(seq=1, tool_call_id="call-big", tool_name="stream_logs"),
+        *(
+            tool_output_delta_event(seq=2 + i, tool_call_id="call-big", delta=f"d-{i}")
+            for i in range(1030)
+        ),
+        tool_finished_event(seq=1032, tool_call_id="call-big", output={"lines": 1030}),
+        lifecycle_completed_event(seq=1033),
+    ]
+    fake = FakeServer()
+    fake.script(events)
+    asgi = httpx.ASGITransport(app=fake.app)
+    async with httpx.AsyncClient(transport=asgi, base_url="http://test") as raw:
+        threads = ThreadsClient(HttpClient(raw))
+        async with threads.stream(thread_id="t-1", assistant_id="agent") as thread:
+            await thread.run.start(input={})
+            calls = [call async for call in thread.tool_calls]
+
+    assert len(calls) == 1
+    assert await calls[0].output == {"lines": 1030}
+    drained = await asyncio.wait_for(_collect_async(calls[0].deltas), timeout=1.0)
+    assert len(drained) == 1024
+    assert drained[0] == "d-0"
+    assert drained[-1] == "d-1023"
