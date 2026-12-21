@@ -125,6 +125,10 @@ class ToolCallTransformer(StreamTransformer):
 
         stream: ToolCallStream | None
         if event_type == "tool-started":
+            if (
+                prev := self._active.pop(tool_call_id, None)
+            ) is not None and not prev.completed:
+                prev._finish(None)
             stream = self._new_stream(
                 tool_call_id,
                 data.get("tool_name", ""),
