@@ -270,14 +270,17 @@ class AsyncPostgresSaver(BasePostgresSaver):
             }
         }
 
-        # inline primitive values in checkpoint table
-        # others are stored in blobs table
+        # inline primitive values in checkpoint table only for the default
+        # unencrypted serializer; others are stored in blobs table via self.serde
+        inline_primitives = self._should_inline_primitives()
         blob_values = {}
         for k, v in checkpoint["channel_values"].items():
             if isinstance(v, _DeltaSnapshot):
                 blob_values[k] = copy["channel_values"].pop(k)
                 copy["channel_values"][k] = True
-            elif v is None or isinstance(v, (str, int, float, bool)):
+            elif inline_primitives and (
+                v is None or isinstance(v, (str, int, float, bool))
+            ):
                 pass
             else:
                 blob_values[k] = copy["channel_values"].pop(k)

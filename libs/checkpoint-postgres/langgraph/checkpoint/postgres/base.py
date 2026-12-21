@@ -16,6 +16,7 @@ from langgraph.checkpoint.base import (
     get_checkpoint_id,
     writes_sort_key,
 )
+from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from langgraph.checkpoint.serde.types import TASKS
 from psycopg import AsyncCursor, Cursor
 from psycopg.rows import DictRow
@@ -554,6 +555,13 @@ class BasePostgresSaver(BaseCheckpointSaver[str]):
     INSERT_CHECKPOINT_WRITES_SQL = INSERT_CHECKPOINT_WRITES_SQL
 
     supports_pipeline: bool
+
+    def _should_inline_primitives(self) -> bool:
+        # Only inline primitive channel values into JSONB for the default
+        # unencrypted JsonPlusSerializer. EncryptedSerializer and custom
+        # serializers must route all values through checkpoint_blobs so
+        # self.serde.dumps_typed() is never bypassed.
+        return type(self.serde) is JsonPlusSerializer
 
     def _migrate_pending_sends(
         self,
