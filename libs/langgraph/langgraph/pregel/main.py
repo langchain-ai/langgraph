@@ -879,8 +879,8 @@ class Pregel(
         if self.checkpointer is False:
             return None
         conf = config.get(CONF, {})
-        if CONFIG_KEY_CHECKPOINTER in conf:
-            checkpointer = conf[CONFIG_KEY_CHECKPOINTER]
+        if (parent_cp := conf.get(CONFIG_KEY_CHECKPOINTER)) is not None:
+            checkpointer = parent_cp
         elif self.checkpointer is True:
             raise RuntimeError("checkpointer=True cannot be used for root graphs.")
         else:
@@ -898,7 +898,11 @@ class Pregel(
     def _own_checkpoint_config(self, config: RunnableConfig) -> RunnableConfig:
         """A `checkpointer=True` subgraph keeps one history per thread, stored
         under its namespace with the task ids removed."""
-        if self.checkpointer is not True:
+        if self.checkpointer is not True and not (
+            isinstance(self.checkpointer, BaseCheckpointSaver)
+            and CONFIG_KEY_CHECKPOINTER in config[CONF]
+            and config[CONF].get(CONFIG_KEY_CHECKPOINTER) is None
+        ):
             return config
         ns = config[CONF].get(CONFIG_KEY_CHECKPOINT_NS, "")
         # Unlike `recast_checkpoint_ns`, keep the numeric parts: a task that
