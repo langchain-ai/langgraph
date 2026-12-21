@@ -1116,8 +1116,14 @@ class PregelLoop:
             if not writes and not resume_is_map:
                 raise EmptyInputError("Received empty Command input")
             # save writes
+            command_starts_new_turn = (
+                is_resuming
+                and not forks
+                and cast(Command, self.input).resume is None
+                and bool(writes.get(NULL_TASK_ID))
+            )
             for tid, ws in writes.items():
-                if forks:
+                if forks or (command_starts_new_turn and tid == NULL_TASK_ID):
                     # These skip `put_writes`, which gives messages their ids.
                     ensure_message_ids(self.specs, ws)
                     carried.extend((tid, c, v) for c, v in ws)
@@ -1132,6 +1138,17 @@ class PregelLoop:
             self._delta_channels_forced_snapshot.update(
                 delta_channels_with_pending_writes(self.specs, carried)
             )
+        else:
+            command_starts_new_turn = False
+        # proceed past previous checkpoint BEFORE applying incoming
+        # Command(goto=...) / Command(update=...) writes so interrupt_before
+        # still sees the newly triggered channels as updated.
+        if command_starts_new_turn:
+            self.checkpoint["versions_seen"].setdefault(INTERRUPT, {})
+            for k in self.channels:
+                if k in self.checkpoint["channel_versions"]:
+                    version = self.checkpoint["channel_versions"][k]
+                    self.checkpoint["versions_seen"][INTERRUPT][k] = version
         # apply NULL writes
         if null_writes := [
             w[1:]
@@ -1149,11 +1166,14 @@ class PregelLoop:
                 updated_channels.update(null_updated_channels)
         # proceed past previous checkpoint
         if is_resuming:
-            self.checkpoint["versions_seen"].setdefault(INTERRUPT, {})
-            for k in self.channels:
-                if k in self.checkpoint["channel_versions"]:
-                    version = self.checkpoint["channel_versions"][k]
-                    self.checkpoint["versions_seen"][INTERRUPT][k] = version
+            if command_starts_new_turn:
+                self._put_checkpoint({"source": "input"})
+            else:
+                self.checkpoint["versions_seen"].setdefault(INTERRUPT, {})
+                for k in self.channels:
+                    if k in self.checkpoint["channel_versions"]:
+                        version = self.checkpoint["channel_versions"][k]
+                        self.checkpoint["versions_seen"][INTERRUPT][k] = version
             # When time-traveling (replaying from a specific checkpoint),
             # save a fork checkpoint so the replayed execution creates a
             # new branch. Without this, if the execution hits an interrupt
