@@ -146,10 +146,10 @@ def _get_overwrite(value: Any) -> tuple[bool, Any]:
 
 
 def _operators_equal(a: Callable, b: Callable) -> bool:
-    """Return True if two reducer operators should be considered equal.
+    """Return True if two channel functions (reducers, `search_text`) match.
 
-    Lambdas all share the name '<lambda>' so identity comparison is
-    unreliable; treat any pairing that includes a lambda as equal.
+    An inline lambda in `Annotated` is a new object each time a subclass or
+    forward reference re-evaluates it, so any pairing with a lambda is equal.
     """
     lam = "<lambda>"
     if getattr(a, "__name__", None) == lam or getattr(b, "__name__", None) == lam:
