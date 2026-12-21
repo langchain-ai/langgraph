@@ -2958,3 +2958,334 @@ async def test_pregel_user_raised_cancellederror_fails_run():
     with pytest.raises(NodeCancelledError) as excinfo:
         await graph.ainvoke({"vals": []})
     assert excinfo.value.node == "boom"
+
+
+@pytest.mark.anyio
+async def test_timeout_retry_waits_for_timed_out_attempt_cleanup():
+    """Retry must not start while a timed-out attempt is still running async cleanup."""
+
+    class _S(TypedDict):
+        value: int
+
+    events: list[str] = []
+    attempt = 0
+    active = 0
+    max_active = 0
+
+    async def flaky(state: _S) -> _S:
+        nonlocal attempt, active, max_active
+        attempt += 1
+        current = attempt
+        active += 1
+        max_active = max(max_active, active)
+        events.append(f"attempt{current}: start")
+        try:
+            if current == 1:
+                await asyncio.sleep(10.0)
+            return {"value": 2}
+        except asyncio.CancelledError:
+            events.append(f"attempt{current}: cancelled")
+            await asyncio.sleep(0.15)
+            events.append(f"attempt{current}: cleanup_done")
+            raise
+        finally:
+            active -= 1
+
+    graph = (
+        StateGraph(_S)
+        .add_node(
+            "flaky",
+            flaky,
+            timeout=TimeoutPolicy(run_timeout=0.05),
+            retry_policy=RetryPolicy(
+                max_attempts=2, initial_interval=0.0, jitter=False
+            ),
+        )
+        .add_edge(START, "flaky")
+        .add_edge("flaky", END)
+        .compile()
+    )
+
+    result = await graph.ainvoke({"value": 0})
+    assert result == {"value": 2}
+    assert active == 0
+    assert max_active == 1
+    assert events == [
+        "attempt1: start",
+        "attempt1: cancelled",
+        "attempt1: cleanup_done",
+        "attempt2: start",
+    ]
+
+
+@pytest.mark.anyio
+async def test_timeout_error_handler_waits_for_timed_out_attempt_cleanup():
+    """With `max_attempts=1` and an `error_handler`, the handler must not run
+    until the timed-out attempt finishes async cleanup, and `finish=error`
+    must be emitted after cleanup and before the handler starts."""
+
+    class _S(TypedDict):
+        value: str
+
+    events: list[str] = []
+    active = 0
+    max_active = 0
+
+    async def slow(state: _S) -> _S:
+        nonlocal active, max_active
+        active += 1
+        max_active = max(max_active, active)
+        events.append("slow: start")
+        try:
+            await asyncio.sleep(10.0)
+            return {"value": "should-not-happen"}
+        except asyncio.CancelledError:
+            events.append("slow: cancelled")
+            await asyncio.sleep(0.15)
+            events.append("slow: cleanup_done")
+            raise
+        finally:
+            active -= 1
+
+    async def handler(state: _S, error: NodeError) -> _S:
+        nonlocal active, max_active
+        active += 1
+        max_active = max(max_active, active)
+        events.append(f"handler: {type(error.error).__name__}")
+        active -= 1
+        return {"value": "handled"}
+
+    def observer(ev: Any) -> None:
+        if ev.event == "finish":
+            events.append(f"observer: finish={ev.status}")
+
+    graph = (
+        StateGraph(_S)
+        .add_node(
+            "slow",
+            slow,
+            timeout=TimeoutPolicy(run_timeout=0.05),
+            retry_policy=RetryPolicy(
+                max_attempts=1, initial_interval=0.0, jitter=False
+            ),
+            error_handler=handler,
+        )
+        .add_edge(START, "slow")
+        .compile()
+    )
+
+    result = await graph.ainvoke(
+        {"value": ""},
+        config={"configurable": {CONFIG_KEY_TIMED_ATTEMPT_OBSERVER: observer}},
+    )
+    assert result == {"value": "handled"}
+    assert active == 0
+    assert max_active == 1
+    assert events == [
+        "slow: start",
+        "slow: cancelled",
+        "slow: cleanup_done",
+        "observer: finish=error",
+        "handler: NodeTimeoutError",
+    ]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_timeout_cleanup_exception_preserves_node_timeout_and_waits(
+    stream: bool,
+):
+    """If async cleanup raises a different exception, `NodeTimeoutError` still
+    drives retries, attempt 2 waits for cleanup, and no task exception leaks."""
+
+    events: list[str] = []
+    active = 0
+    max_active = 0
+    calls = 0
+
+    class FailingCleanupProc:
+        async def ainvoke(self, input: Any, config: RunnableConfig) -> str:
+            nonlocal active, max_active, calls
+            calls += 1
+            current = calls
+            active += 1
+            max_active = max(max_active, active)
+            events.append(f"attempt{current}: start")
+            try:
+                if current == 1:
+                    await asyncio.sleep(10.0)
+                return "ok"
+            except asyncio.CancelledError:
+                events.append(f"attempt{current}: cancelled")
+                await asyncio.sleep(0.1)
+                events.append(f"attempt{current}: cleanup_error")
+                raise RuntimeError("cleanup boom")
+            finally:
+                active -= 1
+
+        async def astream(
+            self, input: Any, config: RunnableConfig
+        ) -> AsyncIterator[str]:
+            yield await self.ainvoke(input, config)
+
+    loop = asyncio.get_running_loop()
+    loop_errors: list[dict[str, Any]] = []
+    prev_handler = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, ctx: loop_errors.append(ctx))
+    try:
+        policy = RetryPolicy(
+            max_attempts=2,
+            initial_interval=0.0,
+            jitter=False,
+            retry_on=NodeTimeoutError,
+        )
+        task = _make_task(
+            FailingCleanupProc(),
+            timeout=_idle_timeout(0.05),
+            retry_policy=(policy,),
+            name="cleanup-err",
+        )
+        result = await arun_with_retry(task, retry_policy=None, stream=stream)
+        assert result == (None if stream else "ok")
+        assert active == 0
+        assert max_active == 1
+        assert events == [
+            "attempt1: start",
+            "attempt1: cancelled",
+            "attempt1: cleanup_error",
+            "attempt2: start",
+        ]
+        # Give any background callbacks a turn to surface unretrieved errors.
+        await asyncio.sleep(0)
+        assert loop_errors == []
+    finally:
+        loop.set_exception_handler(prev_handler)
+
+
+@pytest.mark.anyio
+async def test_timeout_dual_watchdog_and_post_timeout_cleanup_return():
+    """With both `run_timeout` and `idle_timeout` set, cleanup returning a value
+    still waits to finish, discards the return value and stale writes, suppresses
+    post-timeout progress events, and leaks no watchdog exceptions."""
+
+    cleanup_done = False
+    observer_events: list[Any] = []
+
+    class StubbornCleanupProc:
+        async def ainvoke(self, input: Any, config: RunnableConfig) -> str:
+            nonlocal cleanup_done
+            runtime = config[CONF][CONFIG_KEY_RUNTIME]
+            try:
+                await asyncio.sleep(10.0)
+            except asyncio.CancelledError:
+                await asyncio.sleep(0.1)
+                runtime.heartbeat()
+                config[CONF][CONFIG_KEY_SEND]([("value", "stale")])
+                cleanup_done = True
+                return "late"
+            return "ok"
+
+    loop = asyncio.get_running_loop()
+    loop_errors: list[dict[str, Any]] = []
+    prev_handler = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, ctx: loop_errors.append(ctx))
+    try:
+        task = _make_task(
+            StubbornCleanupProc(),
+            timeout=TimeoutPolicy(run_timeout=0.05, idle_timeout=0.05),
+            name="dual-stubborn",
+        )
+        task.config[CONF][CONFIG_KEY_TIMED_ATTEMPT_OBSERVER] = observer_events.append
+        with pytest.raises(NodeTimeoutError) as excinfo:
+            await arun_with_retry(task, retry_policy=None)
+        assert excinfo.value.node == "dual-stubborn"
+        assert cleanup_done is True
+        assert task.writes == deque()
+        assert [ev.event for ev in observer_events] == ["start", "finish"]
+        assert observer_events[-1].status == "error"
+        await asyncio.sleep(0)
+        assert loop_errors == []
+    finally:
+        loop.set_exception_handler(prev_handler)
+
+
+@pytest.mark.anyio
+async def test_external_cancel_breaks_out_of_stuck_timeout_cleanup():
+    """External cancellation of the outer task must escape immediately if a
+    timed-out attempt is stuck in async cleanup, without leaking task exceptions."""
+
+    in_cleanup = asyncio.Event()
+    release_cleanup = asyncio.Event()
+
+    class StuckCleanupProc:
+        async def ainvoke(self, input: Any, config: RunnableConfig) -> str:
+            try:
+                await asyncio.sleep(10.0)
+            except asyncio.CancelledError:
+                in_cleanup.set()
+                try:
+                    await release_cleanup.wait()
+                except asyncio.CancelledError:
+                    await release_cleanup.wait()
+                raise RuntimeError("late cleanup error")
+            return "ok"
+
+    loop = asyncio.get_running_loop()
+    loop_errors: list[dict[str, Any]] = []
+    prev_handler = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, ctx: loop_errors.append(ctx))
+    try:
+        task = _make_task(
+            StuckCleanupProc(),
+            timeout=TimeoutPolicy(run_timeout=0.05),
+            name="stuck-cleanup",
+        )
+        outer = asyncio.create_task(arun_with_retry(task, retry_policy=None))
+        await asyncio.wait_for(in_cleanup.wait(), timeout=2.0)
+        outer.cancel("abort")
+        with pytest.raises(asyncio.CancelledError) as excinfo:
+            await asyncio.wait_for(outer, timeout=1.0)
+        assert excinfo.value.args == ("abort",)
+        release_cleanup.set()
+        await asyncio.sleep(0.05)
+        assert loop_errors == []
+    finally:
+        release_cleanup.set()
+        loop.set_exception_handler(prev_handler)
+
+
+@pytest.mark.anyio
+async def test_external_cancel_before_timeout_waits_for_cleanup_and_forwards_msg():
+    """External cancellation of a timed node before its timeout fires must
+    forward the cancel message and wait for the node's cleanup to unwind."""
+
+    started = asyncio.Event()
+    cleanup_done = False
+    seen_args: list[tuple[Any, ...]] = []
+
+    class CleanupProc:
+        async def ainvoke(self, input: Any, config: RunnableConfig) -> str:
+            nonlocal cleanup_done
+            started.set()
+            try:
+                await asyncio.sleep(10.0)
+            except asyncio.CancelledError as exc:
+                seen_args.append(exc.args)
+                await asyncio.sleep(0.05)
+                cleanup_done = True
+                raise
+            return "ok"
+
+    task = _make_task(
+        CleanupProc(),
+        timeout=TimeoutPolicy(run_timeout=10.0),
+        name="cancel-before-timeout",
+    )
+    outer = asyncio.create_task(arun_with_retry(task, retry_policy=None))
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+    outer.cancel("stop")
+    with pytest.raises(asyncio.CancelledError) as excinfo:
+        await asyncio.wait_for(outer, timeout=2.0)
+    assert excinfo.value.args == ("stop",)
+    assert cleanup_done is True
+    assert seen_args == [("stop",)]

@@ -192,6 +192,8 @@ class _TimedAttemptScope:
         # Avoid locking this hot progress path. We accept a small race window in
         # timestamp ordering because idle_timeout is expected to be coarse compared
         # with scheduler/thread timing.
+        if not self._active:
+            return
         now = time.monotonic()
         self._last_progress = now
         if self._on_progress is None:
@@ -332,6 +334,16 @@ def _drain_cancelled(task: asyncio.Task[Any]) -> None:
         task.exception()
 
 
+def _cancel_watchdogs(watchdogs: dict[asyncio.Task[None], Any]) -> None:
+    for watchdog in watchdogs:
+        if not watchdog.done():
+            watchdog.cancel()
+            watchdog.add_done_callback(_drain_cancelled)
+        else:
+            _drain_cancelled(watchdog)
+    watchdogs.clear()
+
+
 def _start_timed_attempt(
     task: PregelExecutableTask, config: RunnableConfig, timeout: _ResolvedTimeout
 ) -> _AttemptContext | None:
@@ -457,6 +469,7 @@ async def _arun_with_timeout(
         )
     if run_timeout_s is not None:
         watchdogs[asyncio.create_task(_run_timeout_watchdog(run_timeout_s))] = "run"
+    timed_out = False
     try:
         done, _ = await asyncio.wait(
             {bg, *watchdogs}, return_when=asyncio.FIRST_COMPLETED
@@ -470,6 +483,7 @@ async def _arun_with_timeout(
             for watchdog in watchdogs:
                 with suppress(asyncio.CancelledError, asyncio.TimeoutError):
                     await watchdog
+            watchdogs.clear()
             return await bg
         # bg was not in `done`, so every member of `done` is one of our
         # watchdogs. Only a watchdog's TimeoutError converts to
@@ -480,11 +494,22 @@ async def _arun_with_timeout(
             try:
                 await watchdog
             except TimeoutError as exc:
+                timed_out = True
                 elapsed = time.monotonic() - start
                 scope.close()
                 task.writes.clear()
+                _cancel_watchdogs(watchdogs)
                 bg.cancel()
-                bg.add_done_callback(_drain_cancelled)
+                # Wait for the cancelled attempt to unwind before raising so a
+                # subsequent retry or error handler cannot overlap with its
+                # async cleanup. Using `asyncio.wait` keeps external
+                # cancellation of this task responsive even if `bg` ignores
+                # cancellation.
+                await asyncio.wait({bg})
+                if not bg.cancelled():
+                    bg_exc = bg.exception()
+                    if bg_exc is not None and not isinstance(bg_exc, Exception):
+                        raise bg_exc
                 raise NodeTimeoutError(
                     task.name,
                     elapsed,
@@ -496,17 +521,33 @@ async def _arun_with_timeout(
                 f"{kind} timeout watchdog completed without raising TimeoutError"
             )
         raise RuntimeError("timeout wait completed without task or watchdog")
-    except asyncio.CancelledError:
+    except asyncio.CancelledError as cancel_exc:
         scope.close()
-        bg.cancel()
-        for watchdog in watchdogs:
-            watchdog.cancel()
-        bg.add_done_callback(_drain_cancelled)
+        _cancel_watchdogs(watchdogs)
+        if not bg.done():
+            bg.cancel(cancel_exc.args[0] if cancel_exc.args else None)
+            if not timed_out:
+                try:
+                    await asyncio.wait({bg})
+                except asyncio.CancelledError as inner_cancel_exc:
+                    if not bg.done():
+                        bg.cancel(
+                            inner_cancel_exc.args[0] if inner_cancel_exc.args else None
+                        )
+                        bg.add_done_callback(_drain_cancelled)
+                    else:
+                        _drain_cancelled(bg)
+                    raise
+            if not bg.done():
+                bg.add_done_callback(_drain_cancelled)
+            else:
+                _drain_cancelled(bg)
+        elif not bg.cancelled():
+            _drain_cancelled(bg)
         raise
     finally:
         scope.close()
-        for watchdog in watchdogs:
-            watchdog.cancel()
+        _cancel_watchdogs(watchdogs)
 
 
 def _ensure_execution_info(
