@@ -759,7 +759,10 @@ async def arun_with_retry(
                 try:
                     # this command is for the current graph, handle it
                     for w in task.writers:
-                        w.invoke(cmd, config)
+                        if hasattr(w, "ainvoke"):
+                            await w.ainvoke(cmd, config)
+                        else:
+                            w.invoke(cmd, config)
                 except Exception as writer_exc:
                     _finish_timed_attempt(config, attempt_ctx, writer_exc)
                     raise

@@ -10,6 +10,10 @@ from langgraph.types import Command
 pytestmark = pytest.mark.anyio
 
 
+class ParentCommandState(TypedDict):
+    x: int
+
+
 async def test_parent_command_from_nested_subgraph() -> None:
     class ParentState(TypedDict):
         jump_from_idx: int
@@ -55,3 +59,31 @@ async def test_parent_command_from_nested_subgraph() -> None:
 
     assert await graph.ainvoke({"jump_from_idx": 1}) == {"jump_from_idx": 1}
     assert await graph.ainvoke({"jump_from_idx": 2}) == {"jump_from_idx": 2}
+
+
+async def test_parent_command_runs_async_conditional_edge() -> None:
+    async def child_node(state: ParentCommandState) -> Command:
+        return Command(graph=Command.PARENT, update={"x": 99})
+
+    child = (
+        StateGraph(ParentCommandState)
+        .add_node("child", child_node)
+        .add_edge(START, "child")
+        .compile()
+    )
+    routed_states: list[int] = []
+
+    async def async_router(state: ParentCommandState) -> str:
+        routed_states.append(state["x"])
+        return END
+
+    parent = (
+        StateGraph(ParentCommandState)
+        .add_node("sub", child)
+        .add_edge(START, "sub")
+        .add_conditional_edges("sub", async_router)
+        .compile()
+    )
+
+    assert await parent.ainvoke({"x": 1}) == {"x": 99}
+    assert routed_states == [99]
