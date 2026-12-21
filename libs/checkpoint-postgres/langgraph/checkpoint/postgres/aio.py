@@ -31,6 +31,7 @@ from langgraph.checkpoint.postgres.base import (
     PRUNE_STRATEGIES,
     BasePostgresSaver,
     _aexecute,
+    _build_delta_stage1_by_ids_sql,
     _build_delta_stage1_sql,
     _build_delta_stage2_sql,
     _DeltaStage2Row,
@@ -532,6 +533,52 @@ class AsyncPostgresSaver(BasePostgresSaver):
                     break
                 cursor = oldest
                 stage1_sql = _build_delta_stage1_sql(channels, paged=True)
+
+            if len(seeded) < len(channels):
+                missing_ids = [
+                    cid
+                    for ch, cid in walk_cursor_by_ch.items()
+                    if ch not in seeded and cid is not None and cid not in parent_of
+                ]
+                if missing_ids:
+                    by_ids_sql = _build_delta_stage1_by_ids_sql(channels)
+                    while missing_ids and len(seeded) < len(channels):
+                        lookup_params: list[Any] = []
+                        for ch in channels:
+                            lookup_params.extend([ch, ch, ch, ch])
+                        lookup_params.extend([thread_id, checkpoint_ns, missing_ids])
+                        await cur.execute(by_ids_sql, lookup_params)
+                        rows = await cur.fetchall()
+                        if not rows:
+                            break
+                        self._ingest_stage1_page(
+                            cast("list[Mapping[str, Any]]", rows),
+                            channels,
+                            parent_of,
+                            ver_by_i_by_cid,
+                            hb_by_i_by_cid,
+                            inline_by_i_by_cid,
+                        )
+                        self._try_advance_walks(
+                            checkpoint_id,
+                            channels,
+                            parent_of,
+                            ver_by_i_by_cid,
+                            hb_by_i_by_cid,
+                            inline_by_i_by_cid,
+                            chain_by_ch,
+                            seed_ver_by_ch,
+                            seed_inline_by_ch,
+                            walk_cursor_by_ch,
+                            seeded,
+                        )
+                        missing_ids = [
+                            cid
+                            for ch, cid in walk_cursor_by_ch.items()
+                            if ch not in seeded
+                            and cid is not None
+                            and cid not in parent_of
+                        ]
 
         channels_with_chain = [ch for ch in channels if chain_by_ch[ch]]
         channels_with_seed = [ch for ch in channels if seed_ver_by_ch[ch] is not None]

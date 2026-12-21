@@ -494,6 +494,18 @@ def _build_delta_stage1_sql(
     return sql
 
 
+def _build_delta_stage1_by_ids_sql(channels: Sequence[str]) -> str:
+    """Build stage 1 SQL fetching specific ancestor checkpoint_ids by PK.
+
+    Used as a fallback when a parent_checkpoint_id sorts lexicographically
+    greater than its child checkpoint_id and was therefore excluded by the
+    paged `checkpoint_id <= cursor` scan.
+    """
+    return (
+        _build_delta_stage1_sql(channels, paged=False) + " AND checkpoint_id = ANY(%s)"
+    )
+
+
 def _build_delta_stage2_sql(
     *,
     channels_with_chain: Sequence[str],
