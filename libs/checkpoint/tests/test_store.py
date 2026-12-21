@@ -78,11 +78,11 @@ async def test_async_batch_store_resilience() -> None:
 def test_dedupe_ops_maps_repeated_reads_and_puts_to_one_op() -> None:
     ops = [
         GetOp(("a",), "k"),
-        PutOp(("a",), "k", {"v": 1}),
         GetOp(("a",), "k"),
-        SearchOp(("a",), filter={"x": 1}),
-        SearchOp(("a",), filter={"x": 1}),
+        PutOp(("a",), "k", {"v": 1}),
         PutOp(("a",), "k", {"v": 2}),
+        SearchOp(("a",), filter={"x": 1}),
+        SearchOp(("a",), filter={"x": 1}),
         GetOp(("b",), "k"),
         ListNamespacesOp(match_conditions=(MatchCondition("prefix", ("a",)),)),
         ListNamespacesOp(match_conditions=(MatchCondition("prefix", ("a",)),)),
@@ -95,7 +95,26 @@ def test_dedupe_ops_maps_repeated_reads_and_puts_to_one_op() -> None:
         GetOp(("b",), "k"),
         ListNamespacesOp(match_conditions=(MatchCondition("prefix", ("a",)),)),
     ]
-    assert listen == [0, 1, 0, 2, 2, 1, 3, 4, 4]
+    assert listen == [0, 0, 1, 1, 2, 2, 3, 4, 4]
+
+
+def test_dedupe_ops_preserves_read_after_write_and_write_after_read_order() -> None:
+    ops = [
+        GetOp(("a",), "k"),
+        PutOp(("a",), "k", {"v": 1}),
+        GetOp(("a",), "k"),
+        PutOp(("a",), "k", {"v": 2}),
+        GetOp(("a",), "k"),
+    ]
+    listen, dedupped = _dedupe_ops(ops)
+    assert dedupped == [
+        GetOp(("a",), "k"),
+        PutOp(("a",), "k", {"v": 1}),
+        GetOp(("a",), "k"),
+        PutOp(("a",), "k", {"v": 2}),
+        GetOp(("a",), "k"),
+    ]
+    assert listen == [0, 1, 2, 3, 4]
 
 
 def test_get_text_at_path() -> None:

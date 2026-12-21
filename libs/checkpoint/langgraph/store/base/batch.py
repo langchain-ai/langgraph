@@ -303,23 +303,44 @@ def _dedupe_ops(values: list[Op]) -> tuple[list[int] | None, list[Op]]:
     listen: list[int] = []
     puts: dict[tuple[tuple[str, ...], str], int] = {}
     reads: dict[Op, int] = {}
+    unhashable_reads: list[tuple[Op, int]] = []
 
     for op in values:
         if isinstance(op, (GetOp, SearchOp, ListNamespacesOp)):
             try:
                 ix = reads.setdefault(op, len(dedupped))
             except TypeError:  # an op holding a dict or a list is unhashable
-                try:
-                    ix = dedupped.index(op)
-                except ValueError:
-                    ix = len(dedupped)
+                ix = next(
+                    (idx for prev_op, idx in unhashable_reads if prev_op == op),
+                    len(dedupped),
+                )
+                if ix == len(dedupped):
+                    unhashable_reads.append((op, ix))
             if ix == len(dedupped):
                 dedupped.append(op)
             listen.append(ix)
+            # Prevent later PutOps from overwriting an earlier PutOp in place
+            # ahead of this read.
+            if isinstance(op, GetOp):
+                puts.pop((op.namespace, op.key), None)
+            else:
+                puts.clear()
         elif isinstance(op, PutOp):
             putkey = (op.namespace, op.key)
+            # Invalidate cached reads that could be affected by this write so
+            # subsequent reads observe the updated value.
+            reads = {
+                r: rix
+                for r, rix in reads.items()
+                if isinstance(r, GetOp) and (r.namespace, r.key) != putkey
+            }
+            unhashable_reads = [
+                (r, rix)
+                for r, rix in unhashable_reads
+                if isinstance(r, GetOp) and (r.namespace, r.key) != putkey
+            ]
             if putkey in puts:
-                # Overwrite previous put
+                # Overwrite previous put (safe: no read occurred in between)
                 ix = puts[putkey]
                 dedupped[ix] = op
                 listen.append(ix)
@@ -329,6 +350,9 @@ def _dedupe_ops(values: list[Op]) -> tuple[list[int] | None, list[Op]]:
                 dedupped.append(op)
 
         else:  # Any new ops will be treated regularly
+            puts.clear()
+            reads.clear()
+            unhashable_reads.clear()
             listen.append(len(dedupped))
             dedupped.append(op)
 
