@@ -1325,7 +1325,7 @@ def _get_node_pm_install_cmd(project_dir: pathlib.Path) -> str:
         test_file("package-lock.json"),
         test_file("yarn.lock"),
         test_file("pnpm-lock.yaml"),
-        test_file("bun.lockb"),
+        test_file("bun.lock") or test_file("bun.lockb"),
     ]
 
     if yarn:

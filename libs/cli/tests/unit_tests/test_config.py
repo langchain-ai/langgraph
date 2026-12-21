@@ -1238,6 +1238,32 @@ RUN (test ! -f /api/langgraph_api/js/build.mts && echo "Prebuild script not foun
     assert additional_contexts == {}
 
 
+@pytest.mark.parametrize("lockfile", ["bun.lock", "bun.lockb"])
+def test_config_to_docker_nodejs_detects_bun_lockfile(
+    tmp_path: pathlib.Path, lockfile: str
+) -> None:
+    config_path = tmp_path / "langgraph.json"
+    config_path.write_text("{}\n")
+    (tmp_path / "agent.js").write_text("export const graph = {};\n")
+    (tmp_path / "package.json").write_text('{"name":"agent"}\n')
+    (tmp_path / lockfile).write_text("{}\n")
+    config = validate_config(
+        {
+            "node_version": "20",
+            "graphs": {"agent": "./agent.js:graph"},
+        }
+    )
+
+    docker, _ = config_to_docker(
+        config_path,
+        config,
+        base_image="langchain/langgraphjs-api",
+    )
+
+    assert "RUN bun i" in docker
+    assert "RUN npm i" not in docker
+
+
 def test_config_to_docker_python_encryption():
     # Test that encryption config is included in validation
     graphs = {"agent": "./agent.py:graph"}
