@@ -2036,6 +2036,29 @@ def _get_injection_from_type(
     return None
 
 
+def _get_field_aliases(field_info: Any) -> set[str]:
+    """Extract Pydantic alias and validation_alias input keys for a field."""
+    aliases: set[str] = set()
+    if isinstance(alias := getattr(field_info, "alias", None), str):
+        aliases.add(alias)
+    val_alias = getattr(field_info, "validation_alias", None)
+    if isinstance(val_alias, str):
+        aliases.add(val_alias)
+    elif hasattr(val_alias, "path"):
+        path = getattr(val_alias, "path", ())
+        if path and isinstance(path[0], str):
+            aliases.add(path[0])
+    elif hasattr(val_alias, "choices"):
+        for choice in getattr(val_alias, "choices", ()):
+            if isinstance(choice, str):
+                aliases.add(choice)
+            elif hasattr(choice, "path"):
+                path = getattr(choice, "path", ())
+                if path and isinstance(path[0], str):
+                    aliases.add(path[0])
+    return aliases
+
+
 def _get_all_injected_args(tool: BaseTool) -> _InjectedArgs:
     """Extract all injected arguments from tool in a single pass.
 
@@ -2070,10 +2093,15 @@ def _get_all_injected_args(tool: BaseTool) -> _InjectedArgs:
         # Track all InjectedToolArg-annotated params (including custom subclasses)
         if _is_injected_arg_type(type_):
             all_injected_keys.add(name)
+            if field_info := full_schema.model_fields.get(name):
+                all_injected_keys.update(_get_field_aliases(field_info))
 
         # Check for runtime (special case: parameter named "runtime")
         if name == "runtime":
             runtime_arg = name
+            all_injected_keys.add(name)
+            if field_info := full_schema.model_fields.get(name):
+                all_injected_keys.update(_get_field_aliases(field_info))
 
         # Check for InjectedState
         if state_inj := _get_injection_from_type(type_, InjectedState):
