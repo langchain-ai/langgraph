@@ -31,6 +31,7 @@ from langgraph.checkpoint.base import (
 from langgraph.store.base import BaseStore
 from xxhash import xxh3_128_hexdigest
 
+from langgraph._internal._cache import default_cache_key
 from langgraph._internal._config import merge_configs, patch_config
 from langgraph._internal._constants import (
     CACHE_NS_WRITES,
@@ -666,19 +667,26 @@ def prepare_single_task(
                     cache_policy = proc.cache_policy or cache_policy
                     if cache_policy:
                         args_key = cache_policy.key_func(val)
+                        key_bytes = (
+                            args_key.encode() if isinstance(args_key, str) else args_key
+                        )
+                        if PREVIOUS in channels:
+                            prev_key = default_cache_key(
+                                checkpoint["channel_values"].get(PREVIOUS, None)
+                            )
+                            prev_bytes = (
+                                prev_key.encode()
+                                if isinstance(prev_key, str)
+                                else prev_key
+                            )
+                            key_bytes = key_bytes + b"\x00" + prev_bytes
                         cache_key = CacheKey(
                             (
                                 CACHE_NS_WRITES,
                                 (identifier(proc) or "__dynamic__"),
                                 name,
                             ),
-                            xxh3_128_hexdigest(
-                                (
-                                    args_key.encode()
-                                    if isinstance(args_key, str)
-                                    else args_key
-                                ),
-                            ),
+                            xxh3_128_hexdigest(key_bytes),
                             cache_policy.ttl,
                         )
                     else:
