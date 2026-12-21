@@ -11,6 +11,7 @@ from unittest.mock import Mock, patch
 from uuid import uuid4
 
 import httpx
+import httpx2
 import pytest
 import requests
 from langchain_core.callbacks import AsyncCallbackManagerForLLMRun, BaseCallbackHandler
@@ -152,6 +153,16 @@ def test_checkpoint_ns_for_parent_command() -> None:
         _checkpoint_ns_for_parent_command("parent:1|1|child:1|1|node:1")
         == "parent:1|1|child:1"
     )
+
+
+@pytest.mark.parametrize(
+    "status_code, expected", [(302, False), (404, False), (429, False), (503, True)]
+)
+def test_default_retry_on_httpx2_status_error(status_code: int, expected: bool) -> None:
+    request = httpx2.Request("GET", "https://example.com")
+    response = httpx2.Response(status_code, request=request)
+    error = httpx2.HTTPStatusError("HTTP error", request=request, response=response)
+    assert _should_retry_on(RetryPolicy(), error) is expected
 
 
 def test_should_retry_default_retry_on():
