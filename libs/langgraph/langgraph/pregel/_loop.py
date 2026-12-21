@@ -1000,12 +1000,15 @@ class PregelLoop:
         # stale values. But if we're actively resuming, keep them —
         # multi-interrupt scenarios need previously resolved values preserved.
         is_time_traveling = self._addressed and (
+            # A checkpoint the thread has already moved past is always time
+            # travel, even when addressed with Command(resume=...).
+            self._addressed_checkpoint_superseded
             # Time-travel to a subgraph checkpoint: the parent sets
             # RESUMING=True (it can't distinguish time-travel from resume),
             # so we check if this subgraph's own ns is in checkpoint_map.
             # Normally the map only has ancestor entries (_algo.py); the
             # subgraph's own entry only appears via get_state(subgraphs=True).
-            (
+            or (
                 self.is_nested
                 and configurable.get(CONFIG_KEY_CHECKPOINT_NS, "")
                 in configurable.get(CONFIG_KEY_CHECKPOINT_MAP, {})
@@ -1178,6 +1181,14 @@ class PregelLoop:
                     w for w in self.checkpoint_pending_writes if w[1] != INTERRUPT
                 ]
                 self._put_checkpoint({"source": "fork"})
+                # Persist any carried RESUME writes on the new fork checkpoint;
+                # `apply_writes` above only applies regular channel writes.
+                if carried_resume := [
+                    (c, v)
+                    for tid, c, v in carried
+                    if tid == NULL_TASK_ID and c == RESUME
+                ]:
+                    self.put_writes(NULL_TASK_ID, carried_resume)
             # produce values output
             self._emit(
                 "values", map_output_values, self.output_keys, True, self.channels
