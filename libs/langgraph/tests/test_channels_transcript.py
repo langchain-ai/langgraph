@@ -209,12 +209,18 @@ def test_entries_carry_search_text() -> None:
     assert search_text(upper.from_checkpoint(MISSING)) == ["H", "A", "T"]
 
 
-def test_equal_with_a_partial_as_search_text() -> None:
+def test_equal_compares_search_text() -> None:
     pick = functools.partial(getattr, name="text")
     assert TranscriptChannel(list, search_text=pick) == TranscriptChannel(
         list, search_text=pick
     )
     assert TranscriptChannel(list, search_text=pick) != TranscriptChannel(list)
+    # Re-evaluated annotations rebuild inline lambdas, so lambdas match each
+    # other, but never a named function.
+    assert TranscriptChannel(list, search_text=lambda m: "a") == TranscriptChannel(
+        list, search_text=lambda m: "b"
+    )
+    assert TranscriptChannel(list, search_text=lambda m: "a") != TranscriptChannel(list)
 
 
 def test_resend_unchanged_makes_a_version_but_stores_nothing() -> None:

@@ -17,7 +17,7 @@ from langgraph.checkpoint.serde.types import (
 
 from langgraph._internal._typing import MISSING
 from langgraph.channels.base import BaseChannel
-from langgraph.channels.binop import _get_overwrite, _operators_equal
+from langgraph.channels.binop import _get_overwrite
 from langgraph.errors import (
     ErrorCode,
     InvalidUpdateError,
@@ -32,6 +32,10 @@ def _message_text(m: Any) -> str | None:
     if isinstance(m, (HumanMessage, AIMessage)):
         return m.text or None
     return None
+
+
+def _is_lambda(fn: object) -> bool:
+    return getattr(fn, "__name__", None) == "<lambda>"
 
 
 class TranscriptChannel(BaseChannel[list, Any, Any]):
@@ -150,9 +154,11 @@ class TranscriptChannel(BaseChannel[list, Any, Any]):
         if not isinstance(other, TranscriptChannel):
             return False
         a, b = self._search_text, other._search_text
-        if a is None or b is None:
-            return a is b
-        return _operators_equal(a, b)
+        # An inline lambda is a new object each time a subclass or forward
+        # reference re-evaluates the annotation, so two lambdas match.
+        if _is_lambda(a) and _is_lambda(b):
+            return True
+        return a == b
 
     @property
     def ValueType(self) -> Any:

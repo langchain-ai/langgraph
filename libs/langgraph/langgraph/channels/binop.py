@@ -151,9 +151,7 @@ def _operators_equal(a: Callable, b: Callable) -> bool:
     Lambdas all share the name '<lambda>' so identity comparison is
     unreliable; treat any pairing that includes a lambda as equal.
     """
-    # Callable objects such as `functools.partial` have no `__name__`.
-    lam = "<lambda>"
-    if getattr(a, "__name__", None) == lam or getattr(b, "__name__", None) == lam:
+    if a.__name__ == "<lambda>" or b.__name__ == "<lambda>":
         return True
     return a is b
 

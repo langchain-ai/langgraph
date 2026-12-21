@@ -124,9 +124,20 @@ def test_schemas_must_agree_on_search_text() -> None:
     class Custom(TypedDict):
         messages: Annotated[list[AnyMessage], TranscriptChannel(list, search_text=str)]
 
+    class Inline(TypedDict):
+        messages: Annotated[
+            list[AnyMessage], TranscriptChannel(list, search_text=lambda m: "x")
+        ]
+
+    class InlineInput(Inline):
+        pass
+
     with pytest.raises(ValueError, match="different type"):
         StateGraph(State, input_schema=Custom)
+    with pytest.raises(ValueError, match="different type"):
+        StateGraph(State, input_schema=Inline)
     StateGraph(State, input_schema=State)
+    StateGraph(Inline, input_schema=InlineInput)
 
 
 def two_replies(schema: type, saver: InMemorySaver) -> CompiledStateGraph:
