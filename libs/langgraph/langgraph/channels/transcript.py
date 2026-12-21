@@ -6,6 +6,7 @@ from collections.abc import Callable, Sequence
 from copy import deepcopy
 from typing import Any, Self
 
+from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.checkpoint.serde.types import (
     _DeltaSnapshot,
     _Transcript,
@@ -16,7 +17,7 @@ from langgraph.checkpoint.serde.types import (
 
 from langgraph._internal._typing import MISSING
 from langgraph.channels.base import BaseChannel
-from langgraph.channels.binop import _get_overwrite
+from langgraph.channels.binop import _get_overwrite, _operators_equal
 from langgraph.errors import (
     ErrorCode,
     InvalidUpdateError,
@@ -28,8 +29,6 @@ __all__ = ("TranscriptChannel",)
 
 def _message_text(m: Any) -> str | None:
     """A human or AI message's text, the default `search_text`."""
-    from langchain_core.messages import AIMessage, HumanMessage
-
     if isinstance(m, (HumanMessage, AIMessage)):
         return m.text or None
     return None
@@ -148,7 +147,12 @@ class TranscriptChannel(BaseChannel[list, Any, Any]):
         self._has_later_entries = False
 
     def __eq__(self, other: object) -> bool:
-        return isinstance(other, TranscriptChannel)
+        if not isinstance(other, TranscriptChannel):
+            return False
+        a, b = self._search_text, other._search_text
+        if a is None or b is None:
+            return a is b
+        return _operators_equal(a, b)
 
     @property
     def ValueType(self) -> Any:
