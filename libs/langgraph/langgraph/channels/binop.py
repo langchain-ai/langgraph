@@ -151,9 +151,11 @@ def _operators_equal(a: Callable, b: Callable) -> bool:
     Lambdas all share the name '<lambda>' so identity comparison is
     unreliable; treat any pairing that includes a lambda as equal.
     """
-    if a.__name__ == "<lambda>" or b.__name__ == "<lambda>":
+    lam = "<lambda>"
+    if getattr(a, "__name__", None) == lam or getattr(b, "__name__", None) == lam:
         return True
-    return a is b
+    # `==`, not `is`: each access to a bound method makes a new object.
+    return a == b
 
 
 class BinaryOperatorAggregate(Generic[Value], BaseChannel[Value, Value, Value]):

@@ -1,3 +1,4 @@
+import functools
 from collections.abc import Callable, Sequence
 from typing import Annotated, Any
 
@@ -206,6 +207,18 @@ def test_entries_carry_search_text() -> None:
     upper = TranscriptChannel(list, search_text=lambda m: m.id.upper())
     assert search_text(upper.copy()) == ["H", "A", "T"]
     assert search_text(upper.from_checkpoint(MISSING)) == ["H", "A", "T"]
+
+
+def test_equal_with_callable_objects_as_search_text() -> None:
+    pick = functools.partial(getattr, name="text")
+    assert TranscriptChannel(list, search_text=pick) == TranscriptChannel(
+        list, search_text=pick
+    )
+    assert TranscriptChannel(list, search_text=pick) != TranscriptChannel(list)
+    msg = HumanMessage("x")
+    assert TranscriptChannel(list, search_text=msg.pretty_repr) == TranscriptChannel(
+        list, search_text=msg.pretty_repr
+    )
 
 
 def test_resend_unchanged_makes_a_version_but_stores_nothing() -> None:
