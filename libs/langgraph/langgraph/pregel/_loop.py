@@ -525,19 +525,7 @@ class PregelLoop:
             writes_to_save = writes
 
         # check if any writes are to an UntrackedValue channel
-        if self._has_untracked_channels:
-            # we do not persist untracked values in checkpoints
-            writes_to_save = [
-                # sanitize UntrackedValues that are nested within Send packets
-                (
-                    (c, sanitize_untracked_values_in_send(v, self.channels))
-                    if c == TASKS and isinstance(v, Send)
-                    else (c, v)
-                )
-                for c, v in writes_to_save
-                # dont persist UntrackedValue channel writes
-                if not isinstance(self.specs.get(c), UntrackedValue)
-            ]
+        writes_to_save = self._sanitize_writes_for_checkpoint(writes_to_save)
 
         # save writes
         self.checkpoint_pending_writes.extend((task_id, c, v) for c, v in writes)
@@ -585,6 +573,22 @@ class PregelLoop:
         if hasattr(self, "tasks"):
             self.output_writes(task_id, writes, cached=cached)
 
+    def _sanitize_writes_for_checkpoint(self, writes: WritesT) -> WritesT:
+        if not self._has_untracked_channels:
+            return writes
+        # we do not persist untracked values in checkpoints
+        return [
+            # sanitize UntrackedValues that are nested within Send packets
+            (
+                (c, sanitize_untracked_values_in_send(v, self.channels))
+                if c == TASKS and isinstance(v, Send)
+                else (c, v)
+            )
+            for c, v in writes
+            # dont persist UntrackedValue channel writes
+            if not isinstance(self.specs.get(c), UntrackedValue)
+        ]
+
     def _put_pending_writes(self) -> None:
         if self.checkpointer_put_writes is None:
             return
@@ -608,6 +612,9 @@ class PregelLoop:
                 by_task[task_id].append((channel, value))
         # submit writes to checkpointer
         for task_id, writes in by_task.items():
+            writes_to_save = self._sanitize_writes_for_checkpoint(writes)
+            if not writes_to_save:
+                continue
             if self.checkpointer_put_writes_accepts_task_path and hasattr(
                 self, "tasks"
             ):
@@ -615,7 +622,7 @@ class PregelLoop:
                 self.submit(
                     self.checkpointer_put_writes,
                     config,
-                    writes,
+                    writes_to_save,
                     task_id,
                     task_path_str(task.path) if task else "",
                 )
@@ -623,7 +630,7 @@ class PregelLoop:
                 self.submit(
                     self.checkpointer_put_writes,
                     config,
-                    writes,
+                    writes_to_save,
                     task_id,
                 )
 
