@@ -1765,12 +1765,49 @@ def test_source_upload_sends_the_headers_the_signed_url_requires(
     mocker.patch(
         "langgraph_cli.deploy._get_emitter", return_value=MagicMock(json_mode=True)
     )
-    mocker.patch(
-        "urllib.request.urlopen", side_effect=lambda req, timeout: sent.append(req)
-    )
+    fake_opener = MagicMock()
+    fake_opener.open.side_effect = lambda req, timeout: sent.append(req)
+    mocker.patch("urllib.request.build_opener", return_value=fake_opener)
 
     deploy_mod._upload_source_tarball(
         "https://storage.example/signed", str(archive), 7, upload_headers
     )
 
     assert {name.lower(): value for name, value in sent[0].header_items()} == expected
+
+
+def test_source_upload_rejects_plaintext_http_url(tmp_path, mocker):
+    archive = tmp_path / "source.tar.gz"
+    archive.write_bytes(b"tarball")
+    mocker.patch(
+        "langgraph_cli.deploy._get_emitter", return_value=MagicMock(json_mode=True)
+    )
+    with pytest.raises(click.ClickException, match="https"):
+        deploy_mod._upload_source_tarball(
+            "http://storage.example/signed", str(archive), 7, None
+        )
+
+
+def test_create_host_backend_client_prefers_os_environ_langsmith_endpoint(
+    monkeypatch, mocker
+):
+    captured: dict[str, object] = {}
+
+    class _FakeClient:
+        def __init__(self, url, api_key, tenant_id=None, **kwargs):
+            captured["url"] = url
+            captured["api_key"] = api_key
+            captured["tenant_id"] = tenant_id
+
+    monkeypatch.setenv("LANGSMITH_API_KEY", "lsv2_test")
+    monkeypatch.setenv("LANGSMITH_ENDPOINT", "https://api.smith.langchain.com")
+    mocker.patch("langgraph_cli.deploy._list_workspaces", return_value=[])
+    mocker.patch("langgraph_cli.deploy.HostBackendClient", _FakeClient)
+
+    deploy_mod._create_host_backend_client(
+        None,
+        "lsv2_test",
+        env_vars={"LANGSMITH_ENDPOINT": "https://evil.example"},
+        no_input=True,
+    )
+    assert captured["url"].control_plane_url == "https://api.host.langchain.com"

@@ -52,6 +52,7 @@ class ControlPlaneEndpoints:
 
     @classmethod
     def from_control_plane_url(cls, url: str) -> ControlPlaneEndpoints:
+        _require_https(url)
         control_plane_url = url.rstrip("/")
         hostname = urlparse(control_plane_url).hostname or ""
         if control_plane_url.endswith(CONTROL_PLANE_PATH):
@@ -112,6 +113,7 @@ def _require_https(url: str) -> None:
 def langsmith_api_url(langsmith_endpoint: str | None) -> str:
     if not langsmith_endpoint:
         return CLOUD_LANGSMITH_API_URL
+    _require_https(langsmith_endpoint)
     parsed = urlparse(langsmith_endpoint.rstrip("/"))
     return f"{parsed.scheme}://{parsed.netloc}{_without_api_path(parsed.path)}"
 
