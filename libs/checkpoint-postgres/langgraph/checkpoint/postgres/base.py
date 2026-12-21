@@ -462,12 +462,14 @@ def _build_delta_stage1_sql(
     Pages run newest-first from the target down. The first page passes the
     target as the cursor with `include_cursor=True`, so it opens with the
     target's own row, whose parent starts the walk; each later page continues
-    below the oldest row read. A checkpoint's ancestors have smaller ids (uuid6
-    is time-ordered, which `get_tuple` also relies on to find the latest
-    checkpoint), so no row newer than the target is part of its chain.
+    below the oldest row read. For monotonic IDs (such as uuid6) this covers
+    the entire ancestor chain without scanning rows newer than the target; if a
+    parent's ID sorts above its child's, the caller resolves it with
+    `_build_delta_stage1_by_ids_sql`.
 
     When `paged=False`, the WHERE has no cursor predicate and there's no
-    LIMIT/ORDER BY — kept as a non-public helper for tests/diagnostics.
+    LIMIT/ORDER BY — used by `_build_delta_stage1_by_ids_sql` and for
+    tests/diagnostics.
     """
     cols = []
     for i in range(len(channels)):
@@ -492,6 +494,20 @@ def _build_delta_stage1_sql(
             " ORDER BY checkpoint_id DESC LIMIT %s"
         )
     return sql
+
+
+def _build_delta_stage1_by_ids_sql(channels: Sequence[str]) -> str:
+    """Build stage 1 SQL fetching specific ancestor checkpoint IDs by primary key.
+
+    Used as a fallback when a checkpoint's `parent_checkpoint_id` sorts above
+    its child's `checkpoint_id` (e.g. UUIDv4, custom IDs, or cross-worker clock
+    skew), so the paged `checkpoint_id <= cursor` scan cannot reach it.
+
+    Caller must pass `[ch_0 x4, ch_1 x4, ..., thread_id, ns, checkpoint_ids]`.
+    """
+    return (
+        _build_delta_stage1_sql(channels, paged=False) + " AND checkpoint_id = ANY(%s)"
+    )
 
 
 def _build_delta_stage2_sql(
@@ -614,6 +630,26 @@ class BasePostgresSaver(BaseCheckpointSaver[str]):
         return oldest
 
     @staticmethod
+    def _pending_walk_ids(
+        channels: Sequence[str],
+        seeded: set[str],
+        walk_cursor_by_ch: Mapping[str, str | None],
+        parent_of: Mapping[str, str | None],
+        unresolvable: set[str],
+    ) -> list[str]:
+        """Return deduplicated ancestor IDs still needed to advance unseeded walks."""
+        return list(
+            dict.fromkeys(
+                cid
+                for ch in channels
+                if ch not in seeded
+                and (cid := walk_cursor_by_ch.get(ch)) is not None
+                and cid not in parent_of
+                and cid not in unresolvable
+            )
+        )
+
+    @staticmethod
     def _try_advance_walks(
         target_id: str,
         channels: Sequence[str],
@@ -626,6 +662,7 @@ class BasePostgresSaver(BaseCheckpointSaver[str]):
         seed_inline_by_ch: dict[str, Any],
         walk_cursor_by_ch: dict[str, str | None],
         seeded: set[str],
+        visited_by_ch: dict[str, set[str]] | None = None,
     ) -> None:
         """Advance each not-yet-seeded channel's walk as far as possible.
 
@@ -633,15 +670,15 @@ class BasePostgresSaver(BaseCheckpointSaver[str]):
         either because:
           (a) it found a stored value for its channel — a blob or an inline
               primitive (channel becomes seeded),
-          (b) it reached a real root (parent_of[cid] is None — fully
-              materialized at this point),
+          (b) it reached a real root (`parent_of[cid]` is `None`) or a cycle
+              (revisiting `target_id` or a previously walked ancestor),
           (c) the next ancestor cid isn't in `parent_of` yet (waiting for
-              a later page; the cursor stays put), or
+              a later page or primary-key lookup; the cursor stays put), or
           (d) the target's own row isn't in `parent_of` (the target doesn't
               exist, so the walk never starts).
 
         Mutates `chain_by_ch`, `seed_ver_by_ch`, `seed_inline_by_ch`,
-        `walk_cursor_by_ch`, and `seeded` in place.
+        `walk_cursor_by_ch`, `seeded`, and `visited_by_ch` in place.
         """
         for i, ch in enumerate(channels):
             if ch in seeded:
@@ -655,13 +692,22 @@ class BasePostgresSaver(BaseCheckpointSaver[str]):
                 walk_cursor_by_ch[ch] = parent_of[target_id]
             cur_cid = walk_cursor_by_ch[ch]
             ch_chain = chain_by_ch[ch]
+            visited = (
+                visited_by_ch[ch]
+                if visited_by_ch is not None
+                else {target_id, *ch_chain}
+            )
             hb_i = hb_by_i_by_cid[i]
             inline_i = inline_by_i_by_cid[i]
             ver_i = ver_by_i_by_cid[i]
             while cur_cid is not None:
-                if cur_cid not in parent_of:
-                    # Need more pages to continue this walk.
+                if cur_cid in visited:
+                    cur_cid = None
                     break
+                if cur_cid not in parent_of:
+                    # Need more rows to continue this walk.
+                    break
+                visited.add(cur_cid)
                 ch_chain.append(cur_cid)
                 has_blob = hb_i.get(cur_cid, False)
                 inline = inline_i.get(cur_cid)

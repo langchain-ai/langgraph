@@ -31,6 +31,7 @@ from langgraph.checkpoint.postgres.base import (
     PRUNE_STRATEGIES,
     BasePostgresSaver,
     _aexecute,
+    _build_delta_stage1_by_ids_sql,
     _build_delta_stage1_sql,
     _build_delta_stage2_sql,
     _DeltaStage2Row,
@@ -483,6 +484,11 @@ class AsyncPostgresSaver(BasePostgresSaver):
             checkpoint_id = target.config["configurable"]["checkpoint_id"]
 
         stage1_sql = _build_delta_stage1_sql(channels, paged=True, include_cursor=True)
+        by_ids_sql: str | None = None
+        channel_params: list[Any] = []
+        for ch in channels:
+            # ver_i, blob channel, blob version, inline_i
+            channel_params.extend([ch, ch, ch, ch])
         parent_of: dict[str, str | None] = {}
         ver_by_i_by_cid: list[dict[str, str | None]] = [{} for _ in channels]
         hb_by_i_by_cid: list[dict[str, bool]] = [{} for _ in channels]
@@ -491,47 +497,108 @@ class AsyncPostgresSaver(BasePostgresSaver):
         seed_ver_by_ch: dict[str, str | None] = {ch: None for ch in channels}
         seed_inline_by_ch: dict[str, Any] = {}
         walk_cursor_by_ch: dict[str, str | None] = {}
+        visited_by_ch: dict[str, set[str]] = {ch: {checkpoint_id} for ch in channels}
         seeded: set[str] = set()
+        unresolvable: set[str] = set()
         cursor: str | None = checkpoint_id
+        pages_exhausted = False
+        need_page = True
 
         async with self._cursor() as cur:
             while True:
-                stage1_params: list[Any] = []
-                for ch in channels:
-                    # ver_i, blob channel, blob version, inline_i
-                    stage1_params.extend([ch, ch, ch, ch])
-                stage1_params.extend(
-                    [thread_id, checkpoint_ns, cursor, _DELTA_PAGE_SIZE]
+                if need_page and not pages_exhausted:
+                    stage1_params = [
+                        *channel_params,
+                        thread_id,
+                        checkpoint_ns,
+                        cursor,
+                        _DELTA_PAGE_SIZE,
+                    ]
+                    await cur.execute(stage1_sql, stage1_params)
+                    page = await cur.fetchall()
+                    if not page:
+                        pages_exhausted = True
+                    else:
+                        oldest = self._ingest_stage1_page(
+                            cast("list[Mapping[str, Any]]", page),
+                            channels,
+                            parent_of,
+                            ver_by_i_by_cid,
+                            hb_by_i_by_cid,
+                            inline_by_i_by_cid,
+                        )
+                        self._try_advance_walks(
+                            checkpoint_id,
+                            channels,
+                            parent_of,
+                            ver_by_i_by_cid,
+                            hb_by_i_by_cid,
+                            inline_by_i_by_cid,
+                            chain_by_ch,
+                            seed_ver_by_ch,
+                            seed_inline_by_ch,
+                            walk_cursor_by_ch,
+                            seeded,
+                            visited_by_ch,
+                        )
+                        if len(page) < _DELTA_PAGE_SIZE:
+                            pages_exhausted = True
+                        else:
+                            cursor = oldest
+                            stage1_sql = _build_delta_stage1_sql(channels, paged=True)
+                    need_page = False
+
+                pending_ids = self._pending_walk_ids(
+                    channels, seeded, walk_cursor_by_ch, parent_of, unresolvable
                 )
-                await cur.execute(stage1_sql, stage1_params)
-                page = await cur.fetchall()
-                if not page:
+                if not pending_ids:
                     break
-                oldest = self._ingest_stage1_page(
-                    cast("list[Mapping[str, Any]]", page),
-                    channels,
-                    parent_of,
-                    ver_by_i_by_cid,
-                    hb_by_i_by_cid,
-                    inline_by_i_by_cid,
-                )
-                self._try_advance_walks(
-                    checkpoint_id,
-                    channels,
-                    parent_of,
-                    ver_by_i_by_cid,
-                    hb_by_i_by_cid,
-                    inline_by_i_by_cid,
-                    chain_by_ch,
-                    seed_ver_by_ch,
-                    seed_inline_by_ch,
-                    walk_cursor_by_ch,
-                    seeded,
-                )
-                if len(seeded) == len(channels) or len(page) < _DELTA_PAGE_SIZE:
-                    break
-                cursor = oldest
-                stage1_sql = _build_delta_stage1_sql(channels, paged=True)
+
+                if (
+                    not pages_exhausted
+                    and cursor is not None
+                    and any(cid < cursor for cid in pending_ids)
+                ):
+                    need_page = True
+                    continue
+
+                if by_ids_sql is None:
+                    by_ids_sql = _build_delta_stage1_by_ids_sql(channels)
+                by_ids_params = [
+                    *channel_params,
+                    thread_id,
+                    checkpoint_ns,
+                    pending_ids,
+                ]
+                await cur.execute(by_ids_sql, by_ids_params)
+                fetched = await cur.fetchall()
+                if fetched:
+                    self._ingest_stage1_page(
+                        cast("list[Mapping[str, Any]]", fetched),
+                        channels,
+                        parent_of,
+                        ver_by_i_by_cid,
+                        hb_by_i_by_cid,
+                        inline_by_i_by_cid,
+                    )
+                for cid in pending_ids:
+                    if cid not in parent_of:
+                        unresolvable.add(cid)
+                if fetched:
+                    self._try_advance_walks(
+                        checkpoint_id,
+                        channels,
+                        parent_of,
+                        ver_by_i_by_cid,
+                        hb_by_i_by_cid,
+                        inline_by_i_by_cid,
+                        chain_by_ch,
+                        seed_ver_by_ch,
+                        seed_inline_by_ch,
+                        walk_cursor_by_ch,
+                        seeded,
+                        visited_by_ch,
+                    )
 
         channels_with_chain = [ch for ch in channels if chain_by_ch[ch]]
         channels_with_seed = [ch for ch in channels if seed_ver_by_ch[ch] is not None]

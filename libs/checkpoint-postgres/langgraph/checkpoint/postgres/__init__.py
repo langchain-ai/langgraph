@@ -30,6 +30,7 @@ from langgraph.checkpoint.postgres.base import (
     PRUNE_DELETE_THREADS_SQL,
     PRUNE_STRATEGIES,
     BasePostgresSaver,
+    _build_delta_stage1_by_ids_sql,
     _build_delta_stage1_sql,
     _build_delta_stage2_sql,
     _DeltaStage2Row,
@@ -522,13 +523,15 @@ class PostgresSaver(BasePostgresSaver):
 
         Two-stage query, both stages cover ALL requested channels:
 
-        * Stage 1 (paged): dynamic SELECT over `checkpoints` with three
-          columns per channel: its version, an `EXISTS` probe for a stored
-          blob at that version, and its inline value. Pages newest-first by
-          `checkpoint_id`, starting at the target; page size is
-          `_DELTA_PAGE_SIZE`.
-          Stops paging when every channel has found its seed or a page comes
-          back short.
+        * Stage 1 (paged, with primary-key fallback): dynamic SELECT over
+          `checkpoints` with three columns per channel: its version, an
+          `EXISTS` probe for a stored blob at that version, and its inline
+          value. Pages newest-first by `checkpoint_id`, starting at the target;
+          page size is `_DELTA_PAGE_SIZE`. If a walk encounters a
+          `parent_checkpoint_id` that cannot be reached by descending below the
+          current page cursor (e.g. `parent_checkpoint_id > checkpoint_id`),
+          those exact ancestor IDs are fetched via `checkpoint_id = ANY(%s)`.
+          Stops when every channel has found its seed or can advance no further.
 
         * Stage 2 (per-channel UNION ALL): one branch per channel reading
           `checkpoint_writes` filtered to that channel's specific
@@ -550,8 +553,14 @@ class PostgresSaver(BasePostgresSaver):
             checkpoint_id = target.config["configurable"]["checkpoint_id"]
 
         # Stage 1: paged K-JSONB-lookup scan, walking the parent chain in
-        # Python after each page. Stops as soon as every channel has its seed.
+        # Python after each page. Falls back to primary-key lookup when an
+        # ancestor's checkpoint_id sorts above the remaining paged range.
         stage1_sql = _build_delta_stage1_sql(channels, paged=True, include_cursor=True)
+        by_ids_sql: str | None = None
+        channel_params: list[Any] = []
+        for ch in channels:
+            # ver_i, blob channel, blob version, inline_i
+            channel_params.extend([ch, ch, ch, ch])
         parent_of: dict[str, str | None] = {}
         ver_by_i_by_cid: list[dict[str, str | None]] = [{} for _ in channels]
         hb_by_i_by_cid: list[dict[str, bool]] = [{} for _ in channels]
@@ -560,49 +569,108 @@ class PostgresSaver(BasePostgresSaver):
         seed_ver_by_ch: dict[str, str | None] = {ch: None for ch in channels}
         seed_inline_by_ch: dict[str, Any] = {}
         walk_cursor_by_ch: dict[str, str | None] = {}
+        visited_by_ch: dict[str, set[str]] = {ch: {checkpoint_id} for ch in channels}
         seeded: set[str] = set()
+        unresolvable: set[str] = set()
         cursor: str | None = checkpoint_id
+        pages_exhausted = False
+        need_page = True
 
         with self._cursor() as cur:
             while True:
-                stage1_params: list[Any] = []
-                for ch in channels:
-                    # ver_i, blob channel, blob version, inline_i
-                    stage1_params.extend([ch, ch, ch, ch])
-                stage1_params.extend(
-                    [thread_id, checkpoint_ns, cursor, _DELTA_PAGE_SIZE]
+                if need_page and not pages_exhausted:
+                    stage1_params = [
+                        *channel_params,
+                        thread_id,
+                        checkpoint_ns,
+                        cursor,
+                        _DELTA_PAGE_SIZE,
+                    ]
+                    cur.execute(stage1_sql, stage1_params)
+                    page = cur.fetchall()
+                    if not page:
+                        pages_exhausted = True
+                    else:
+                        oldest = self._ingest_stage1_page(
+                            cast("list[Mapping[str, Any]]", page),
+                            channels,
+                            parent_of,
+                            ver_by_i_by_cid,
+                            hb_by_i_by_cid,
+                            inline_by_i_by_cid,
+                        )
+                        self._try_advance_walks(
+                            checkpoint_id,
+                            channels,
+                            parent_of,
+                            ver_by_i_by_cid,
+                            hb_by_i_by_cid,
+                            inline_by_i_by_cid,
+                            chain_by_ch,
+                            seed_ver_by_ch,
+                            seed_inline_by_ch,
+                            walk_cursor_by_ch,
+                            seeded,
+                            visited_by_ch,
+                        )
+                        if len(page) < _DELTA_PAGE_SIZE:
+                            pages_exhausted = True
+                        else:
+                            cursor = oldest
+                            stage1_sql = _build_delta_stage1_sql(channels, paged=True)
+                    need_page = False
+
+                pending_ids = self._pending_walk_ids(
+                    channels, seeded, walk_cursor_by_ch, parent_of, unresolvable
                 )
-                cur.execute(stage1_sql, stage1_params)
-                page = cur.fetchall()
-                if not page:
+                if not pending_ids:
                     break
-                oldest = self._ingest_stage1_page(
-                    cast("list[Mapping[str, Any]]", page),
-                    channels,
-                    parent_of,
-                    ver_by_i_by_cid,
-                    hb_by_i_by_cid,
-                    inline_by_i_by_cid,
-                )
-                self._try_advance_walks(
-                    checkpoint_id,
-                    channels,
-                    parent_of,
-                    ver_by_i_by_cid,
-                    hb_by_i_by_cid,
-                    inline_by_i_by_cid,
-                    chain_by_ch,
-                    seed_ver_by_ch,
-                    seed_inline_by_ch,
-                    walk_cursor_by_ch,
-                    seeded,
-                )
-                # Stop if every channel is seeded, or the page was short
-                # (chain exhausted — no more rows to fetch).
-                if len(seeded) == len(channels) or len(page) < _DELTA_PAGE_SIZE:
-                    break
-                cursor = oldest
-                stage1_sql = _build_delta_stage1_sql(channels, paged=True)
+
+                if (
+                    not pages_exhausted
+                    and cursor is not None
+                    and any(cid < cursor for cid in pending_ids)
+                ):
+                    need_page = True
+                    continue
+
+                if by_ids_sql is None:
+                    by_ids_sql = _build_delta_stage1_by_ids_sql(channels)
+                by_ids_params = [
+                    *channel_params,
+                    thread_id,
+                    checkpoint_ns,
+                    pending_ids,
+                ]
+                cur.execute(by_ids_sql, by_ids_params)
+                fetched = cur.fetchall()
+                if fetched:
+                    self._ingest_stage1_page(
+                        cast("list[Mapping[str, Any]]", fetched),
+                        channels,
+                        parent_of,
+                        ver_by_i_by_cid,
+                        hb_by_i_by_cid,
+                        inline_by_i_by_cid,
+                    )
+                for cid in pending_ids:
+                    if cid not in parent_of:
+                        unresolvable.add(cid)
+                if fetched:
+                    self._try_advance_walks(
+                        checkpoint_id,
+                        channels,
+                        parent_of,
+                        ver_by_i_by_cid,
+                        hb_by_i_by_cid,
+                        inline_by_i_by_cid,
+                        chain_by_ch,
+                        seed_ver_by_ch,
+                        seed_inline_by_ch,
+                        walk_cursor_by_ch,
+                        seeded,
+                        visited_by_ch,
+                    )
 
         # Stage 2: per-channel UNION ALL — one writes branch per channel
         # with non-empty chain, plus one blob branch per seeded channel.
