@@ -258,7 +258,7 @@ wheels = [
 
 [[package]]
 name = "langgraph-checkpoint"
-version = "4.4.1"
+version = "4.4.2"
 source = { editable = "../checkpoint" }
 dependencies = [
     { name = "langchain-core" },
