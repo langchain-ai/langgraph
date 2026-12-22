@@ -986,6 +986,7 @@ class ToolNode(RunnableCallable):
         # Validate tool exists when we actually need to execute it
         if tool is None:
             if invalid_tool_message := self._validate_tool_call(call):
+                self._emit_invalid_tool_callbacks(call, str(invalid_tool_message.content), config)
                 return invalid_tool_message
             # This should never happen if validation works correctly
             msg = f"Tool {call['name']} is not registered with ToolNode"
@@ -1146,6 +1147,9 @@ class ToolNode(RunnableCallable):
         # Validate tool exists when we actually need to execute it
         if tool is None:
             if invalid_tool_message := self._validate_tool_call(call):
+                await self._aemit_invalid_tool_callbacks(
+                    call, str(invalid_tool_message.content), config
+                )
                 return invalid_tool_message
             # This should never happen if validation works correctly
             msg = f"Tool {call['name']} is not registered with ToolNode"
@@ -1345,6 +1349,40 @@ class ToolNode(RunnableCallable):
                 content, name=requested_tool, tool_call_id=call["id"], status="error"
             )
         return None
+
+    def _emit_invalid_tool_callbacks(
+        self, call: ToolCall, content: str, config: RunnableConfig
+    ) -> None:
+        from langchain_core.callbacks.manager import CallbackManager
+
+        callback_manager = CallbackManager.configure(
+            config.get("callbacks"),
+            inheritable_tags=config.get("tags"),
+            inheritable_metadata=config.get("metadata"),
+        )
+        run_manager = callback_manager.on_tool_start(
+            {"name": call["name"]},
+            str(call.get("args", {})),
+            inputs=call.get("args", {}),
+        )
+        run_manager.on_tool_error(ValueError(content))
+
+    async def _aemit_invalid_tool_callbacks(
+        self, call: ToolCall, content: str, config: RunnableConfig
+    ) -> None:
+        from langchain_core.callbacks.manager import AsyncCallbackManager
+
+        callback_manager = AsyncCallbackManager.configure(
+            config.get("callbacks"),
+            inheritable_tags=config.get("tags"),
+            inheritable_metadata=config.get("metadata"),
+        )
+        run_manager = await callback_manager.on_tool_start(
+            {"name": call["name"]},
+            str(call.get("args", {})),
+            inputs=call.get("args", {}),
+        )
+        await run_manager.on_tool_error(ValueError(content))
 
     def _extract_state(
         self,
