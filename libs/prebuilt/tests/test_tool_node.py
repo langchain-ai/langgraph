@@ -49,6 +49,7 @@ from langgraph.prebuilt.tool_node import (
     ToolCallRequest,
     ToolInvocationError,
     ToolRuntime,
+    _get_all_injected_args,
     tools_condition,
 )
 
@@ -2726,3 +2727,104 @@ def test_tool_node_list_return_mixed_with_regular_tool() -> None:
     tool_call_ids = {m.tool_call_id for m in all_msgs}
     assert list_tool_id in tool_call_ids
     assert regular_tool_id in tool_call_ids
+
+
+def test_get_all_injected_args_base_tool_subclass_with_custom_args_schema() -> None:
+    """BaseTool subclass + custom args_schema + ToolRuntime injection.
+
+    BaseTool subclasses define their logic in _run/_arun, not in func/coroutine.
+    The injection detector must fall back to reading _run/_arun annotations
+    when func and coroutine are both None.
+    """
+
+    class ToolArgs(BaseModel):
+        query: str
+
+    class MyTool(BaseTool):
+        name: str = "my_tool"
+        description: str = "test tool"
+        args_schema: type[BaseModel] = ToolArgs
+
+        def _run(
+            self,
+            query: str,
+            runtime: Annotated[ToolRuntime, InjectedToolArg] = None,
+        ) -> str:
+            return query
+
+    injected = _get_all_injected_args(MyTool())
+
+    assert injected.runtime == "runtime"
+    assert "runtime" in injected.all_injected_keys
+    assert injected.state == {}
+    assert injected.store is None
+
+
+def test_get_all_injected_args_base_tool_subclass_all_injection_types() -> None:
+    """BaseTool subclass with ToolRuntime + InjectedState + InjectedStore."""
+
+    class ToolArgs(BaseModel):
+        query: str
+
+    class FullTool(BaseTool):
+        name: str = "full_tool"
+        description: str = "all-injection test tool"
+        args_schema: type[BaseModel] = ToolArgs
+
+        def _run(
+            self,
+            query: str,
+            runtime: Annotated[ToolRuntime, InjectedToolArg] = None,
+            store: Annotated[BaseStore, InjectedStore()] = None,
+            messages: Annotated[list, InjectedState("messages")] = None,
+            state: Annotated[dict, InjectedState()] = None,
+        ) -> str:
+            return query
+
+    injected = _get_all_injected_args(FullTool())
+
+    assert injected.runtime == "runtime"
+    assert injected.store == "store"
+    assert injected.state == {"messages": "messages", "state": None}
+    assert injected.all_injected_keys == {"runtime", "store", "messages", "state"}
+
+
+def test_get_all_injected_args_decorator_tool_with_runtime() -> None:
+    """Decorator-style tool with ToolRuntime injection (regression check)."""
+
+    @dec_tool
+    def decorator_tool(
+        query: str,
+        runtime: Annotated[ToolRuntime, InjectedToolArg] = None,
+    ) -> str:
+        """A decorator-style tool."""
+        return query
+
+    injected = _get_all_injected_args(decorator_tool)
+
+    assert injected.runtime == "runtime"
+    assert injected.store is None
+    assert injected.state == {}
+    assert injected.all_injected_keys == {"runtime"}
+
+
+def test_get_all_injected_args_base_tool_no_injection() -> None:
+    """BaseTool subclass with no injected args (negative test)."""
+
+    class ToolArgs(BaseModel):
+        query: str
+
+    class PlainTool(BaseTool):
+        name: str = "plain_tool"
+        description: str = "no-injection tool"
+        args_schema: type[BaseModel] = ToolArgs
+
+        def _run(self, query: str) -> str:
+            return query
+
+    injected = _get_all_injected_args(PlainTool())
+
+    assert injected.runtime is None
+    assert injected.store is None
+    assert injected.state == {}
+    assert injected.all_injected_keys == set()

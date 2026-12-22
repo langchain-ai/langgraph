@@ -2052,7 +2052,11 @@ def _get_all_injected_args(tool: BaseTool) -> _InjectedArgs:
     full_schema = tool.get_input_schema()
     schema_annotations = get_all_basemodel_annotations(full_schema)
 
-    func = getattr(tool, "func", None) or getattr(tool, "coroutine", None)
+    func = None
+    for attr in ("func", "coroutine", "_run", "_arun"):
+        func = getattr(tool, attr, None)
+        if func is not None:
+            break
     func_annotations = get_type_hints(func, include_extras=True) if func else {}
 
     # Combine both annotation sources, preferring schema annotations
