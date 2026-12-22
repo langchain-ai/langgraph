@@ -2054,6 +2054,24 @@ def _get_all_injected_args(tool: BaseTool) -> _InjectedArgs:
 
     func = getattr(tool, "func", None) or getattr(tool, "coroutine", None)
     func_annotations = get_type_hints(func, include_extras=True) if func else {}
+    if func is None:
+        for method_name in ("_run", "_arun"):
+            method = getattr(tool, method_name, None)
+            if method is None:
+                continue
+            parameters = inspect.signature(method).parameters
+            for name, type_ in get_type_hints(method, include_extras=True).items():
+                param = parameters.get(name)
+                if (
+                    param is not None
+                    and param.kind
+                    in (
+                        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                        inspect.Parameter.KEYWORD_ONLY,
+                    )
+                    and _is_injected_arg_type(type_)
+                ):
+                    func_annotations.setdefault(name, type_)
 
     # Combine both annotation sources, preferring schema annotations
     # In the future, we might want to add more restrictions here...

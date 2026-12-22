@@ -49,6 +49,7 @@ from langgraph.prebuilt.tool_node import (
     ToolCallRequest,
     ToolInvocationError,
     ToolRuntime,
+    _get_all_injected_args,
     tools_condition,
 )
 
@@ -2726,3 +2727,185 @@ def test_tool_node_list_return_mixed_with_regular_tool() -> None:
     tool_call_ids = {m.tool_call_id for m in all_msgs}
     assert list_tool_id in tool_call_ids
     assert regular_tool_id in tool_call_ids
+
+
+class _BaseToolQueryArgs(BaseModel):
+    query: str
+
+
+def test_get_all_injected_args_base_tool_run_signature() -> None:
+    class RunInjectedTool(BaseTool):
+        name: str = "run_injected"
+        description: str = "Tool with injected args on _run."
+        args_schema: type[BaseModel] = _BaseToolQueryArgs
+
+        def _run(
+            self,
+            query: str,
+            rt: ToolRuntime,
+            auth: Annotated[dict, InjectedToolArg()],
+            runtime: str = "not_injected",
+        ) -> str:
+            return f"{query}:{rt}:{auth}:{runtime}"
+
+    injected = _get_all_injected_args(RunInjectedTool())
+
+    assert injected.runtime == "rt"
+    assert injected.state == {}
+    assert injected.store is None
+    assert injected.all_injected_keys == {"rt", "auth"}
+
+
+def test_get_all_injected_args_base_tool_non_injected_runtime_param() -> None:
+    class PlainRuntimeTool(BaseTool):
+        name: str = "plain_runtime"
+        description: str = "Tool with non-injected runtime parameter."
+        args_schema: type[BaseModel] = _BaseToolQueryArgs
+
+        def _run(self, query: str, runtime: str = "local") -> str:
+            return f"{query}:{runtime}"
+
+    injected = _get_all_injected_args(PlainRuntimeTool())
+
+    assert injected.runtime is None
+    assert injected.state == {}
+    assert injected.store is None
+    assert injected.all_injected_keys == set()
+
+
+def test_get_all_injected_args_base_tool_arun_signature() -> None:
+    class ArunInjectedTool(BaseTool):
+        name: str = "arun_injected"
+        description: str = "Tool with injected args on _arun."
+        args_schema: type[BaseModel] = _BaseToolQueryArgs
+
+        def _run(self, query: str) -> str:
+            return query
+
+        async def _arun(
+            self,
+            query: str,
+            runtime: ToolRuntime,
+            foo: Annotated[str, InjectedState("foo")],
+            store: Annotated[BaseStore, InjectedStore()],
+        ) -> str:
+            return f"{query}:{runtime.state['foo']}:{foo}:{store is not None}"
+
+    injected = _get_all_injected_args(ArunInjectedTool())
+
+    assert injected.runtime == "runtime"
+    assert injected.state == {"foo": "foo"}
+    assert injected.store == "store"
+    assert injected.all_injected_keys == {"runtime", "foo", "store"}
+
+
+def test_get_all_injected_args_base_tool_schema_annotations_take_precedence() -> None:
+    class SchemaInjectedArgs(BaseModel):
+        query: str
+        foo: Annotated[str, InjectedState("foo")]
+
+    class SchemaFirstTool(BaseTool):
+        name: str = "schema_first"
+        description: str = "Tool with injected field in both schema and _run."
+        args_schema: type[BaseModel] = SchemaInjectedArgs
+
+        def _run(
+            self, query: str, foo: Annotated[str, InjectedState("other_field")]
+        ) -> str:
+            return f"{query}:{foo}"
+
+    injected = _get_all_injected_args(SchemaFirstTool())
+
+    assert injected.state == {"foo": "foo"}
+    assert injected.all_injected_keys == {"foo"}
+
+
+def test_tool_node_base_tool_custom_schema_injects_runtime_state_store() -> None:
+    store = InMemoryStore()
+    store.put(("base-tool",), "key", {"value": "stored"})
+
+    class RuntimeStateStoreTool(BaseTool):
+        name: str = "runtime_state_store"
+        description: str = "Receives runtime, state, and store injections."
+        args_schema: type[BaseModel] = _BaseToolQueryArgs
+
+        def _run(
+            self,
+            query: str,
+            runtime: Annotated[ToolRuntime, InjectedToolArg],
+            foo: Annotated[str, InjectedState("foo")],
+            store: Annotated[BaseStore, InjectedStore()],
+        ) -> str:
+            stored = store.get(("base-tool",), "key")
+            stored_value = stored.value["value"] if stored else "missing"
+            return f"{query}|{foo}|{runtime.state['foo']}|{stored_value}"
+
+        async def _arun(
+            self,
+            query: str,
+            runtime: Annotated[ToolRuntime, InjectedToolArg],
+            foo: Annotated[str, InjectedState("foo")],
+            store: Annotated[BaseStore, InjectedStore()],
+        ) -> str:
+            stored = store.get(("base-tool",), "key")
+            stored_value = stored.value["value"] if stored else "missing"
+            return f"{query}|{foo}|{runtime.state['foo']}|{stored_value}"
+
+    node = ToolNode([RuntimeStateStoreTool()], handle_tool_errors=False)
+    tool_call = {
+        "name": "runtime_state_store",
+        "args": {
+            "query": "hello",
+            "runtime": "forged",
+            "foo": "forged",
+            "store": "forged",
+        },
+        "id": "call_base_tool_1",
+        "type": "tool_call",
+    }
+    msg = AIMessage("", tool_calls=[tool_call])
+
+    result = node.invoke(
+        {"messages": [msg], "foo": "bar"},
+        config=_create_config_with_runtime(store=store),
+    )
+    assert result["messages"][-1].content == "hello|bar|bar|stored"
+
+
+async def test_tool_node_base_tool_custom_schema_injects_async_arun() -> None:
+    store = InMemoryStore()
+    store.put(("base-tool",), "key", {"value": "stored_async"})
+
+    class AsyncOnlyTool(BaseTool):
+        name: str = "async_only_base_tool"
+        description: str = "Async BaseTool subclass with _arun injections."
+        args_schema: type[BaseModel] = _BaseToolQueryArgs
+
+        def _run(self, query: str) -> str:
+            raise NotImplementedError
+
+        async def _arun(
+            self,
+            query: str,
+            runtime: ToolRuntime,
+            foo: Annotated[str, InjectedState("foo")],
+            store: Annotated[BaseStore, InjectedStore()],
+        ) -> str:
+            stored = store.get(("base-tool",), "key")
+            stored_value = stored.value["value"] if stored else "missing"
+            return f"{query}|{foo}|{runtime.state['foo']}|{stored_value}"
+
+    node = ToolNode([AsyncOnlyTool()], handle_tool_errors=False)
+    tool_call = {
+        "name": "async_only_base_tool",
+        "args": {"query": "hi"},
+        "id": "call_base_tool_2",
+        "type": "tool_call",
+    }
+    msg = AIMessage("", tool_calls=[tool_call])
+
+    result = await node.ainvoke(
+        {"messages": [msg], "foo": "baz"},
+        config=_create_config_with_runtime(store=store),
+    )
+    assert result["messages"][-1].content == "hi|baz|baz|stored_async"
