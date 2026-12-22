@@ -64,6 +64,7 @@ class RecordingSaver(InMemorySaver):
     def __init__(self) -> None:
         super().__init__()
         self.puts: list[list[tuple[str, int]]] = []
+        self.search_texts: list[str | None] = []
 
     def put(
         self,
@@ -72,14 +73,13 @@ class RecordingSaver(InMemorySaver):
         metadata: CheckpointMetadata,
         new_versions: dict[str, Any],
     ) -> RunnableConfig:
-        self.puts.append(
-            [
-                (v.transcript_id, e.seq)
-                for v in checkpoint["channel_values"].values()
-                if isinstance(v, _TranscriptWrite)
-                for e in v.entries
-            ]
-        )
+        writes = [
+            v
+            for v in checkpoint["channel_values"].values()
+            if isinstance(v, _TranscriptWrite)
+        ]
+        self.puts.append([(v.transcript_id, e.seq) for v in writes for e in v.entries])
+        self.search_texts += [e.search_text for v in writes for e in v.entries]
         return super().put(config, checkpoint, metadata, new_versions)
 
     def sent(self) -> list[tuple[str, int]]:
@@ -93,6 +93,51 @@ class RecordingSaver(InMemorySaver):
         saved = self.get_tuple(config)
         assert saved is not None
         return saved.checkpoint["channel_values"]["messages"]
+
+
+def test_saver_receives_the_search_text_the_channel_chose() -> None:
+    needle = f"needle-{uuid.uuid4().hex}"
+
+    def sent(channel: TranscriptChannel) -> list[str | None]:
+        class Searched(TypedDict):
+            messages: Annotated[list[AnyMessage], channel]
+
+        saver = RecordingSaver()
+        graph = (
+            StateGraph(Searched)
+            .add_node("reply", lambda s: {"messages": [AIMessage("hi", id="a")]})
+            .add_edge(START, "reply")
+            .compile(checkpointer=saver)
+        )
+        graph.invoke(
+            {"messages": [HumanMessage("hello", id="h")]},
+            {"configurable": {"thread_id": "t"}},
+        )
+        return saver.search_texts
+
+    custom = TranscriptChannel(list, search_text=lambda m: f"{needle} {m.id}")
+    assert sent(custom) == [f"{needle} h", f"{needle} a"]
+    assert sent(TranscriptChannel(list, search_text=None)) == [None, None]
+
+
+def test_schemas_must_agree_on_search_text() -> None:
+    class Custom(TypedDict):
+        messages: Annotated[list[AnyMessage], TranscriptChannel(list, search_text=str)]
+
+    class Inline(TypedDict):
+        messages: Annotated[
+            list[AnyMessage], TranscriptChannel(list, search_text=lambda m: "x")
+        ]
+
+    class InlineInput(Inline):
+        pass
+
+    with pytest.raises(ValueError, match="different type"):
+        StateGraph(State, input_schema=Custom)
+    with pytest.raises(ValueError, match="different type"):
+        StateGraph(State, input_schema=Inline)
+    StateGraph(State, input_schema=State)
+    StateGraph(Inline, input_schema=InlineInput)
 
 
 def two_replies(schema: type, saver: InMemorySaver) -> CompiledStateGraph:

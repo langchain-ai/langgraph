@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import operator
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from copy import deepcopy
 from typing import Any, Self
 
+from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.checkpoint.serde.types import (
     _DeltaSnapshot,
     _Transcript,
@@ -26,6 +27,17 @@ from langgraph.errors import (
 __all__ = ("TranscriptChannel",)
 
 
+def _message_text(m: Any) -> str | None:
+    """A human or AI message's text, the default `search_text`."""
+    if isinstance(m, (HumanMessage, AIMessage)):
+        return m.text or None
+    return None
+
+
+def _is_lambda(fn: object) -> bool:
+    return getattr(fn, "__name__", None) == "<lambda>"
+
+
 class TranscriptChannel(BaseChannel[list, Any, Any]):
     """Message list stored as an append-only transcript.
 
@@ -39,7 +51,7 @@ class TranscriptChannel(BaseChannel[list, Any, Any]):
     keeps only a pointer `(transcript_id, head)`, and each message is written
     once, as one entry of the transcript:
 
-        _TranscriptEntry(seq, message_id, value)
+        _TranscriptEntry(seq, message_id, value, search_text)
 
     - `seq` is the message's 1-based position in the list, so entries `1..head`
       are the list at that checkpoint.
@@ -47,6 +59,9 @@ class TranscriptChannel(BaseChannel[list, Any, Any]):
       written without one. A message that reaches the list without a non-empty
       string id, which only `Overwrite` allows, raises `InvalidUpdateError`.
     - `value` is the message as it was last written or loaded.
+    - `search_text` is `search_text(value)`: by default a human or AI message's
+      text, else `None`. Pass a function to choose what thread search matches,
+      such as only the messages a user sees, or `None` to search nothing.
 
     Entries up to the head of the checkpoint the channel was loaded from, or last
     handed to `put` (see `after_put`), are stored. After each update the channel
@@ -96,6 +111,7 @@ class TranscriptChannel(BaseChannel[list, Any, Any]):
         "_saved_id",
         "_base",
         "_has_later_entries",
+        "_search_text",
     )
 
     _value: list[Any]
@@ -106,9 +122,16 @@ class TranscriptChannel(BaseChannel[list, Any, Any]):
     _saved_id: str | None
     _base: int
     _has_later_entries: bool
+    _search_text: Callable[[Any], str | None] | None
 
-    def __init__(self, typ: Any) -> None:
+    def __init__(
+        self,
+        typ: Any,
+        *,
+        search_text: Callable[[Any], str | None] | None = _message_text,
+    ) -> None:
         super().__init__(typ)
+        self._search_text = search_text
         self._value = []
         # Nodes get `_value` and may change it in place; `_log` is the list as
         # last written, which is what the transcript stores.
@@ -128,7 +151,14 @@ class TranscriptChannel(BaseChannel[list, Any, Any]):
         self._has_later_entries = False
 
     def __eq__(self, other: object) -> bool:
-        return isinstance(other, TranscriptChannel)
+        if not isinstance(other, TranscriptChannel):
+            return False
+        a, b = self._search_text, other._search_text
+        # An inline lambda is a new object each time a subclass or forward
+        # reference re-evaluates the annotation, so two lambdas match.
+        if _is_lambda(a) and _is_lambda(b):
+            return True
+        return a == b
 
     @property
     def ValueType(self) -> Any:
@@ -139,7 +169,7 @@ class TranscriptChannel(BaseChannel[list, Any, Any]):
         return self.typ
 
     def copy(self) -> Self:
-        new = self.__class__(self.typ)
+        new = self.__class__(self.typ, search_text=self._search_text)
         new.key = self.key
         new._value = self._value
         new._log = self._log
@@ -156,7 +186,7 @@ class TranscriptChannel(BaseChannel[list, Any, Any]):
         `_Transcript` the saver's `get_transcript` returned for the checkpoint's
         pointer.
         """
-        new = self.__class__(self.typ)
+        new = self.__class__(self.typ, search_text=self._search_text)
         new.key = self.key
         if isinstance(checkpoint, _DeltaSnapshot):
             checkpoint = checkpoint.value
@@ -246,7 +276,9 @@ class TranscriptChannel(BaseChannel[list, Any, Any]):
             base=self._base,
             head=len(self._log),
             entries=[
-                _TranscriptEntry(seq, m.id, m)
+                _TranscriptEntry(
+                    seq, m.id, m, self._search_text(m) if self._search_text else None
+                )
                 for seq, m in enumerate(
                     map(self._recorded, self._log[self._base :]), self._base + 1
                 )
