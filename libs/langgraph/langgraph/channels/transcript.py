@@ -216,7 +216,7 @@ class TranscriptChannel(BaseChannel[list, Any, Any]):
     def update(self, values: Sequence[Any]) -> bool:
         if not values:
             return False
-        new = _reduce(self._value, values)
+        new = _reduce(self._value if self._plain else self._log, values)
         if self._plain:
             self._value = new
             return True

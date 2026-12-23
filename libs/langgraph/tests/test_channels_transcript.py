@@ -476,6 +476,30 @@ def test_list_changed_in_place_without_a_write_is_not_saved() -> None:
     assert (write.base, write.head, list(write.entries)) == (1, 1, [])
 
 
+def test_list_appended_in_place_is_not_persisted_by_independent_write() -> None:
+    thread = Thread()
+    thread.step([[h("h0")]])
+    ch = thread.load()
+    ch.get().append(a("draft"))
+
+    ch.update([[a("reply")]])
+    write = thread.put(ch, changed=True)
+    assert [m.id for m in ch.get()] == ["h0", "reply"]
+    assert entries(write) == [(2, "reply", "reply")]
+
+
+def test_list_cleared_in_place_does_not_drop_messages_on_independent_write() -> None:
+    thread = Thread()
+    thread.step([[h("h0")]])
+    ch = thread.load()
+    ch.get().clear()
+
+    ch.update([[a("reply")]])
+    write = thread.put(ch, changed=True)
+    assert [m.id for m in ch.get()] == ["h0", "reply"]
+    assert entries(write) == [(2, "reply", "reply")]
+
+
 def test_change_in_place_without_a_write_is_not_copied_into_a_fork() -> None:
     thread = Thread()
     original = thread.step([[h("h0"), a("a0"), h("h1")]])
