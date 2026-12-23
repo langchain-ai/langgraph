@@ -1995,7 +1995,7 @@ def _is_injection(
     ):
         return True
     origin_ = get_origin(type_arg)
-    if origin_ is Union or origin_ is Annotated:
+    if origin_ in (Union, UnionType, Annotated):
         return any(_is_injection(ta, injection_type) for ta in get_args(type_arg))
 
     if origin_ is not None and (
@@ -2018,19 +2018,31 @@ def _get_injection_from_type(
     Returns:
         The injection instance if found, True if injection marker found without instance, None otherwise.
     """
-    type_args = get_args(type_)
-    matches = [arg for arg in type_args if _is_injection(arg, injection_type)]
+    if isinstance(type_, injection_type):
+        return type_
+    if isinstance(type_, type) and issubclass(type_, injection_type):
+        return True
 
-    if len(matches) > 1:
-        msg = (
-            f"A tool argument should not be annotated with {injection_type.__name__} "
-            f"more than once. Found: {matches}"
-        )
-        raise ValueError(msg)
+    origin_ = get_origin(type_)
+    if origin_ in (Union, UnionType, Annotated):
+        matches: list[Any] = []
+        for arg in get_args(type_):
+            if (found := _get_injection_from_type(arg, injection_type)) is not None:
+                matches.append(found)
+        if len(matches) > 1:
+            msg = (
+                f"A tool argument should not be annotated with {injection_type.__name__} "
+                f"more than once. Found: {matches}"
+            )
+            raise ValueError(msg)
+        if len(matches) == 1:
+            return matches[0]
+        return None
 
-    if len(matches) == 1:
-        return matches[0]
-    elif _is_injection(type_, injection_type):
+    if origin_ is not None and (
+        origin_ is injection_type
+        or (isinstance(origin_, type) and issubclass(origin_, injection_type))
+    ):
         return True
 
     return None
@@ -2077,6 +2089,7 @@ def _get_all_injected_args(tool: BaseTool) -> _InjectedArgs:
 
         # Check for InjectedState
         if state_inj := _get_injection_from_type(type_, InjectedState):
+            all_injected_keys.add(name)
             if isinstance(state_inj, InjectedState) and state_inj.field:
                 state_args[name] = state_inj.field
                 field_info = full_schema.model_fields.get(name)
@@ -2087,10 +2100,12 @@ def _get_all_injected_args(tool: BaseTool) -> _InjectedArgs:
 
         # Check for InjectedStore
         if _get_injection_from_type(type_, InjectedStore):
+            all_injected_keys.add(name)
             store_arg = name
 
         # Check for ToolRuntime
         if _get_injection_from_type(type_, ToolRuntime):
+            all_injected_keys.add(name)
             runtime_arg = name
 
     return _InjectedArgs(

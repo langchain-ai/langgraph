@@ -107,6 +107,43 @@ def test_injected_state_not_required_field_missing_injects_none():
     assert "No city provided" in tool_msg.content
 
 
+def test_optional_annotated_injected_state_field_only_injects_field():
+    """Optional[Annotated[T, InjectedState(field)]] must inject only that field, not full state."""
+    from typing import Optional
+
+    @tool
+    def read_user_optional(
+        x: int, user: Optional[Annotated[dict, InjectedState("user")]] = None
+    ) -> str:
+        """Read user field."""
+        return f"keys={sorted((user or {}).keys())}"
+
+    @tool
+    def read_user_pipe(
+        x: int, user: Annotated[dict, InjectedState("user")] | None = None
+    ) -> str:
+        """Read user field."""
+        return f"keys={sorted((user or {}).keys())}"
+
+    state = {
+        "messages": [
+            HumanMessage("check"),
+            AIMessage(
+                "calling",
+                tool_calls=[
+                    {"name": "read_user_optional", "args": {"x": 1}, "id": "c1", "type": "tool_call"},
+                    {"name": "read_user_pipe", "args": {"x": 2}, "id": "c2", "type": "tool_call"},
+                ],
+            ),
+        ],
+        "user": {"name": "alice"},
+        "secret_token": "TOP_SECRET",
+    }
+    tool_node = ToolNode([read_user_optional, read_user_pipe])
+    result = tool_node.invoke(state, config=_create_config_with_runtime(state=state))
+    assert [m.content for m in result["messages"]] == ["keys=['name']", "keys=['name']"]
+
+
 def test_injected_state_not_required_field_present_works():
     """Test that InjectedState with NotRequired field works when field IS present."""
     tool_node = ToolNode([get_weather])
