@@ -894,6 +894,30 @@ def test_validate_config_multiplatform():
 
 
 # config_to_docker
+def test_config_to_docker_quotes_pypi_deps():
+    actual_docker_stdin, _ = config_to_docker(
+        PATH_TO_CONFIG,
+        validate_config(
+            {
+                "python_version": "3.12",
+                "dependencies": [
+                    ".",
+                    "langchain>=0.3",
+                    "httpx<1.0",
+                    "requests; touch /tmp/pwned",
+                ],
+                "graphs": {"agent": "./agent.py:graph"},
+            }
+        ),
+        base_image="langchain/langgraph-api",
+    )
+    assert (
+        "RUN PYTHONDONTWRITEBYTECODE=1 uv pip install --system --no-cache-dir "
+        "-c /api/constraints.txt 'langchain>=0.3' 'httpx<1.0' "
+        "'requests; touch /tmp/pwned'"
+    ) in actual_docker_stdin
+
+
 def test_config_to_docker_simple():
     graphs = {"agent": "./agent.py:graph"}
     actual_docker_stdin, additional_contexts = config_to_docker(

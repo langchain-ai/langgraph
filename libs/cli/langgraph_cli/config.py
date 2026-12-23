@@ -1453,7 +1453,9 @@ def python_config_to_docker(
     _update_http_app_path(config_path, config, local_deps)
 
     pip_pkgs_str = (
-        f"RUN {local_reqs_pip_install} {' '.join(pypi_deps)}" if pypi_deps else ""
+        f"RUN {local_reqs_pip_install} {' '.join(shlex.quote(dep) for dep in pypi_deps)}"
+        if pypi_deps
+        else ""
     )
     if local_deps.pip_reqs:
         pip_reqs_str = os.linesep.join(
