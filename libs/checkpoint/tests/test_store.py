@@ -497,6 +497,31 @@ def test_vector_search_scores_every_item(fake_embeddings: CharacterEmbeddings) -
     assert [r.key for r in results] == ["match"]
 
 
+def test_vector_search_pagination_with_unindexed_items(
+    fake_embeddings: CharacterEmbeddings,
+) -> None:
+    store = InMemoryStore(
+        index={"dims": fake_embeddings.dims, "embed": fake_embeddings}
+    )
+    for i in range(3):
+        store.put(("test",), f"indexed{i}", {"text": f"apple pie {i}"})
+    for i in range(5):
+        store.put(("test",), f"scoreless{i}", {"text": f"zzz {i}"}, index=False)
+
+    def page(offset: int) -> list[str]:
+        return [
+            r.key
+            for r in store.search(("test",), query="apple pie", limit=3, offset=offset)
+        ]
+
+    unindexed = page(3) + [k for k in page(6) if k not in page(3)]
+    assert len(unindexed) == 5
+    assert page(3) == unindexed[0:3]
+    assert page(4) == unindexed[1:4]
+    assert page(5) == unindexed[2:5]
+    assert page(8) == []
+
+
 def test_list_namespaces_empty_store() -> None:
     store = InMemoryStore()
 

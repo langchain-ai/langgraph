@@ -354,8 +354,12 @@ class InMemoryStore(BaseStore):
                 if scoreless and len(kept) < op.limit:
                     # Corner case: if we request more items than what we have embedded,
                     # fill the rest with non-scored items
+                    # Scored items come first, so an offset past them skips
+                    # that many of the unscored items.
+                    skip = max(op.offset - len(seen), 0)
                     kept.extend(
-                        (None, item) for item in scoreless[: op.limit - len(kept)]
+                        (None, item)
+                        for item in scoreless[skip : skip + op.limit - len(kept)]
                     )
 
                 results[i] = [
