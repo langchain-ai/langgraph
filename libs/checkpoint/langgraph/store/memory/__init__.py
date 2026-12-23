@@ -587,15 +587,22 @@ def _apply_operator(value: Any, operator: str, op_value: Any) -> bool:
     """Apply a comparison operator, matching PostgreSQL's JSONB behavior."""
     if operator == "$eq":
         return value == op_value
-    elif operator == "$gt":
-        return float(value) > float(op_value)
-    elif operator == "$gte":
-        return float(value) >= float(op_value)
-    elif operator == "$lt":
-        return float(value) < float(op_value)
-    elif operator == "$lte":
-        return float(value) <= float(op_value)
     elif operator == "$ne":
         return value != op_value
+    elif operator in ("$gt", "$gte", "$lt", "$lte"):
+        # Compare int/int pairs exactly; float64 coercion loses precision above 2**53.
+        left, right = (
+            (value, op_value)
+            if type(value) is int and type(op_value) is int
+            else (float(value), float(op_value))
+        )
+        if operator == "$gt":
+            return left > right
+        elif operator == "$gte":
+            return left >= right
+        elif operator == "$lt":
+            return left < right
+        else:
+            return left <= right
     else:
         raise ValueError(f"Unsupported operator: {operator}")

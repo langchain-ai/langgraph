@@ -486,6 +486,29 @@ def test_search_pages_match_full_listing() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("operator", "bound", "expected"),
+    [
+        ("$gt", 2**53, ["b"]),
+        ("$lte", 2**53, ["a"]),
+        ("$lt", 2**53 + 1, ["a"]),
+        ("$gte", 2**53 + 1, ["b"]),
+        ("$eq", 2**53 + 1, ["b"]),
+    ],
+)
+def test_search_range_filter_keeps_large_int_precision(
+    operator: str, bound: int, expected: list[str]
+) -> None:
+    store = InMemoryStore()
+    ns = ("events",)
+    store.put(ns, "a", {"seq": 2**53})
+    store.put(ns, "b", {"seq": 2**53 + 1})
+    hits = sorted(
+        item.key for item in store.search(ns, filter={"seq": {operator: bound}})
+    )
+    assert hits == expected
+
+
 def test_vector_search_scores_every_item(fake_embeddings: CharacterEmbeddings) -> None:
     store = InMemoryStore(
         index={"dims": fake_embeddings.dims, "embed": fake_embeddings}
