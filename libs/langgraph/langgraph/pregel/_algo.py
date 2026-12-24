@@ -1324,8 +1324,16 @@ def _scratchpad(
             first_id = _interrupt_id(task_checkpoint_ns, 0)
             if next_id in resume_map:
                 task_resume_write.append(resume_map[next_id])
-            # Older versions gave all of a task's interrupts the first id.
-            elif first_id in resume_map:
+            # Older versions gave all of a task's interrupts the first id. Only fall
+            # back to it when the task is paused on an interrupt saved with that id,
+            # so a repeated resume cannot answer the next interrupt.
+            elif first_id in resume_map and any(
+                w[0] == task_id
+                and w[1] == INTERRUPT
+                and isinstance(w[2], (list, tuple))
+                and any(getattr(i, "id", None) == first_id for i in w[2])
+                for w in pending_writes
+            ):
                 task_resume_write.append(resume_map[first_id])
 
     else:

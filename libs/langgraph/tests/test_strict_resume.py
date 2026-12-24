@@ -414,3 +414,25 @@ async def test_a_retried_node_reuses_its_answer_async(
 
     result = await graph.ainvoke(Command(resume={card.id: "yes"}), config)
     assert result["log"] == ["yes"]
+
+
+def test_a_repeated_resume_does_not_answer_the_next_interrupt(
+    sync_checkpointer: BaseCheckpointSaver,
+) -> None:
+    graph = _ask_twice(sync_checkpointer)
+    config = _config(strict=False)
+    graph.invoke({"log": []}, config)
+    (first,) = graph.get_state(config).interrupts
+
+    graph.invoke(Command(resume={first.id: "1"}), config)
+    state = graph.get_state(config)
+    assert len(state.interrupts) == 1
+    assert state.interrupts[0].value == "second?"
+
+    graph.invoke(Command(resume={first.id: "1"}), config)
+    state = graph.get_state(config)
+    assert len(state.interrupts) == 1
+    assert state.interrupts[0].value == "second?"
+
+    result = graph.invoke(Command(resume={state.interrupts[0].id: "2"}), config)
+    assert result["log"] == ["1,2"]
