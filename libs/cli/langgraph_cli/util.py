@@ -20,7 +20,7 @@ def warn_non_wolfi_distro(
     callers that need JSON-aware output). Otherwise falls back to colored
     ``click.secho`` output.
     """
-    image_distro = config_json.get("image_distro", "debian")  # Default is debian
+    image_distro = config_json.get("image_distro") or "wolfi"
     if image_distro == "wolfi":
         return
     if emit is not None:
