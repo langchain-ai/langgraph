@@ -977,6 +977,68 @@ async def test_async_clean_close_ends_the_stream_after_check(check: Step):
     assert _requests(seen) == CHECKED
 
 
+# A clean close part-way through event 1, by where the close lands. The server
+# replays event 1 in full after the reconnect.
+PARTIAL_EVENTS = {
+    "in_id": b"id: ",
+    "after_id": b"id: 1\n",
+    "in_event_name": b"id: 1\nevent: val",
+    "after_event_name": b"id: 1\nevent: values\n",
+    "in_data": b'id: 1\nevent: values\ndata: {"a',
+    "before_blank_line": _event(1)[:-1],
+    "after_error_event_name": b"id: 1\nevent: error\n",
+}
+
+
+def _partial_event_steps(stream_cls: type, partial: bytes) -> list[Step]:
+    return [
+        _ok(stream_cls, [_event(0), partial], location=RUN_STREAM),
+        _run_status("running"),
+        _ok(stream_cls, [_event(1), END]),
+    ]
+
+
+@pytest.mark.usefixtures("no_sleep")
+@pytest.mark.parametrize("partial", PARTIAL_EVENTS.values(), ids=PARTIAL_EVENTS.keys())
+def test_sync_clean_close_inside_an_event_resumes_before_it(partial: bytes):
+    parts, seen = _run_sync(_partial_event_steps(ListByteStream, partial))
+    assert [(p.event, p.data) for p in parts] == [
+        ("values", 0),
+        ("values", 1),
+        ("end", None),
+    ]
+    assert _requests(seen) == RESUMED[:3]
+
+
+@pytest.mark.usefixtures("no_sleep")
+@pytest.mark.parametrize("partial", PARTIAL_EVENTS.values(), ids=PARTIAL_EVENTS.keys())
+async def test_async_clean_close_inside_an_event_resumes_before_it(partial: bytes):
+    parts, seen = await _run_async(_partial_event_steps(AsyncListByteStream, partial))
+    assert [(p.event, p.data) for p in parts] == [
+        ("values", 0),
+        ("values", 1),
+        ("end", None),
+    ]
+    assert _requests(seen) == RESUMED[:3]
+
+
+def _unterminated_last_event_steps(stream_cls: type) -> list[Step]:
+    return [
+        _ok(stream_cls, [_event(0), _event(1)[:-1]], location=RUN_STREAM),
+        _run_status("success"),
+    ]
+
+
+def test_sync_finished_run_keeps_an_unterminated_last_event():
+    parts, _ = _run_sync(_unterminated_last_event_steps(ListByteStream))
+    assert [p.data for p in parts] == [0, 1]
+
+
+async def test_async_finished_run_keeps_an_unterminated_last_event():
+    parts, _ = await _run_async(_unterminated_last_event_steps(AsyncListByteStream))
+    assert [p.data for p in parts] == [0, 1]
+
+
 NO_CHECK = {
     "end": lambda s: [_ok(s, [_event(1), END], location=RUN_STREAM)],
     "error": lambda s: [

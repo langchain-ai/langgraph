@@ -261,6 +261,8 @@ class SyncHttpClient:
             current_params = params if reconnect_path is None else None
 
             reconnect_cause: httpx.HTTPError | None = None
+            trailing: StreamPart | None = None
+            trailing_error: orjson.JSONDecodeError | None = None
             try:
                 with self.client.stream(
                     current_method,
@@ -308,14 +310,14 @@ class SyncHttpClient:
                             raise
                         reconnect_cause = err
                     else:
-                        if sse := decoder.decode(b""):
-                            if decoder.last_event_id is not None:
-                                last_event_id = decoder.last_event_id
-                            if sse.event or decoder.has_data:
-                                # See async stream implementation for rationale on
-                                # skipping empty flush events.
-                                run_ended |= sse.event in ("end", "error")
-                                yield sse
+                        # The close may have cut the last event short, so hold it
+                        # back until we know whether the run is still going.
+                        try:
+                            trailing = decoder.decode(b"")
+                        except orjson.JSONDecodeError as err:
+                            trailing_error = err
+                        if trailing is not None and decoder.has_data:
+                            run_ended |= trailing.event in ("end", "error")
             except (httpx.TransportError, RateLimitError, InternalServerError) as err:
                 # A reconnect that can't open (connection refused, 429, 5xx or a
                 # non-SSE body) usually means the server is restarting or
@@ -339,6 +341,10 @@ class SyncHttpClient:
                     ) from reconnect_cause
                 time.sleep(_reconnect_delay(reconnect_attempts - 1, base=1.0, cap=5.0))
                 continue
+            if trailing_error is not None:
+                raise trailing_error
+            if trailing is not None and (trailing.event or decoder.has_data):
+                yield trailing
             break
 
 
