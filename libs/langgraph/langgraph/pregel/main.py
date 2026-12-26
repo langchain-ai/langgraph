@@ -1283,20 +1283,25 @@ class Pregel(
                 interrupts=(),
             )
 
-        # migrate checkpoint if needed
-        self._migrate_checkpoint(saved.checkpoint)
+        # copy and migrate checkpoint so cached checkpoints are never mutated in place
+        checkpoint = copy_checkpoint(saved.checkpoint)
+        if checkpoint["v"] < 4 and (
+            pending_sends := saved.checkpoint.get("pending_sends")
+        ):
+            cast(dict[str, Any], checkpoint)["pending_sends"] = list(pending_sends)
+        self._migrate_checkpoint(checkpoint)
 
         step = saved.metadata.get("step", -1) + 1
         stop = step + 2
         channels, managed = channels_from_checkpoint(
             self.channels,
-            saved.checkpoint,
+            checkpoint,
             saver=saver,
             config=saved.config,
         )
         # tasks for this checkpoint
         next_tasks = prepare_next_tasks(
-            saved.checkpoint,
+            checkpoint,
             saved.pending_writes or [],
             self.nodes,
             channels,
@@ -1309,6 +1314,53 @@ class Pregel(
             checkpointer=saver,
             manager=None,
         )
+        # apply pending writes
+        advancing = False
+        null_updated_channels: set[str] = set()
+        step_updated_channels: set[str] = set()
+        if live and saved.pending_writes:
+            for tid, status in read_task_statuses(saved.pending_writes).items():
+                if tid in next_tasks:
+                    next_tasks[tid].writes.extend(status.output)
+            advancing = bool(next_tasks) and all(t.writes for t in next_tasks.values())
+        next_version = saver.get_next_version if advancing else None
+        if null_writes := [
+            w[1:] for w in saved.pending_writes or [] if w[0] == NULL_TASK_ID
+        ]:
+            null_updated_channels = apply_writes(
+                checkpoint,
+                channels,
+                [PregelTaskWrites((), INPUT, null_writes, [])],
+                next_version,
+                self.trigger_to_nodes,
+            )
+        if live and saved.pending_writes:
+            if tasks := [t for t in next_tasks.values() if t.writes]:
+                step_updated_channels = apply_writes(
+                    checkpoint,
+                    channels,
+                    tasks,
+                    next_version,
+                    self.trigger_to_nodes,
+                )
+            if advancing:
+                updated_channels = null_updated_channels | step_updated_channels
+                next_tasks = prepare_next_tasks(
+                    checkpoint,
+                    [],
+                    self.nodes,
+                    channels,
+                    managed,
+                    saved.config,
+                    step + 1,
+                    stop,
+                    for_execution=True,
+                    store=self.store,
+                    checkpointer=saver,
+                    manager=None,
+                    trigger_to_nodes=self.trigger_to_nodes,
+                    updated_channels=updated_channels,
+                )
         # get the subgraphs
         subgraphs = dict(self.get_subgraphs())
         parent_ns = saved.config[CONF].get(CONFIG_KEY_CHECKPOINT_NS, "")
@@ -1341,28 +1393,10 @@ class Pregel(
                 task_states[task.id] = subgraphs[task.name].get_state(
                     config, subgraphs=True
                 )
-        # apply pending writes
-        if null_writes := [
-            w[1:] for w in saved.pending_writes or [] if w[0] == NULL_TASK_ID
-        ]:
-            apply_writes(
-                saved.checkpoint,
-                channels,
-                [PregelTaskWrites((), INPUT, null_writes, [])],
-                None,
-                self.trigger_to_nodes,
-            )
-        if live and saved.pending_writes:
-            for tid, status in read_task_statuses(saved.pending_writes).items():
-                if tid in next_tasks:
-                    next_tasks[tid].writes.extend(status.output)
-            if tasks := [t for t in next_tasks.values() if t.writes]:
-                apply_writes(
-                    saved.checkpoint, channels, tasks, None, self.trigger_to_nodes
-                )
+        snapshot_pending_writes = None if advancing else saved.pending_writes
         tasks_with_writes = tasks_w_writes(
             next_tasks.values(),
-            saved.pending_writes,
+            snapshot_pending_writes,
             task_states,
             self.stream_channels_asis,
             live=live,
@@ -1408,20 +1442,25 @@ class Pregel(
                 interrupts=(),
             )
 
-        # migrate checkpoint if needed
-        self._migrate_checkpoint(saved.checkpoint)
+        # copy and migrate checkpoint so cached checkpoints are never mutated in place
+        checkpoint = copy_checkpoint(saved.checkpoint)
+        if checkpoint["v"] < 4 and (
+            pending_sends := saved.checkpoint.get("pending_sends")
+        ):
+            cast(dict[str, Any], checkpoint)["pending_sends"] = list(pending_sends)
+        self._migrate_checkpoint(checkpoint)
 
         step = saved.metadata.get("step", -1) + 1
         stop = step + 2
         channels, managed = await achannels_from_checkpoint(
             self.channels,
-            saved.checkpoint,
+            checkpoint,
             saver=saver,
             config=saved.config,
         )
         # tasks for this checkpoint
         next_tasks = prepare_next_tasks(
-            saved.checkpoint,
+            checkpoint,
             saved.pending_writes or [],
             self.nodes,
             channels,
@@ -1434,6 +1473,53 @@ class Pregel(
             checkpointer=saver,
             manager=None,
         )
+        # apply pending writes
+        advancing = False
+        null_updated_channels: set[str] = set()
+        step_updated_channels: set[str] = set()
+        if live and saved.pending_writes:
+            for tid, status in read_task_statuses(saved.pending_writes).items():
+                if tid in next_tasks:
+                    next_tasks[tid].writes.extend(status.output)
+            advancing = bool(next_tasks) and all(t.writes for t in next_tasks.values())
+        next_version = saver.get_next_version if advancing else None
+        if null_writes := [
+            w[1:] for w in saved.pending_writes or [] if w[0] == NULL_TASK_ID
+        ]:
+            null_updated_channels = apply_writes(
+                checkpoint,
+                channels,
+                [PregelTaskWrites((), INPUT, null_writes, [])],
+                next_version,
+                self.trigger_to_nodes,
+            )
+        if live and saved.pending_writes:
+            if tasks := [t for t in next_tasks.values() if t.writes]:
+                step_updated_channels = apply_writes(
+                    checkpoint,
+                    channels,
+                    tasks,
+                    next_version,
+                    self.trigger_to_nodes,
+                )
+            if advancing:
+                updated_channels = null_updated_channels | step_updated_channels
+                next_tasks = prepare_next_tasks(
+                    checkpoint,
+                    [],
+                    self.nodes,
+                    channels,
+                    managed,
+                    saved.config,
+                    step + 1,
+                    stop,
+                    for_execution=True,
+                    store=self.store,
+                    checkpointer=saver,
+                    manager=None,
+                    trigger_to_nodes=self.trigger_to_nodes,
+                    updated_channels=updated_channels,
+                )
         # get the subgraphs
         subgraphs = {n: g async for n, g in self.aget_subgraphs()}
         parent_ns = saved.config[CONF].get(CONFIG_KEY_CHECKPOINT_NS, "")
@@ -1466,29 +1552,11 @@ class Pregel(
                 task_states[task.id] = await subgraphs[task.name].aget_state(
                     config, subgraphs=True
                 )
-        # apply pending writes
-        if null_writes := [
-            w[1:] for w in saved.pending_writes or [] if w[0] == NULL_TASK_ID
-        ]:
-            apply_writes(
-                saved.checkpoint,
-                channels,
-                [PregelTaskWrites((), INPUT, null_writes, [])],
-                None,
-                self.trigger_to_nodes,
-            )
-        if live and saved.pending_writes:
-            for tid, status in read_task_statuses(saved.pending_writes).items():
-                if tid in next_tasks:
-                    next_tasks[tid].writes.extend(status.output)
-            if tasks := [t for t in next_tasks.values() if t.writes]:
-                apply_writes(
-                    saved.checkpoint, channels, tasks, None, self.trigger_to_nodes
-                )
 
+        snapshot_pending_writes = None if advancing else saved.pending_writes
         tasks_with_writes = tasks_w_writes(
             next_tasks.values(),
-            saved.pending_writes,
+            snapshot_pending_writes,
             task_states,
             self.stream_channels_asis,
             live=live,
