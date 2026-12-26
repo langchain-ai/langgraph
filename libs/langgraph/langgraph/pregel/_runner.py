@@ -557,15 +557,19 @@ class PregelRunner:
             # give control back to the caller
             yield
         # wait for done callbacks
-        await asyncio.wait_for(
-            futures.event.wait(),
-            timeout=(max(0, end_time - loop.time()) if end_time else None),
-        )
+        try:
+            await asyncio.wait_for(
+                futures.event.wait(),
+                timeout=(max(0, end_time - loop.time()) if end_time else None),
+            )
+        except TimeoutError:
+            pass
         # give control back to the caller
         yield
-        # cancel waiter task
-        for fut in futures:
-            fut.cancel()
+        # cancel waiter task(s) before _panic_or_proceed so inflight task futures stay detectable
+        for fut, task in futures.items():
+            if task is None:
+                fut.cancel()
         # panic on failure or timeout
         try:
             _panic_or_proceed(
@@ -584,6 +588,9 @@ class PregelRunner:
                     tb = tb.tb_next
                 exc.__traceback__ = tb
             raise
+        finally:
+            for fut in futures:
+                fut.cancel()
 
     def commit(
         self,

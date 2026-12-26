@@ -6,7 +6,9 @@ import logging
 import operator
 import random
 import threading
+import time
 import uuid
+import weakref
 from collections import Counter, defaultdict, deque
 from dataclasses import replace
 from time import perf_counter
@@ -62,6 +64,7 @@ from langgraph.channels.delta import DeltaChannel
 from langgraph.channels.last_value import LastValue
 from langgraph.channels.topic import Topic
 from langgraph.errors import (
+    GraphInterrupt,
     GraphRecursionError,
     InvalidUpdateError,
     NodeError,
@@ -71,6 +74,7 @@ from langgraph.func import entrypoint, task
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import MessagesState, _messages_delta_reducer, add_messages
 from langgraph.pregel import NodeBuilder, Pregel
+from langgraph.pregel._executor import AsyncBackgroundExecutor, BackgroundExecutor
 from langgraph.pregel._loop import AsyncPregelLoop, PregelLoop
 from langgraph.pregel._runner import PregelRunner
 from langgraph.runtime import RunControl
@@ -80,6 +84,7 @@ from langgraph.types import (
     Durability,
     Interrupt,
     Overwrite,
+    PregelExecutableTask,
     PregelTask,
     RetryPolicy,
     Send,
@@ -1240,6 +1245,260 @@ async def test_step_timeout_on_stream_hang(stream_hang_s: float) -> None:
             await asyncio.sleep(stream_hang_s)
 
     assert inner_task_cancelled
+
+
+def _noop_put_writes(*_a: Any, **_kw: Any) -> None:
+    pass
+
+
+def _make_runner_task(
+    fn: Any,
+    *,
+    name: str = "task",
+    task_id: str = "t1",
+) -> PregelExecutableTask:
+    return PregelExecutableTask(
+        name=name,
+        input=None,
+        proc=RunnableLambda(fn),
+        writes=deque(),
+        config={"configurable": {"thread_id": "t"}},
+        triggers=[name],
+        retry_policy=(),
+        cache_key=None,
+        id=task_id,
+        path=("__pregel_pull", name),
+    )
+
+
+async def test_atick_timeout_yields_cancels_and_runs_panic_or_proceed() -> None:
+    """`PregelRunner.atick` must yield, cancel tasks, and raise `TimeoutError('Timed out')`."""
+    cancelled = False
+
+    async def slow(_: Any) -> dict[str, Any]:
+        nonlocal cancelled
+        try:
+            await asyncio.sleep(0.3)
+            return {"ok": True}
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+
+    async def noop_schedule(*args: Any, **kwargs: Any) -> None:
+        return None
+
+    task = _make_runner_task(slow, name="slow", task_id="slow-1")
+    yield_count = 0
+
+    async with AsyncBackgroundExecutor({}) as submit:
+        runner = PregelRunner(
+            submit=weakref.ref(submit),
+            put_writes=weakref.ref(_noop_put_writes),
+            use_astream=False,
+        )
+        with pytest.raises(asyncio.TimeoutError, match="Timed out"):
+            async for _ in runner.atick(
+                [task],
+                reraise=True,
+                timeout=0.03,
+                retry_policy=(),
+                schedule_task=noop_schedule,
+            ):
+                yield_count += 1
+        # Verify cancellation was triggered by `atick`, before executor `__aexit__`.
+        await asyncio.sleep(0)
+        assert cancelled
+
+    assert yield_count == 2
+
+
+async def test_atick_timeout_reraise_false_parity_and_control() -> None:
+    """`atick(..., reraise=False)` matches `tick` on timeout and suppresses non-timeout errors."""
+
+    def sync_slow(_: Any) -> None:
+        time.sleep(0.15)
+
+    sync_task = _make_runner_task(sync_slow, name="sync_slow", task_id="sync-1")
+    with BackgroundExecutor({}) as sync_submit:
+        sync_runner = PregelRunner(
+            submit=weakref.ref(sync_submit),
+            put_writes=weakref.ref(_noop_put_writes),
+        )
+        with pytest.raises(TimeoutError, match="Timed out"):
+            for _ in sync_runner.tick(
+                [sync_task],
+                reraise=False,
+                timeout=0.03,
+                retry_policy=(),
+                schedule_task=lambda *_a, **_kw: None,
+            ):
+                pass
+
+    async_cancelled = False
+
+    async def async_slow(_: Any) -> None:
+        nonlocal async_cancelled
+        try:
+            await asyncio.sleep(0.3)
+        except asyncio.CancelledError:
+            async_cancelled = True
+            raise
+
+    async def noop_schedule(*args: Any, **kwargs: Any) -> None:
+        return None
+
+    async_task = _make_runner_task(async_slow, name="async_slow", task_id="async-1")
+    async with AsyncBackgroundExecutor({}) as submit:
+        runner = PregelRunner(
+            submit=weakref.ref(submit),
+            put_writes=weakref.ref(_noop_put_writes),
+        )
+        with pytest.raises(asyncio.TimeoutError, match="Timed out"):
+            async for _ in runner.atick(
+                [async_task],
+                reraise=False,
+                timeout=0.03,
+                retry_policy=(),
+                schedule_task=noop_schedule,
+            ):
+                pass
+        await asyncio.sleep(0)
+        assert async_cancelled
+
+    # Non-timeout control: with `reraise=False` and no timeout, task failures remain suppressed.
+    async def boom(_: Any) -> None:
+        raise ValueError("suppressed")
+
+    async def fast_ok(_: Any) -> dict[str, int]:
+        return {"x": 1}
+
+    fail_task = _make_runner_task(boom, name="boom", task_id="fail-1")
+    ok_task = _make_runner_task(fast_ok, name="ok", task_id="ok-1")
+    async with AsyncBackgroundExecutor({}) as submit:
+        runner = PregelRunner(
+            submit=weakref.ref(submit),
+            put_writes=weakref.ref(_noop_put_writes),
+        )
+        async for _ in runner.atick(
+            [fail_task, ok_task],
+            reraise=False,
+            timeout=1.0,
+            retry_policy=(),
+            schedule_task=noop_schedule,
+        ):
+            pass
+
+
+async def test_atick_task_exception_before_timeout_not_masked() -> None:
+    """An already-completed `GraphInterrupt` must not be masked by a raw `TimeoutError()`."""
+    slow_cancelled = False
+
+    async def slow(_: Any) -> None:
+        nonlocal slow_cancelled
+        try:
+            await asyncio.sleep(0.3)
+        except asyncio.CancelledError:
+            slow_cancelled = True
+            raise
+
+    async def ask(_: Any) -> None:
+        raise GraphInterrupt((Interrupt(value="need input", id="i1"),))
+
+    async def noop_schedule(*args: Any, **kwargs: Any) -> None:
+        return None
+
+    t_ask = _make_runner_task(ask, name="ask", task_id="ask-1")
+    t_slow = _make_runner_task(slow, name="slow", task_id="slow-1")
+
+    async with AsyncBackgroundExecutor({}) as submit:
+        runner = PregelRunner(
+            submit=weakref.ref(submit),
+            put_writes=weakref.ref(_noop_put_writes),
+        )
+        with pytest.raises(GraphInterrupt):
+            async for _ in runner.atick(
+                [t_ask, t_slow],
+                reraise=True,
+                timeout=0.04,
+                retry_policy=(),
+                schedule_task=noop_schedule,
+            ):
+                pass
+        await asyncio.sleep(0)
+        assert slow_cancelled
+
+
+async def test_atick_plain_future_timeout() -> None:
+    """Plain `asyncio.Future` tasks (non-`Task`) must still raise `Timed out` and cancel."""
+    loop = asyncio.get_running_loop()
+    created_futures: list[asyncio.Future[Any]] = []
+
+    def plain_future_submit(*args: Any, **kwargs: Any) -> asyncio.Future[Any]:
+        fut: asyncio.Future[Any] = loop.create_future()
+        created_futures.append(fut)
+        return fut
+
+    async def noop(_: Any) -> None:
+        return None
+
+    async def noop_schedule(*args: Any, **kwargs: Any) -> None:
+        return None
+
+    task = _make_runner_task(noop, name="plain", task_id="plain-1")
+    runner = PregelRunner(
+        submit=weakref.ref(plain_future_submit),
+        put_writes=weakref.ref(_noop_put_writes),
+    )
+
+    with pytest.raises(asyncio.TimeoutError, match="Timed out"):
+        async for _ in runner.atick(
+            [task],
+            reraise=True,
+            timeout=0.03,
+            retry_policy=(),
+            schedule_task=noop_schedule,
+        ):
+            pass
+
+    assert len(created_futures) == 1
+    assert created_futures[0].cancelled()
+
+
+async def test_step_timeout_on_ainvoke_and_astream_error_message() -> None:
+    """End-to-end `step_timeout` raises `asyncio.TimeoutError('Timed out')` and cancels tasks."""
+    cancelled_runs = 0
+
+    async def awhile(_: Any) -> dict[str, str]:
+        nonlocal cancelled_runs
+        try:
+            await asyncio.sleep(0.5)
+            return {"hello": "done"}
+        except asyncio.CancelledError:
+            cancelled_runs += 1
+            raise
+
+    async def alittlewhile(_: Any) -> dict[str, str]:
+        await asyncio.sleep(0.01)
+        return {"hello": "1"}
+
+    class State(TypedDict):
+        hello: str
+
+    builder = StateGraph(State)
+    builder.add_node(awhile)
+    builder.add_node(alittlewhile)
+    builder.set_conditional_entry_point(lambda _: ["awhile", "alittlewhile"])
+    graph = builder.compile()
+    graph.step_timeout = 0.05
+
+    with pytest.raises(asyncio.TimeoutError, match="Timed out"):
+        await graph.ainvoke({"hello": "world"})
+    assert cancelled_runs == 1
+
+    with pytest.raises(asyncio.TimeoutError, match="Timed out"):
+        async for _ in graph.astream({"hello": "world"}, stream_mode="updates"):
+            pass
+    assert cancelled_runs == 2
 
 
 async def test_cancel_graph_astream(async_checkpointer: BaseCheckpointSaver) -> None:
