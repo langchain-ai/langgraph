@@ -3,8 +3,10 @@ from __future__ import annotations
 import asyncio
 import binascii
 import concurrent.futures
+import copy
+import threading
 from collections import defaultdict, deque
-from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import (
     AbstractAsyncContextManager,
     AbstractContextManager,
@@ -17,8 +19,10 @@ from typing import (
     Any,
     Literal,
     Self,
+    SupportsIndex,
     TypeVar,
     cast,
+    overload,
 )
 from uuid import UUID, uuid5
 
@@ -172,6 +176,129 @@ def _cacheable(writes: WritesT) -> bool:
     return not any(c in (INTERRUPT, ERROR) for c, _ in writes)
 
 
+class _SynchronizedList(list[V]):
+    """Thread-safe list wrapper sharing `PregelLoop._pending_writes_lock`."""
+
+    def __init__(
+        self,
+        iterable: Iterable[V] = (),
+        *,
+        lock: threading.RLock,
+    ) -> None:
+        super().__init__(iterable)
+        self._lock = lock
+
+    def __iter__(self) -> Iterator[V]:
+        with self._lock:
+            items = list(super().__iter__())
+        return iter(items)
+
+    def __reversed__(self) -> Iterator[V]:
+        with self._lock:
+            items = list(super().__reversed__())
+        return iter(items)
+
+    def copy(self) -> list[V]:
+        with self._lock:
+            return super().copy()
+
+    def remove(self, value: V) -> None:
+        with self._lock:
+            super().remove(value)
+
+    def clear(self) -> None:
+        with self._lock:
+            super().clear()
+
+    def append(self, item: V) -> None:
+        with self._lock:
+            super().append(item)
+
+    def extend(self, iterable: Iterable[V]) -> None:
+        items = list(iterable)
+        with self._lock:
+            super().extend(items)
+
+    def insert(self, index: SupportsIndex, item: V) -> None:
+        with self._lock:
+            super().insert(index, item)
+
+    def pop(self, index: SupportsIndex = -1) -> V:
+        with self._lock:
+            return super().pop(index)
+
+    @overload
+    def __getitem__(self, index: SupportsIndex) -> V: ...
+
+    @overload
+    def __getitem__(self, index: slice) -> list[V]: ...
+
+    def __getitem__(self, index: SupportsIndex | slice) -> V | list[V]:
+        with self._lock:
+            return super().__getitem__(index)
+
+    @overload
+    def __setitem__(self, index: SupportsIndex, value: V) -> None: ...
+
+    @overload
+    def __setitem__(self, index: slice, value: Iterable[V]) -> None: ...
+
+    def __setitem__(self, index: SupportsIndex | slice, value: V | Iterable[V]) -> None:
+        if isinstance(index, slice):
+            items = list(cast(Iterable[V], value))
+            with self._lock:
+                super().__setitem__(index, items)
+        else:
+            with self._lock:
+                super().__setitem__(index, cast(V, value))
+
+    def __delitem__(self, index: SupportsIndex | slice) -> None:
+        with self._lock:
+            super().__delitem__(index)
+
+    def __len__(self) -> int:
+        with self._lock:
+            return super().__len__()
+
+    def __contains__(self, item: object) -> bool:
+        with self._lock:
+            return super().__contains__(item)
+
+    def __bool__(self) -> bool:
+        with self._lock:
+            return bool(super().__len__())
+
+    def __eq__(self, other: object) -> bool:
+        with self._lock:
+            return super().__eq__(other)
+
+    def __repr__(self) -> str:
+        with self._lock:
+            return super().__repr__()
+
+    def __copy__(self) -> list[V]:
+        return self.copy()
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> list[V]:
+        with self._lock:
+            items = list(super().__iter__())
+        result: list[V] = []
+        memo[id(self)] = result
+        for item in items:
+            result.append(copy.deepcopy(item, memo))
+        return result
+
+    def __reduce__(self) -> tuple[type[list[V]], tuple[list[V]]]:
+        with self._lock:
+            items = list(super().__iter__())
+        return (list, (items,))
+
+    def __reduce_ex__(
+        self, protocol: SupportsIndex, /
+    ) -> tuple[type[list[V]], tuple[list[V]]]:
+        return self.__reduce__()
+
+
 class PregelLoop:
     config: RunnableConfig
     store: BaseStore | None
@@ -314,6 +441,7 @@ class PregelLoop:
     checkpoint_pending_writes: list[PendingWrite]
     checkpoint_previous_versions: dict[str, str | float | int]
     prev_checkpoint_config: RunnableConfig | None
+    _pending_writes_lock: threading.RLock
 
     status: Literal[
         "input",
@@ -389,6 +517,8 @@ class PregelLoop:
         ]
         self._has_graph_lifecycle_callbacks = has_graph_lifecycle_callbacks
         self._graph_lifecycle_events = deque()
+        self._pending_writes_lock = threading.RLock()
+        self._written_task_ids = set()
         if self.stream is not None and CONFIG_KEY_STREAM in config[CONF]:
             self.stream = DuplexStream(self.stream, config[CONF][CONFIG_KEY_STREAM])
         scratchpad: PregelScratchpad | None = config[CONF].get(CONFIG_KEY_SCRATCHPAD)
@@ -495,7 +625,6 @@ class PregelLoop:
         """Put writes for a task, to be read by the next tick."""
         if not writes:
             return
-        self._written_task_ids.add(task_id)
         # deduplicate writes to special channels, last write wins
         if all(w[0] in WRITES_IDX_MAP for w in writes):
             writes = list({w[0]: w for w in writes}.values())
@@ -503,84 +632,88 @@ class PregelLoop:
         # applied, so all of them hold the same message ids.
         ensure_message_ids(self.specs, writes)
         if task_id == NULL_TASK_ID:
-            # writes for the null task are accumulated
-            self.checkpoint_pending_writes = [
-                w
-                for w in self.checkpoint_pending_writes
-                if w[0] != task_id or w[1] not in WRITES_IDX_MAP
-            ]
             # Savers key a regular write by its position in the list, and the
-            # special ones dropped above won't be there next time, so they go
+            # special ones dropped below won't be there next time, so they go
             # last: a resume saved ahead of an update would move it to a new
             # slot once the list is saved again, and it would apply twice.
             writes = sorted(writes, key=lambda w: w[0] in WRITES_IDX_MAP)
-            writes_to_save: WritesT = [
-                w[1:] for w in self.checkpoint_pending_writes if w[0] == task_id
-            ] + list(writes)
-        else:
-            # remove existing writes for this task
-            self.checkpoint_pending_writes = [
-                w for w in self.checkpoint_pending_writes if w[0] != task_id
-            ]
-            writes_to_save = writes
-
-        # check if any writes are to an UntrackedValue channel
-        if self._has_untracked_channels:
-            # we do not persist untracked values in checkpoints
-            writes_to_save = [
-                # sanitize UntrackedValues that are nested within Send packets
-                (
-                    (c, sanitize_untracked_values_in_send(v, self.channels))
-                    if c == TASKS and isinstance(v, Send)
-                    else (c, v)
-                )
-                for c, v in writes_to_save
-                # dont persist UntrackedValue channel writes
-                if not isinstance(self.specs.get(c), UntrackedValue)
-            ]
-
-        # save writes
-        self.checkpoint_pending_writes.extend((task_id, c, v) for c, v in writes)
-        if self.durability != "exit" and self.checkpointer_put_writes is not None:
-            config = patch_configurable(
-                self.checkpoint_config,
-                {
-                    CONFIG_KEY_CHECKPOINT_NS: self.config[CONF].get(
-                        CONFIG_KEY_CHECKPOINT_NS, ""
-                    ),
-                    CONFIG_KEY_CHECKPOINT_ID: self.checkpoint["id"],
-                },
-            )
-            if self.checkpointer_put_writes_accepts_task_path:
-                if hasattr(self, "tasks"):
-                    task = self.tasks.get(task_id)
-                else:
-                    task = None
-                fut = self.submit(
-                    self.checkpointer_put_writes,
-                    config,
-                    writes_to_save,
-                    task_id,
-                    task_path_str(task.path) if task else "",
-                )
+        with self._pending_writes_lock:
+            self._written_task_ids.add(task_id)
+            if task_id == NULL_TASK_ID:
+                # writes for the null task are accumulated
+                self.checkpoint_pending_writes[:] = [
+                    w
+                    for w in self.checkpoint_pending_writes
+                    if w[0] != task_id or w[1] not in WRITES_IDX_MAP
+                ]
+                writes_to_save: WritesT = [
+                    w[1:] for w in self.checkpoint_pending_writes if w[0] == task_id
+                ] + list(writes)
             else:
-                fut = self.submit(
-                    self.checkpointer_put_writes,
-                    config,
-                    writes_to_save,
-                    task_id,
+                # remove existing writes for this task
+                self.checkpoint_pending_writes[:] = [
+                    w for w in self.checkpoint_pending_writes if w[0] != task_id
+                ]
+                writes_to_save = writes
+
+            # check if any writes are to an UntrackedValue channel
+            if self._has_untracked_channels:
+                # we do not persist untracked values in checkpoints
+                writes_to_save = [
+                    # sanitize UntrackedValues that are nested within Send packets
+                    (
+                        (c, sanitize_untracked_values_in_send(v, self.channels))
+                        if c == TASKS and isinstance(v, Send)
+                        else (c, v)
+                    )
+                    for c, v in writes_to_save
+                    # dont persist UntrackedValue channel writes
+                    if not isinstance(self.specs.get(c), UntrackedValue)
+                ]
+
+            # save writes
+            self.checkpoint_pending_writes.extend((task_id, c, v) for c, v in writes)
+            if self.durability != "exit" and self.checkpointer_put_writes is not None:
+                config = patch_configurable(
+                    self.checkpoint_config,
+                    {
+                        CONFIG_KEY_CHECKPOINT_NS: self.config[CONF].get(
+                            CONFIG_KEY_CHECKPOINT_NS, ""
+                        ),
+                        CONFIG_KEY_CHECKPOINT_ID: self.checkpoint["id"],
+                    },
                 )
-            if self._delta_write_futs is not None and any(
-                isinstance(self.specs.get(c), DeltaChannel) for c, _ in writes_to_save
-            ):
-                self._delta_write_futs.append(fut)
-            # ERROR_SOURCE_NODE is only appended by commit() when the task
-            # has an error handler (_should_route_to_error_handler), so this
-            # check naturally limits future collection to those tasks.
-            if self._error_handler_write_futs is not None and any(
-                c == ERROR_SOURCE_NODE for c, _ in writes
-            ):
-                self._error_handler_write_futs.append(fut)
+                if self.checkpointer_put_writes_accepts_task_path:
+                    if hasattr(self, "tasks"):
+                        task = self.tasks.get(task_id)
+                    else:
+                        task = None
+                    fut = self.submit(
+                        self.checkpointer_put_writes,
+                        config,
+                        writes_to_save,
+                        task_id,
+                        task_path_str(task.path) if task else "",
+                    )
+                else:
+                    fut = self.submit(
+                        self.checkpointer_put_writes,
+                        config,
+                        writes_to_save,
+                        task_id,
+                    )
+                if self._delta_write_futs is not None and any(
+                    isinstance(self.specs.get(c), DeltaChannel)
+                    for c, _ in writes_to_save
+                ):
+                    self._delta_write_futs.append(fut)
+                # ERROR_SOURCE_NODE is only appended by commit() when the task
+                # has an error handler (_should_route_to_error_handler), so this
+                # check naturally limits future collection to those tasks.
+                if self._error_handler_write_futs is not None and any(
+                    c == ERROR_SOURCE_NODE for c, _ in writes
+                ):
+                    self._error_handler_write_futs.append(fut)
         # output writes
         if hasattr(self, "tasks"):
             self.output_writes(task_id, writes, cached=cached)
@@ -588,7 +721,16 @@ class PregelLoop:
     def _put_pending_writes(self) -> None:
         if self.checkpointer_put_writes is None:
             return
-        if not self.checkpoint_pending_writes:
+        with self._pending_writes_lock:
+            if not self.checkpoint_pending_writes:
+                return
+            # Writes loaded with the checkpoint are stored on it already. Saving them
+            # again can file them under new indexes, and then they apply twice.
+            by_task = defaultdict(list)
+            for task_id, channel, value in self.checkpoint_pending_writes:
+                if task_id in self._written_task_ids:
+                    by_task[task_id].append((channel, value))
+        if not by_task:
             return
         # patch config
         config = patch_configurable(
@@ -600,12 +742,6 @@ class PregelLoop:
                 CONFIG_KEY_CHECKPOINT_ID: self.checkpoint["id"],
             },
         )
-        # Writes loaded with the checkpoint are stored on it already. Saving them
-        # again can file them under new indexes, and then they apply twice.
-        by_task = defaultdict(list)
-        for task_id, channel, value in self.checkpoint_pending_writes:
-            if task_id in self._written_task_ids:
-                by_task[task_id].append((channel, value))
         # submit writes to checkpointer
         for task_id, writes in by_task.items():
             if self.checkpointer_put_writes_accepts_task_path and hasattr(
@@ -633,36 +769,39 @@ class PregelLoop:
         """Accept a PUSH from a task, potentially returning a new task to start."""
         checkpoint_id_bytes = binascii.unhexlify(self.checkpoint["id"].replace("-", ""))
         null_version = checkpoint_null_version(self.checkpoint)
-        if pushed := cast(
-            PregelExecutableTask | None,
-            prepare_single_task(
-                (PUSH, task.path, write_idx, task.id, call),
-                None,
-                checkpoint=self.checkpoint,
-                checkpoint_id_bytes=checkpoint_id_bytes,
-                checkpoint_null_version=null_version,
-                pending_writes=self.checkpoint_pending_writes,
-                processes=self.nodes,
-                channels=self.channels,
-                managed=self.managed,
-                config=task.config,
-                step=self.step,
-                stop=self.stop,
-                for_execution=True,
-                store=self.store,
-                checkpointer=self.checkpointer,
-                manager=self.manager,
-                retry_policy=self.retry_policy,
-                cache_policy=self.cache_policy,
-            ),
-        ):
+        with self._pending_writes_lock:
+            pushed = cast(
+                PregelExecutableTask | None,
+                prepare_single_task(
+                    (PUSH, task.path, write_idx, task.id, call),
+                    None,
+                    checkpoint=self.checkpoint,
+                    checkpoint_id_bytes=checkpoint_id_bytes,
+                    checkpoint_null_version=null_version,
+                    pending_writes=self.checkpoint_pending_writes,
+                    processes=self.nodes,
+                    channels=self.channels,
+                    managed=self.managed,
+                    config=task.config,
+                    step=self.step,
+                    stop=self.stop,
+                    for_execution=True,
+                    store=self.store,
+                    checkpointer=self.checkpointer,
+                    manager=self.manager,
+                    retry_policy=self.retry_policy,
+                    cache_policy=self.cache_policy,
+                ),
+            )
+        if pushed:
             # produce debug output
             self._emit("tasks", map_debug_tasks, [pushed])
             # save the new task
             self.tasks[pushed.id] = pushed
             # match any pending writes to the new task
             if self._reapplies_pending_writes:
-                self._reapply_writes_to_succeeded_nodes({pushed.id: pushed})
+                with self._pending_writes_lock:
+                    self._reapply_writes_to_succeeded_nodes({pushed.id: pushed})
             # return the new task, to be started if not run before
             return pushed
 
@@ -1023,7 +1162,7 @@ class PregelLoop:
         # thread's latest checkpoint hands their writes back, as without an id.
         self.is_replaying = is_time_traveling or self._addressed_checkpoint_superseded
         if is_time_traveling:
-            self.checkpoint_pending_writes = [
+            self.checkpoint_pending_writes[:] = [
                 w for w in self.checkpoint_pending_writes if w[1] != RESUME
             ]
         # The parent checkpoint subgraphs replay from, when a fork below would
@@ -1174,7 +1313,7 @@ class PregelLoop:
                 # The fork will have a new checkpoint_id which changes
                 # task IDs — stale interrupt writes would accumulate and
                 # confuse the multiple-interrupt check in future resumes.
-                self.checkpoint_pending_writes = [
+                self.checkpoint_pending_writes[:] = [
                     w for w in self.checkpoint_pending_writes if w[1] != INTERRUPT
                 ]
                 self._put_checkpoint({"source": "fork"})
@@ -1849,32 +1988,40 @@ class SyncPregelLoop(PregelLoop, AbstractContextManager):
         if not handler_node:
             return None
         # ensure error + ERROR_SOURCE_NODE writes are durable before handler runs
-        if self._error_handler_write_futs:
-            futs, self._error_handler_write_futs = self._error_handler_write_futs, []
+        with self._pending_writes_lock:
+            if self._error_handler_write_futs:
+                futs, self._error_handler_write_futs = (
+                    self._error_handler_write_futs,
+                    [],
+                )
+            else:
+                futs = []
+        if futs:
             concurrent.futures.wait(futs)
-        handler_task = prepare_node_error_handler_task(
-            failed_task,
-            handler_node_name=handler_node,
-            failed_error=error,
-            checkpoint=self.checkpoint,
-            pending_writes=self.checkpoint_pending_writes,
-            processes=self.nodes,
-            channels=self.channels,
-            managed=self.managed,
-            config=failed_task.config,
-            step=self.step,
-            stop=self.stop,
-            store=self.store,
-            checkpointer=self.checkpointer,
-            manager=self.manager,
-            retry_policy=self.retry_policy,
-            cache_policy=self.cache_policy,
-        )
-        if handler_task is None:
-            return None
-        self.tasks[handler_task.id] = handler_task
-        if self._reapplies_pending_writes:
-            self._reapply_writes_to_succeeded_nodes({handler_task.id: handler_task})
+        with self._pending_writes_lock:
+            handler_task = prepare_node_error_handler_task(
+                failed_task,
+                handler_node_name=handler_node,
+                failed_error=error,
+                checkpoint=self.checkpoint,
+                pending_writes=self.checkpoint_pending_writes,
+                processes=self.nodes,
+                channels=self.channels,
+                managed=self.managed,
+                config=failed_task.config,
+                step=self.step,
+                stop=self.stop,
+                store=self.store,
+                checkpointer=self.checkpointer,
+                manager=self.manager,
+                retry_policy=self.retry_policy,
+                cache_policy=self.cache_policy,
+            )
+            if handler_task is None:
+                return None
+            self.tasks[handler_task.id] = handler_task
+            if self._reapplies_pending_writes:
+                self._reapply_writes_to_succeeded_nodes({handler_task.id: handler_task})
         for task in self.match_cached_writes():
             self.put_writes(task.id, task.writes, cached=True)
         return handler_task
@@ -1958,10 +2105,11 @@ class SyncPregelLoop(PregelLoop, AbstractContextManager):
         self.checkpoint = saved.checkpoint
         self._transcript_forks = TranscriptForks(saved.checkpoint)
         self.checkpoint_metadata = saved.metadata
-        self.checkpoint_pending_writes = (
-            [(str(tid), k, v) for tid, k, v in saved.pending_writes]
+        self.checkpoint_pending_writes = _SynchronizedList(
+            ((str(tid), k, v) for tid, k, v in saved.pending_writes)
             if saved.pending_writes is not None
-            else []
+            else (),
+            lock=self._pending_writes_lock,
         )
         self._delta_write_futs = []
         self._error_handler_write_futs = []
@@ -2111,32 +2259,40 @@ class AsyncPregelLoop(PregelLoop, AbstractAsyncContextManager):
         if not handler_node:
             return None
         # ensure error + ERROR_SOURCE_NODE writes are durable before handler runs
-        if self._error_handler_write_futs:
-            futs, self._error_handler_write_futs = self._error_handler_write_futs, []
+        with self._pending_writes_lock:
+            if self._error_handler_write_futs:
+                futs, self._error_handler_write_futs = (
+                    self._error_handler_write_futs,
+                    [],
+                )
+            else:
+                futs = []
+        if futs:
             await asyncio.gather(*futs)
-        handler_task = prepare_node_error_handler_task(
-            failed_task,
-            handler_node_name=handler_node,
-            failed_error=error,
-            checkpoint=self.checkpoint,
-            pending_writes=self.checkpoint_pending_writes,
-            processes=self.nodes,
-            channels=self.channels,
-            managed=self.managed,
-            config=failed_task.config,
-            step=self.step,
-            stop=self.stop,
-            store=self.store,
-            checkpointer=self.checkpointer,
-            manager=self.manager,
-            retry_policy=self.retry_policy,
-            cache_policy=self.cache_policy,
-        )
-        if handler_task is None:
-            return None
-        self.tasks[handler_task.id] = handler_task
-        if self._reapplies_pending_writes:
-            self._reapply_writes_to_succeeded_nodes({handler_task.id: handler_task})
+        with self._pending_writes_lock:
+            handler_task = prepare_node_error_handler_task(
+                failed_task,
+                handler_node_name=handler_node,
+                failed_error=error,
+                checkpoint=self.checkpoint,
+                pending_writes=self.checkpoint_pending_writes,
+                processes=self.nodes,
+                channels=self.channels,
+                managed=self.managed,
+                config=failed_task.config,
+                step=self.step,
+                stop=self.stop,
+                store=self.store,
+                checkpointer=self.checkpointer,
+                manager=self.manager,
+                retry_policy=self.retry_policy,
+                cache_policy=self.cache_policy,
+            )
+            if handler_task is None:
+                return None
+            self.tasks[handler_task.id] = handler_task
+            if self._reapplies_pending_writes:
+                self._reapply_writes_to_succeeded_nodes({handler_task.id: handler_task})
         for task in await self.amatch_cached_writes():
             self.put_writes(task.id, task.writes, cached=True)
         return handler_task
@@ -2220,10 +2376,11 @@ class AsyncPregelLoop(PregelLoop, AbstractAsyncContextManager):
         self.checkpoint = saved.checkpoint
         self._transcript_forks = TranscriptForks(saved.checkpoint)
         self.checkpoint_metadata = saved.metadata
-        self.checkpoint_pending_writes = (
-            [(str(tid), k, v) for tid, k, v in saved.pending_writes]
+        self.checkpoint_pending_writes = _SynchronizedList(
+            ((str(tid), k, v) for tid, k, v in saved.pending_writes)
             if saved.pending_writes is not None
-            else []
+            else (),
+            lock=self._pending_writes_lock,
         )
         self._delta_write_futs = []
         self._error_handler_write_futs = []
