@@ -664,7 +664,7 @@ class Config(TypedDict, total=False):
     """Optional. Linux distribution for the base image.
 
     Must be one of 'wolfi', 'debian', or 'bookworm'.
-    If omitted, defaults to 'debian' ('latest').
+    If omitted, defaults to 'wolfi'.
     """
 
     pip_config_file: str | None

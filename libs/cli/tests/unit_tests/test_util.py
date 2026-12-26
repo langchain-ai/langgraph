@@ -48,25 +48,14 @@ def test_warn_non_wolfi_distro_with_debian(capsys):
     )
 
 
-def test_warn_non_wolfi_distro_with_default_debian(capsys):
-    """Test that warning is shown when image_distro is missing (defaults to debian)."""
-    config = {}  # No image_distro key, should default to debian
+def test_warn_non_wolfi_distro_with_default_wolfi(capsys):
+    """Test that no warning is shown when image_distro is missing (defaults to wolfi)."""
+    config = {}
 
     warn_non_wolfi_distro(config)
 
     captured = capsys.readouterr()
-    assert (
-        "⚠️  Security Recommendation: Consider switching to Wolfi Linux for enhanced security."
-        in captured.out
-    )
-    assert (
-        "Wolfi is a security-oriented, minimal Linux distribution designed for containers."
-        in captured.out
-    )
-    assert (
-        'To switch, add \'"image_distro": "wolfi"\' to your langgraph.json config file.'
-        in captured.out
-    )
+    assert captured.out == ""
 
 
 def test_warn_non_wolfi_distro_with_wolfi(capsys):
@@ -146,10 +135,10 @@ def test_warn_non_wolfi_distro_various_configs(capsys):
         # (config, should_warn, description)
         ({"image_distro": "debian"}, True, "explicit debian"),
         ({"image_distro": "wolfi"}, False, "explicit wolfi"),
-        ({}, True, "missing image_distro (defaults to debian)"),
+        ({}, False, "missing image_distro (defaults to wolfi)"),
         ({"image_distro": "alpine"}, True, "other distro"),
         ({"image_distro": "ubuntu"}, True, "ubuntu distro"),
-        ({"other_config": "value"}, True, "unrelated config keys"),
+        ({"other_config": "value"}, False, "unrelated config keys"),
     ]
 
     for config, should_warn, description in test_cases:
