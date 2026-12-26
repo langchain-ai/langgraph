@@ -68,7 +68,10 @@ async def test_async_executor_waits_for_cleanup_before_propagating_cancellation(
         await asyncio.gather(outer, *children, return_exceptions=True)
 
 
-async def test_async_executor_second_cancellation_aborts_blocked_cleanup() -> None:
+@pytest.mark.parametrize("cancel_in_body", [False, True])
+async def test_async_executor_second_cancellation_aborts_blocked_cleanup(
+    cancel_in_body: bool,
+) -> None:
     started = asyncio.Event()
     cleanup_started = asyncio.Event()
     cleanup_finished = asyncio.Event()
@@ -89,14 +92,20 @@ async def test_async_executor_second_cancellation_aborts_blocked_cleanup() -> No
             async with AsyncBackgroundExecutor({}) as submit:
                 children.append(submit(child, __cancel_on_exit__=True))
                 await started.wait()
+                if cancel_in_body:
+                    await asyncio.Event().wait()
         except asyncio.CancelledError as exc:
             assert exc.args == ("force stop",)
             raise
 
     outer = asyncio.create_task(run())
     try:
+        if cancel_in_body:
+            await asyncio.wait_for(started.wait(), timeout=5)
+            outer.cancel("stop outer")
         await asyncio.wait_for(cleanup_started.wait(), timeout=5)
-        outer.cancel("stop outer")
+        if not cancel_in_body:
+            outer.cancel("stop outer")
         await asyncio.sleep(0)
         assert not outer.done()
 
