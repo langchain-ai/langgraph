@@ -15,6 +15,7 @@ from collections.abc import (
     Sequence,
 )
 from contextlib import AbstractAsyncContextManager, AbstractContextManager, ExitStack
+from threading import Lock
 from types import TracebackType
 from typing import Any
 
@@ -115,6 +116,7 @@ class InMemorySaver(
         self.blobs = factory()
         self.transcripts = factory()
         self.transcript_entries = factory()
+        self._transcript_lock = Lock()
         self.stack = ExitStack()
         if factory is not defaultdict:
             self.stack.enter_context(self.storage)  # type: ignore[arg-type]
@@ -355,9 +357,20 @@ class InMemorySaver(
             )
 
         def commit() -> None:
-            for key, (fork, new) in staged.items():
-                self.transcripts[key] = fork
-                self.transcript_entries.setdefault(key, {}).update(new)
+            with self._transcript_lock:
+                # Another put may have committed while we serialized the checkpoint.
+                # Check every transcript before publishing any of the staged entries.
+                for key, (fork, new) in staged.items():
+                    stored = self.transcript_entries.get(key, {})
+                    if (
+                        key in self.transcripts and self.transcripts[key] != fork
+                    ) or any(seq in stored for seq in new):
+                        raise TranscriptConflictError(
+                            f"transcript {key[2]} changed during put"
+                        )
+                for key, (fork, new) in staged.items():
+                    self.transcripts[key] = fork
+                    self.transcript_entries.setdefault(key, {}).update(new)
 
         return stored_values, commit
 

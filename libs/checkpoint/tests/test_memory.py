@@ -1,7 +1,9 @@
 import asyncio
 import itertools
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 from typing import Any
 
 import pytest
@@ -11,6 +13,7 @@ from pydantic import BaseModel
 from langgraph.checkpoint.base import (
     Checkpoint,
     CheckpointMetadata,
+    TranscriptConflictError,
     create_checkpoint,
     empty_checkpoint,
 )
@@ -746,6 +749,47 @@ def test_transcript_entries_round_trip_under_encryption() -> None:
     saver.put(config, checkpoint, {}, {"messages": 1})
     read = saver.get_transcript(config=config, ref=_TranscriptRef("T", 1))
     assert read.entries == [_TranscriptEntry(1, "m1", {"text": "a"})]
+
+
+def test_concurrent_transcript_appends(monkeypatch: pytest.MonkeyPatch) -> None:
+    saver = InMemorySaver()
+    config: RunnableConfig = {"configurable": {"thread_id": "t", "checkpoint_ns": ""}}
+    root = empty_checkpoint()
+    root["channel_values"] = {
+        "messages": _TranscriptWrite("T", 0, 1, [_TranscriptEntry(1, "m1", "initial")])
+    }
+    root["channel_versions"] = {"messages": 1}
+    parent = saver.put(config, root, {}, {"messages": 1})
+    barrier = Barrier(2)
+    dumps = saver.serde.dumps_typed
+
+    def synchronize(value: Any) -> tuple[str, bytes]:
+        if value in ("a", "b"):
+            barrier.wait(timeout=10)
+        return dumps(value)
+
+    monkeypatch.setattr(saver.serde, "dumps_typed", synchronize)
+
+    def append(message: str) -> str | None:
+        child = empty_checkpoint()
+        child["channel_versions"] = {"messages": 2}
+        child["channel_values"] = {
+            "messages": _TranscriptWrite(
+                "T", 1, 2, [_TranscriptEntry(2, message, message)]
+            )
+        }
+        try:
+            saver.put(parent, child, {}, {"messages": 2})
+        except TranscriptConflictError:
+            return None
+        return message
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(append, ("a", "b")))
+    entries = saver.get_transcript(config=config, ref=_TranscriptRef("T", 2)).entries
+    assert results.count(None) == 1, (results, entries)
+    assert len(list(saver.list(config))) == 2
+    assert entries[-1].value in results
 
 
 def test_transcript_entries_need_a_new_version() -> None:
