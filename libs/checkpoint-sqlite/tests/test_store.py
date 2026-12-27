@@ -477,6 +477,19 @@ def test_vector_store_initialization(fake_embeddings: CharacterEmbeddings) -> No
         tables = cursor.fetchall()
         assert len(tables) >= 1, "Vector tables were not created"
 
+    # With documented `fields` key specified
+    with SqliteStore.from_conn_string(
+        ":memory:",
+        index={"dims": fake_embeddings.dims, "embed": fake_embeddings, "fields": ["text"]},
+    ) as store:
+        store.setup()
+        store.put(("docs",), "doc", {"text": "indexed", "metadata": "not indexed"})
+        rows = [
+            row[0]
+            for row in store.conn.execute("SELECT field_name FROM store_vectors")
+        ]
+        assert rows == ["text"]
+
 
 @pytest.mark.parametrize("distance_type", VECTOR_TYPES)
 @pytest.mark.parametrize("conn_type", ["memory", "file"])
