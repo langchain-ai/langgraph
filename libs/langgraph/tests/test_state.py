@@ -371,3 +371,25 @@ def test_is_field_channel() -> None:
     # No channel cases
     assert _is_field_channel(int) is None
     assert _is_field_channel(Annotated[int, "just_metadata"]) is None
+
+
+def test_is_field_binop_any_position() -> None:
+    """Test reducer detection regardless of metadata position in Annotated."""
+    import operator
+
+    from langgraph.channels.binop import BinaryOperatorAggregate
+    from langgraph.graph.state import _is_field_binop
+
+    res_last = _is_field_binop(Annotated[list[str], "desc", operator.add])
+    assert isinstance(res_last, BinaryOperatorAggregate)
+    assert res_last.operator is operator.add
+
+    res_first = _is_field_binop(Annotated[list[str], operator.add, "desc"])
+    assert isinstance(res_first, BinaryOperatorAggregate)
+    assert res_first.operator is operator.add
+
+    res_middle = _is_field_binop(Annotated[list[str], "a", operator.add, "b"])
+    assert isinstance(res_middle, BinaryOperatorAggregate)
+    assert res_middle.operator is operator.add
+
+    assert _is_field_binop(Annotated[list[str], "just_metadata"]) is None
