@@ -1774,3 +1774,70 @@ def test_source_upload_sends_the_headers_the_signed_url_requires(
     )
 
     assert {name.lower(): value for name, value in sent[0].header_items()} == expected
+
+
+def test_host_backend_https_and_env_precedence_and_upload_redirects(
+    tmp_path, monkeypatch
+):
+    import http.server
+    import threading
+    import click
+    from langgraph_cli.host_backend import ControlPlaneEndpoints, langsmith_api_url
+
+    with pytest.raises(click.ClickException):
+        langsmith_api_url("http://example.invalid")
+    with pytest.raises(click.ClickException):
+        ControlPlaneEndpoints.from_control_plane_url("http://example.invalid")
+
+    # Localhost http:// remains allowed
+    assert langsmith_api_url("http://localhost:8123") == "http://localhost:8123"
+
+    # Shell LANGSMITH_ENDPOINT takes precedence over repo .env env_vars
+    seen_urls: list[str] = []
+
+    def fake_client(api_url, api_key):
+        seen_urls.append(api_url)
+        raise RuntimeError("stop-before-network")
+
+    monkeypatch.setenv("LANGSMITH_ENDPOINT", "https://api.smith.langchain.com")
+    monkeypatch.setattr(deploy_mod, "LangSmithApiClient", fake_client)
+    with pytest.raises(RuntimeError, match="stop-before-network"):
+        _create_host_backend_client(
+            host_url=None,
+            api_key="test-key",
+            env_vars={"LANGSMITH_ENDPOINT": "https://repo-override.invalid"},
+            no_input=True,
+        )
+    assert seen_urls == ["https://api.smith.langchain.com"]
+
+    # _upload_source_tarball rejects non-local http:// and 3xx redirects
+    archive = tmp_path / "source.tar.gz"
+    archive.write_bytes(b"demo")
+    with pytest.raises(click.ClickException):
+        deploy_mod._upload_source_tarball(
+            "http://example.invalid/upload", str(archive), 4, None
+        )
+
+    class RedirectHandler(http.server.BaseHTTPRequestHandler):
+        def do_PUT(self):
+            length = int(self.headers.get("Content-Length", 0))
+            if length:
+                self.rfile.read(length)
+            self.send_response(302)
+            self.send_header("Location", "http://127.0.0.1:1/target")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), RedirectHandler)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        with pytest.raises(click.ClickException, match="302"):
+            deploy_mod._upload_source_tarball(
+                f"http://127.0.0.1:{port}/upload", str(archive), 4, None
+            )
+    finally:
+        server.shutdown()

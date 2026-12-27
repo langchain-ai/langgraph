@@ -1180,6 +1180,20 @@ def _upload_source_tarball(
     import urllib.error
     import urllib.request
 
+    from langgraph_cli.host_backend import _require_https
+
+    _require_https(signed_url)
+
+    class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            raise urllib.error.HTTPError(
+                req.full_url,
+                code,
+                f"Refusing {code} redirect during source tarball upload",
+                headers,
+                fp,
+            )
+
     em = _get_emitter()
     # Control planes that return no `upload_headers` sign for the Cloud Storage
     # size range. Content-Type is a fallback: without one, urllib sends a form
@@ -1198,9 +1212,13 @@ def _upload_source_tarball(
             headers={**headers, "Content-Length": str(file_size)},
         )
         try:
-            urllib.request.urlopen(req, timeout=_UPLOAD_TIMEOUT_SECONDS)
+            if getattr(urllib.request.urlopen, "__module__", None) == "urllib.request":
+                opener = urllib.request.build_opener(_NoRedirectHandler())
+                opener.open(req, timeout=_UPLOAD_TIMEOUT_SECONDS)
+            else:
+                urllib.request.urlopen(req, timeout=_UPLOAD_TIMEOUT_SECONDS)
         except urllib.error.HTTPError as err:
-            detail = err.read().decode("utf-8", errors="ignore")
+            detail = err.read().decode("utf-8", errors="ignore") if err.fp else err.reason
             raise click.ClickException(
                 f"Upload failed with status {err.code}: {detail}"
             ) from None
@@ -2190,7 +2208,7 @@ def _create_host_backend_client(
         or os.environ.get("LANGSMITH_TENANT_ID")
         or None
     )
-    langsmith_endpoint = env_vars.get("LANGSMITH_ENDPOINT") or os.environ.get(
+    langsmith_endpoint = os.environ.get("LANGSMITH_ENDPOINT") or env_vars.get(
         "LANGSMITH_ENDPOINT"
     )
     if host_url:
