@@ -5,10 +5,17 @@ from typing import Any
 
 
 def _freeze(obj: Any, depth: int = 10) -> Hashable:
-    if isinstance(obj, Hashable) or depth <= 0:
-        # already hashable, no need to freeze
+    if isinstance(obj, Hashable):
+        try:
+            hash(obj)
+        except TypeError:
+            pass
+        else:
+            # Already hashable, no need to freeze.
+            return obj
+    if depth <= 0:
         return obj
-    elif isinstance(obj, Mapping):
+    if isinstance(obj, Mapping):
         # sort keys so {"a":1,"b":2} == {"b":2,"a":1}
         return tuple(sorted((k, _freeze(v, depth - 1)) for k, v in obj.items()))
     elif isinstance(obj, Sequence):

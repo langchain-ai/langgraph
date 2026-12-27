@@ -27,6 +27,7 @@ from langsmith import get_current_run_tree  # type: ignore
 from pydantic import BaseModel, Field
 from typing_extensions import TypedDict
 
+from langgraph._internal._cache import default_cache_key
 from langgraph._internal._config import (
     DEFAULT_RECURSION_LIMIT,
     _is_not_empty,
@@ -824,3 +825,15 @@ def test_ensure_config_empty_inputs() -> None:
     assert merged["tags"] == []
     assert merged["configurable"] == {}
     assert merged["callbacks"] is None
+
+
+def test_default_cache_key_frozen_containers_are_order_insensitive() -> None:
+    assert default_cache_key({"a": 1, "b": 2}) == default_cache_key(
+        {"b": 2, "a": 1}
+    )
+    assert default_cache_key([{"a": 1, "b": 2}]) == default_cache_key(
+        [{"b": 2, "a": 1}]
+    )
+    assert default_cache_key(({"a": 1, "b": 2},)) == default_cache_key(
+        ({"b": 2, "a": 1},)
+    )
