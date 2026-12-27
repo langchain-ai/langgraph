@@ -1243,3 +1243,31 @@ def test_non_ascii(fake_embeddings: CharacterEmbeddings) -> None:
     assert result3[0].key == "3"
     assert result4[0].key == "4"
     assert result5[0].key == "5"
+
+
+def test_batch_identical_indexed_text(fake_embeddings: CharacterEmbeddings) -> None:
+    store = InMemoryStore(
+        index={"dims": fake_embeddings.dims, "embed": fake_embeddings, "fields": ["text"]}
+    )
+    store.batch(
+        [
+            PutOp(("docs",), "doc-a", {"text": "same text"}),
+            PutOp(("docs",), "doc-b", {"text": "same text"}),
+        ]
+    )
+    hits = store.search(("docs",), query="same text", limit=5)
+    assert {h.key for h in hits} == {"doc-a", "doc-b"}
+
+
+async def test_abatch_identical_indexed_text(fake_embeddings: CharacterEmbeddings) -> None:
+    store = InMemoryStore(
+        index={"dims": fake_embeddings.dims, "embed": fake_embeddings, "fields": ["text"]}
+    )
+    await store.abatch(
+        [
+            PutOp(("docs",), "doc-a", {"text": "same text"}),
+            PutOp(("docs",), "doc-b", {"text": "same text"}),
+        ]
+    )
+    hits = await store.asearch(("docs",), query="same text", limit=5)
+    assert {h.key for h in hits} == {"doc-a", "doc-b"}
