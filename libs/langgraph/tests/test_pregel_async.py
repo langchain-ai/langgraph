@@ -7052,6 +7052,57 @@ async def test_multiple_interrupts_functional_cache(
     assert counter == 6
 
 
+async def test_entrypoint_cache_includes_previous(
+    async_checkpointer: BaseCheckpointSaver,
+) -> None:
+    """Entrypoint cache key must incorporate PREVIOUS state to avoid cross-thread leaks."""
+    cache = InMemoryCache()
+    calls = 0
+
+    @entrypoint(
+        checkpointer=async_checkpointer,
+        cache=cache,
+        cache_policy=CachePolicy(ttl=60),
+    )
+    async def chat(
+        msg: str, *, previous: list[str] | None = None
+    ) -> entrypoint.final[str, list[str]]:
+        nonlocal calls
+        calls += 1
+        history = [*list(previous or []), msg]
+        return entrypoint.final(
+            value=f"turn={len(history)} history={history}",
+            save=history,
+        )
+
+    user_a = {"configurable": {"thread_id": str(uuid.uuid4())}}
+    user_b = {"configurable": {"thread_id": str(uuid.uuid4())}}
+    user_c = {"configurable": {"thread_id": str(uuid.uuid4())}}
+
+    assert await chat.ainvoke("secret-A", user_a) == "turn=1 history=['secret-A']"
+    assert (
+        await chat.ainvoke("summary", user_a)
+        == "turn=2 history=['secret-A', 'summary']"
+    )
+    assert await chat.ainvoke("secret-B", user_b) == "turn=1 history=['secret-B']"
+    assert (
+        await chat.ainvoke("summary", user_b)
+        == "turn=2 history=['secret-B', 'summary']"
+    )
+    assert (
+        await chat.ainvoke("next-B", user_b)
+        == "turn=3 history=['secret-B', 'summary', 'next-B']"
+    )
+
+    calls_before = calls
+    assert await chat.ainvoke("secret-A", user_c) == "turn=1 history=['secret-A']"
+    assert (
+        await chat.ainvoke("summary", user_c)
+        == "turn=2 history=['secret-A', 'summary']"
+    )
+    assert calls == calls_before
+
+
 async def test_double_interrupt_subgraph(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:
