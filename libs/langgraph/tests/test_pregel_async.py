@@ -10098,3 +10098,54 @@ async def test_node_error_handler_handles_subgraph_internal_failure_async() -> N
     assert result["foo"] == "handled_async_subgraph"
     assert captured["from_node_name"] == "subgraph_node"
     assert isinstance(captured["from_node_error"], BaseException)
+
+
+async def test_sync_durability_without_checkpointer_async() -> None:
+    class State(TypedDict):
+        x: int
+
+    async def step(state: State) -> State:
+        return {"x": state["x"] + 1}
+
+    graph = (
+        StateGraph(State)
+        .add_node("step", step)
+        .add_edge(START, "step")
+        .add_edge("step", END)
+        .compile()
+    )
+
+    assert await graph.ainvoke({"x": 1}, durability="sync") == {"x": 2}
+    assert [chunk async for chunk in graph.astream({"x": 1}, durability="sync")] == [
+        {"step": {"x": 2}}
+    ]
+
+
+async def test_sync_durability_with_checkpointer_false_subgraph_async() -> None:
+    class State(TypedDict):
+        x: int
+
+    async def step(state: State) -> State:
+        return {"x": state["x"] + 1}
+
+    subgraph = (
+        StateGraph(State)
+        .add_node("inner", step)
+        .add_edge(START, "inner")
+        .compile(checkpointer=False)
+    )
+    checkpointer = InMemorySaver()
+    parent = (
+        StateGraph(State)
+        .add_node("sub", subgraph)
+        .add_edge(START, "sub")
+        .compile(checkpointer=checkpointer)
+    )
+    config = {"configurable": {"thread_id": "async-sync-durability-subgraph"}}
+
+    assert await parent.ainvoke({"x": 1}, config, durability="sync") == {"x": 2}
+    assert list(checkpointer.list(config))
+    assert [
+        chunk async for chunk in parent.astream({"x": 2}, config, durability="sync")
+    ] == [{"sub": {"x": 3}}]
+
