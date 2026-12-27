@@ -1245,3 +1245,19 @@ def test_batch_allows_empty_search_prefix_and_listing_wildcards(
 
     assert [item.namespace for item in found] == [("foo", "bar")]
     assert listed == [("foo", "bar")]
+
+
+def test_vector_search_with_offset(store) -> None:
+    if not getattr(store, "index_config", None):
+        return
+    for i in range(12):
+        store.put(("docs",), f"doc{i}", {"text": str(i)})
+    pages = [
+        [
+            item.key
+            for item in store.search(("docs",), query="query", limit=2, offset=offset)
+        ]
+        for offset in range(0, 12, 2)
+    ]
+    assert all(len(p) == 2 for p in pages)
+    assert len({k for p in pages for k in p}) == 12

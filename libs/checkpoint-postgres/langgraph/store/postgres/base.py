@@ -504,7 +504,9 @@ class BasePostgresStore(Generic[C]):
                 vectors_per_doc_estimate = cast(dict, self.index_config)[
                     "__estimated_num_vectors"
                 ]
-                expanded_limit = (op.limit * vectors_per_doc_estimate * 2) + 1
+                expanded_limit = (
+                    (op.limit + op.offset) * vectors_per_doc_estimate * 2
+                ) + 1
 
                 # “sub_scored” does the main vector search
                 # Then we do DISTINCT ON to drop duplicates if your store can have them
