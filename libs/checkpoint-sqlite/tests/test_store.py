@@ -1495,3 +1495,29 @@ def test_batch_allows_empty_search_prefix_and_listing_wildcards(
 
     assert [item.namespace for item in found] == [("foo", "bar")]
     assert listed == [("foo", "bar")]
+
+
+def test_batch_failure_rolls_back_earlier_ttl_refresh() -> None:
+    original_expiration = "2000-01-01 00:00:00"
+    with SqliteStore.from_conn_string(
+        ":memory:",
+        ttl={"default_ttl": 10, "refresh_on_read": True},
+    ) as store:
+        store.setup()
+        store.put(("test",), "key", {"value": "original"})
+        store.conn.execute(
+            "UPDATE store SET expires_at = ? WHERE prefix = ? AND key = ?",
+            (original_expiration, "test", "key"),
+        )
+        with pytest.raises(TypeError):
+            store.batch(
+                [
+                    GetOp(("test",), "key", refresh_ttl=True),
+                    PutOp(("test",), "invalid", {"value": object()}),
+                ]
+            )
+        expires_at = store.conn.execute(
+            "SELECT expires_at FROM store WHERE prefix = ? AND key = ?",
+            ("test", "key"),
+        ).fetchone()[0]
+        assert expires_at == original_expiration
