@@ -4,6 +4,7 @@ import asyncio
 import os
 import tempfile
 import time
+import warnings
 from collections.abc import Generator
 
 import pytest
@@ -44,6 +45,17 @@ def test_ttl_basic(temp_db_file: str) -> None:
 
         item = store.get(("test",), "item1")
         assert item is None
+
+
+def test_put_with_ttl_does_not_use_default_datetime_adapter(
+    temp_db_file: str,
+) -> None:
+    with SqliteStore.from_conn_string(temp_db_file) as store:
+        store.setup()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DeprecationWarning)
+            store.put(("test",), "item1", {"value": "test"}, ttl=1)
+        assert store.get(("test",), "item1") is not None
 
 
 @pytest.mark.flaky(retries=3)

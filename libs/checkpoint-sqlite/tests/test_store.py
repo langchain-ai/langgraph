@@ -1,3 +1,4 @@
+import datetime
 import math
 import os
 import random
@@ -1495,3 +1496,20 @@ def test_batch_allows_empty_search_prefix_and_listing_wildcards(
 
     assert [item.namespace for item in found] == [("foo", "bar")]
     assert listed == [("foo", "bar")]
+
+
+def test_item_timestamps_are_utc_aware(store: SqliteStore) -> None:
+    store.put(("foo",), "key", {"v": 1})
+    now = datetime.datetime.now(datetime.UTC)
+
+    item = store.get(("foo",), "key")
+    assert item is not None
+    (search_item,) = store.search(("foo",))
+    for ts in (
+        item.created_at,
+        item.updated_at,
+        search_item.created_at,
+        search_item.updated_at,
+    ):
+        assert ts.utcoffset() == datetime.timedelta(0)
+        assert abs(now - ts) < datetime.timedelta(minutes=1)

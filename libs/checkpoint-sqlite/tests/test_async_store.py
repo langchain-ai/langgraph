@@ -1,4 +1,5 @@
 import asyncio
+import datetime
 import os
 import tempfile
 import uuid
@@ -809,3 +810,20 @@ async def test_sync_methods_reject_invalid_namespace_labels(
 
     item = await store.aget(("foo", "bar"), "key")
     assert item is not None and item.value == {"original": True}
+
+
+async def test_item_timestamps_are_utc_aware(store: AsyncSqliteStore) -> None:
+    await store.aput(("foo",), "key", {"v": 1})
+    now = datetime.datetime.now(datetime.UTC)
+
+    item = await store.aget(("foo",), "key")
+    assert item is not None
+    (search_item,) = await store.asearch(("foo",))
+    for ts in (
+        item.created_at,
+        item.updated_at,
+        search_item.created_at,
+        search_item.updated_at,
+    ):
+        assert ts.utcoffset() == datetime.timedelta(0)
+        assert abs(now - ts) < datetime.timedelta(minutes=1)

@@ -206,6 +206,15 @@ def _json_loads(content: bytes | str | orjson.Fragment) -> Any:
         return orjson.loads(content)
 
 
+def _utc_timestamp(value: str | datetime.datetime) -> datetime.datetime:
+    """Parse a timestamp column; SQLite's CURRENT_TIMESTAMP is UTC without an offset."""
+    if isinstance(value, str):
+        value = datetime.datetime.fromisoformat(value)
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=datetime.UTC)
+    return value
+
+
 def _row_to_item(
     namespace: tuple[str, ...],
     row: dict[str, Any],
@@ -221,8 +230,8 @@ def _row_to_item(
         "key": row["key"],
         "namespace": namespace,
         "value": val,
-        "created_at": row["created_at"],
-        "updated_at": row["updated_at"],
+        "created_at": _utc_timestamp(row["created_at"]),
+        "updated_at": _utc_timestamp(row["updated_at"]),
     }
 
     return Item(**kwargs)
@@ -248,8 +257,8 @@ def _row_to_search_item(
         value=val if isinstance(val, dict) else loader(val),
         key=row["key"],
         namespace=namespace,
-        created_at=row["created_at"],
-        updated_at=row["updated_at"],
+        created_at=_utc_timestamp(row["created_at"]),
+        updated_at=_utc_timestamp(row["updated_at"]),
         score=score,
     )
 
@@ -383,7 +392,10 @@ class BaseSqliteStore:
                 if op.ttl is None:
                     expires_at = None
                 else:
-                    expires_at = now + datetime.timedelta(minutes=op.ttl)
+                    # Same text format as CURRENT_TIMESTAMP, so the two compare correctly.
+                    expires_at = (now + datetime.timedelta(minutes=op.ttl)).strftime(
+                        "%Y-%m-%d %H:%M:%S.%f"
+                    )
                 values.append("(?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, ?, ?)")
                 insertion_params.extend(
                     [
