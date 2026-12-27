@@ -484,7 +484,8 @@ async def _arun_with_timeout(
                 scope.close()
                 task.writes.clear()
                 bg.cancel()
-                bg.add_done_callback(_drain_cancelled)
+                with suppress(BaseException):
+                    await bg
                 raise NodeTimeoutError(
                     task.name,
                     elapsed,
@@ -501,7 +502,8 @@ async def _arun_with_timeout(
         bg.cancel()
         for watchdog in watchdogs:
             watchdog.cancel()
-        bg.add_done_callback(_drain_cancelled)
+        with suppress(BaseException):
+            await bg
         raise
     finally:
         scope.close()

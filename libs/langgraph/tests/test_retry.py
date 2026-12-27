@@ -2969,3 +2969,59 @@ async def test_pregel_user_raised_cancellederror_fails_run():
     with pytest.raises(NodeCancelledError) as excinfo:
         await graph.ainvoke({"vals": []})
     assert excinfo.value.node == "boom"
+
+
+@pytest.mark.anyio
+async def test_timeout_awaits_cancellation_before_retry():
+    """Retry must not start until a timed-out attempt finishes unwinding."""
+
+    class _S(TypedDict):
+        value: int
+
+    active = 0
+    max_active = 0
+    attempts = 0
+    events: list[str] = []
+
+    async def flaky(state: _S) -> _S:
+        nonlocal active, max_active, attempts
+        attempts += 1
+        attempt = attempts
+        active += 1
+        max_active = max(max_active, active)
+        events.append(f"attempt{attempt}:start")
+        try:
+            if attempt == 1:
+                try:
+                    await asyncio.sleep(5.0)
+                except asyncio.CancelledError:
+                    events.append("attempt1:cancelling")
+                    await asyncio.sleep(0.15)
+                    events.append("attempt1:cleanup_done")
+                    raise
+            return {"value": attempt}
+        finally:
+            active -= 1
+
+    graph = (
+        StateGraph(_S)
+        .add_node(
+            "flaky",
+            flaky,
+            timeout=TimeoutPolicy(run_timeout=0.05),
+            retry_policy=RetryPolicy(max_attempts=2, initial_interval=0.0, jitter=False),
+        )
+        .add_edge(START, "flaky")
+        .add_edge("flaky", END)
+        .compile()
+    )
+
+    result = await graph.ainvoke({"value": 0})
+    assert result == {"value": 2}
+    assert max_active == 1
+    assert events == [
+        "attempt1:start",
+        "attempt1:cancelling",
+        "attempt1:cleanup_done",
+        "attempt2:start",
+    ]
