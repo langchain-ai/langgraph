@@ -6683,6 +6683,56 @@ async def test_command_goto_with_static_breakpoints(
     assert result == {"foo": "abc|node-1|node-2|node-2"}
 
 
+async def test_command_goto_interrupt_before_on_completed_thread(
+    async_checkpointer: BaseCheckpointSaver,
+) -> None:
+    """Command(goto=...) on a completed thread respects interrupt_before."""
+
+    class State(TypedDict):
+        foo: Annotated[str, operator.add]
+
+    async def safe_node(state: State):
+        return {"foo": "|safe"}
+
+    async def dangerous_node(state: State):
+        return {"foo": "|dangerous"}
+
+    builder = StateGraph(State)
+    builder.add_node("safe_node", safe_node)
+    builder.add_node("dangerous_node", dangerous_node)
+    builder.add_edge(START, "safe_node")
+    builder.add_edge("safe_node", END)
+    builder.add_edge("dangerous_node", END)
+
+    graph = builder.compile(
+        checkpointer=async_checkpointer, interrupt_before=["dangerous_node"]
+    )
+
+    config = {"configurable": {"thread_id": str(uuid.uuid4())}}
+    assert await graph.ainvoke({"foo": "init"}, config) == {"foo": "init|safe"}
+
+    interrupted = await graph.ainvoke(Command(goto="dangerous_node"), config)
+    assert interrupted == {"foo": "init|safe"}
+    state = await graph.aget_state(config)
+    assert state.next == ("dangerous_node",)
+
+    resumed = await graph.ainvoke(None, config)
+    assert resumed == {"foo": "init|safe|dangerous"}
+
+    config_send = {"configurable": {"thread_id": str(uuid.uuid4())}}
+    assert await graph.ainvoke({"foo": "init"}, config_send) == {"foo": "init|safe"}
+
+    interrupted_send = await graph.ainvoke(
+        Command(goto=Send("dangerous_node", {"foo": "|sent"})), config_send
+    )
+    assert interrupted_send == {"foo": "init|safe"}
+    state_send = await graph.aget_state(config_send)
+    assert state_send.next == ("dangerous_node",)
+
+    resumed_send = await graph.ainvoke(None, config_send)
+    assert resumed_send == {"foo": "init|safe|dangerous"}
+
+
 async def test_parallel_node_execution():
     """Test that parallel nodes execute concurrently."""
 

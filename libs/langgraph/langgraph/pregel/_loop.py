@@ -1110,14 +1110,36 @@ class PregelLoop:
 
             writes: defaultdict[str, list[tuple[str, Any]]] = defaultdict(list)
             # group writes by task ID
-            for tid, c, v in map_command(cmd=cast(Command, self.input)):
+            cmd = cast(Command, self.input)
+            for tid, c, v in map_command(cmd=cmd):
                 if not (c == RESUME and resume_is_map):
                     writes[tid].append((c, v))
             if not writes and not resume_is_map:
                 raise EmptyInputError("Received empty Command input")
+            is_command_goto_new_turn = (
+                is_resuming
+                and not forks
+                and cmd.resume is None
+                and bool(cmd.goto)
+                and bool(writes.get(NULL_TASK_ID))
+                and not prepare_next_tasks(
+                    self.checkpoint,
+                    self.checkpoint_pending_writes,
+                    self.nodes,
+                    self.channels,
+                    self.managed,
+                    self.config,
+                    self.step,
+                    self.stop,
+                    for_execution=False,
+                    store=self.store,
+                    checkpointer=self.checkpointer,
+                    manager=self.manager,
+                )
+            )
             # save writes
             for tid, ws in writes.items():
-                if forks:
+                if forks or (is_command_goto_new_turn and tid == NULL_TASK_ID):
                     # These skip `put_writes`, which gives messages their ids.
                     ensure_message_ids(self.specs, ws)
                     carried.extend((tid, c, v) for c, v in ws)
@@ -1132,6 +1154,14 @@ class PregelLoop:
             self._delta_channels_forced_snapshot.update(
                 delta_channels_with_pending_writes(self.specs, carried)
             )
+        else:
+            is_command_goto_new_turn = False
+        if is_command_goto_new_turn:
+            self.checkpoint["versions_seen"].setdefault(INTERRUPT, {})
+            for k in self.channels:
+                if k in self.checkpoint["channel_versions"]:
+                    version = self.checkpoint["channel_versions"][k]
+                    self.checkpoint["versions_seen"][INTERRUPT][k] = version
         # apply NULL writes
         if null_writes := [
             w[1:]
@@ -1149,11 +1179,14 @@ class PregelLoop:
                 updated_channels.update(null_updated_channels)
         # proceed past previous checkpoint
         if is_resuming:
-            self.checkpoint["versions_seen"].setdefault(INTERRUPT, {})
-            for k in self.channels:
-                if k in self.checkpoint["channel_versions"]:
-                    version = self.checkpoint["channel_versions"][k]
-                    self.checkpoint["versions_seen"][INTERRUPT][k] = version
+            if is_command_goto_new_turn:
+                self._put_checkpoint({"source": "input"})
+            else:
+                self.checkpoint["versions_seen"].setdefault(INTERRUPT, {})
+                for k in self.channels:
+                    if k in self.checkpoint["channel_versions"]:
+                        version = self.checkpoint["channel_versions"][k]
+                        self.checkpoint["versions_seen"][INTERRUPT][k] = version
             # When time-traveling (replaying from a specific checkpoint),
             # save a fork checkpoint so the replayed execution creates a
             # new branch. Without this, if the execution hits an interrupt

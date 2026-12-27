@@ -5361,6 +5361,56 @@ def test_command_goto_with_static_breakpoints(
     assert result == {"foo": "abc|node-1|node-2|node-2"}
 
 
+def test_command_goto_interrupt_before_on_completed_thread(
+    sync_checkpointer: BaseCheckpointSaver,
+) -> None:
+    """Command(goto=...) on a completed thread respects interrupt_before."""
+
+    class State(TypedDict):
+        foo: Annotated[str, operator.add]
+
+    def safe_node(state: State):
+        return {"foo": "|safe"}
+
+    def dangerous_node(state: State):
+        return {"foo": "|dangerous"}
+
+    builder = StateGraph(State)
+    builder.add_node("safe_node", safe_node)
+    builder.add_node("dangerous_node", dangerous_node)
+    builder.add_edge(START, "safe_node")
+    builder.add_edge("safe_node", END)
+    builder.add_edge("dangerous_node", END)
+
+    graph = builder.compile(
+        checkpointer=sync_checkpointer, interrupt_before=["dangerous_node"]
+    )
+
+    config = {"configurable": {"thread_id": str(uuid.uuid4())}}
+    assert graph.invoke({"foo": "init"}, config) == {"foo": "init|safe"}
+
+    interrupted = graph.invoke(Command(goto="dangerous_node"), config)
+    assert interrupted == {"foo": "init|safe"}
+    state = graph.get_state(config)
+    assert state.next == ("dangerous_node",)
+
+    resumed = graph.invoke(None, config)
+    assert resumed == {"foo": "init|safe|dangerous"}
+
+    config_send = {"configurable": {"thread_id": str(uuid.uuid4())}}
+    assert graph.invoke({"foo": "init"}, config_send) == {"foo": "init|safe"}
+
+    interrupted_send = graph.invoke(
+        Command(goto=Send("dangerous_node", {"foo": "|sent"})), config_send
+    )
+    assert interrupted_send == {"foo": "init|safe"}
+    state_send = graph.get_state(config_send)
+    assert state_send.next == ("dangerous_node",)
+
+    resumed_send = graph.invoke(None, config_send)
+    assert resumed_send == {"foo": "init|safe|dangerous"}
+
+
 def test_parallel_node_execution():
     """Test that parallel nodes execute concurrently."""
 
