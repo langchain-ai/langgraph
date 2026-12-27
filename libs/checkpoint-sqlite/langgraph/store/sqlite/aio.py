@@ -241,9 +241,12 @@ class AsyncSqliteStore(AsyncBatchedBaseStore, BaseSqliteStore):
             async with self.conn.cursor() as cur:
                 try:
                     yield cur
-                finally:
                     if transaction:
                         await self.conn.execute("COMMIT")
+                except BaseException:
+                    if transaction:
+                        await self.conn.execute("ROLLBACK")
+                    raise
 
     async def sweep_ttl(self) -> int:
         """Delete expired store items based on TTL.
