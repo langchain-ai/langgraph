@@ -42,6 +42,35 @@ def build():
 
 INPUT = {"messages": [], "agent_messages": []}
 
+COPIED = "message copied into an allowed key"
+
+
+class CopyState(TypedDict):
+    messages: Annotated[list, add]
+    internal: Annotated[list, add]
+
+
+def write_internal(state: CopyState) -> CopyState:
+    return {"internal": [AIMessage(content=COPIED, id="copied-1")]}
+
+
+def copy_to_messages(state: CopyState) -> CopyState:
+    return {"messages": list(state["internal"])}
+
+
+def build_copy_graph():
+    b = StateGraph(CopyState)
+    b.add_node("write", write_internal)
+    b.add_node("copy", copy_to_messages)
+    b.add_edge(START, "write")
+    b.add_edge("write", "copy")
+    b.add_edge("copy", END)
+    return b.compile()
+
+
+COPY_INPUT = {"messages": [], "internal": []}
+MESSAGES_ONLY = {"configurable": {"__pregel_stream_messages_keys": ["messages"]}}
+
 
 def streamed(config=None):
     chunks = list(build().stream(INPUT, config=config, stream_mode="messages"))
@@ -145,3 +174,29 @@ async def test_astream_v2_path_restricted_to_configured_keys_only():
     ]
     assert PUBLIC in contents
     assert SECRET not in contents
+
+
+def test_filtered_input_key_does_not_mark_message_seen():
+    """Regression for the review finding on PR #8868.
+
+    `on_chain_start` seeds `seen` from the node's input state. If it scans a
+    filtered key, a message written there is considered already emitted and is
+    silently dropped when a later node copies it into an allowed key.
+    """
+    contents = [
+        c[0].content
+        for c in build_copy_graph().stream(
+            COPY_INPUT, config=MESSAGES_ONLY, stream_mode="messages"
+        )
+    ]
+    assert contents == [COPIED]
+
+
+async def test_astream_filtered_input_key_does_not_mark_message_seen():
+    contents = [
+        c[0].content
+        async for c in build_copy_graph().astream(
+            COPY_INPUT, config=MESSAGES_ONLY, stream_mode="messages"
+        )
+    ]
+    assert contents == [COPIED]
