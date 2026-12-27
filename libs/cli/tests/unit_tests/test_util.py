@@ -178,6 +178,36 @@ def test_warn_non_wolfi_distro_does_not_modify_config():
     assert config_copy == original_config  # Config should remain unchanged
 
 
+def test_warn_non_wolfi_distro_apt_migration_notice(capsys):
+    """Warn when Wolfi default is paired with apt/apt-get dockerfile_lines."""
+    config = {
+        "dockerfile_lines": ["RUN apt-get update && apt-get install -y libmagic-dev"]
+    }
+
+    warn_non_wolfi_distro(config)
+
+    captured = capsys.readouterr()
+    assert "Migration Notice" in captured.out
+    assert '"image_distro": "debian"' in captured.out
+
+    emitted: list[str] = []
+    warn_non_wolfi_distro(config, emit=emitted.append)
+    assert any("Migration Notice" in line for line in emitted)
+
+    # Silent for apk, comments, and custom base_image
+    for silent_config in (
+        {"dockerfile_lines": ["RUN apk add --no-cache libmagic-dev"]},
+        {"dockerfile_lines": ["# RUN apt-get update"]},
+        {
+            "base_image": "my-registry/custom-debian",
+            "dockerfile_lines": ["RUN apt-get update"],
+        },
+    ):
+        capsys.readouterr()
+        warn_non_wolfi_distro(silent_config)
+        assert capsys.readouterr().out == ""
+
+
 def test_a_table_without_rows_still_renders_its_headers():
     table = Table(("Name", "Status"), lambda resource: (None, None))
 

@@ -97,7 +97,7 @@
               "items": {
                 "type": "string"
               },
-              "description": "Optional. Additional Docker instructions that will be appended to your base Dockerfile.\n\nUseful for installing OS packages, setting environment variables, etc."
+              "description": "Optional. Additional Docker instructions that will be appended to your base Dockerfile.\n\nUseful for installing OS packages, setting environment variables, etc.\nif your instructions require `apt-get`."
             },
             "encryption": {
               "anyOf": [
@@ -350,7 +350,7 @@
               "items": {
                 "type": "string"
               },
-              "description": "Optional. Additional Docker instructions that will be appended to your base Dockerfile.\n\nUseful for installing OS packages, setting environment variables, etc."
+              "description": "Optional. Additional Docker instructions that will be appended to your base Dockerfile.\n\nUseful for installing OS packages, setting environment variables, etc.\nif your instructions require `apt-get`."
             },
             "encryption": {
               "anyOf": [
@@ -589,7 +589,7 @@
               "items": {
                 "type": "string"
               },
-              "description": "Optional. Additional Docker instructions that will be appended to your base Dockerfile.\n\nUseful for installing OS packages, setting environment variables, etc."
+              "description": "Optional. Additional Docker instructions that will be appended to your base Dockerfile.\n\nUseful for installing OS packages, setting environment variables, etc.\nif your instructions require `apt-get`."
             },
             "encryption": {
               "anyOf": [

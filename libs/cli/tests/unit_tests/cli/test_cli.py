@@ -1540,6 +1540,30 @@ def test_dockerfile_command_no_wolfi_warning_when_wolfi_set() -> None:
             assert "Wolfi Linux" not in result.output
 
 
+def test_dockerfile_command_warns_on_apt_with_default_wolfi() -> None:
+    """Test 'dockerfile' warns when apt-get is used without opting into debian."""
+    runner = CliRunner()
+    config_content = {
+        "python_version": "3.11",
+        "graphs": {"agent": "agent.py:graph"},
+        "dependencies": ["."],
+        "dockerfile_lines": ["RUN apt-get update && apt-get install -y libmagic-dev"],
+    }
+
+    with temporary_config_folder(config_content) as temp_dir:
+        save_path = temp_dir / "Dockerfile"
+        (temp_dir / "agent.py").touch()
+
+        result = runner.invoke(
+            cli,
+            ["dockerfile", str(save_path), "--config", str(temp_dir / "config.json")],
+        )
+
+        assert result.exit_code == 0, result.output
+        assert "Migration Notice" in result.output
+        assert '"image_distro": "debian"' in result.output
+
+
 def test_build_command_shows_wolfi_warning() -> None:
     """Test the 'build' command shows warning when image_distro is not wolfi."""
     runner = CliRunner()
