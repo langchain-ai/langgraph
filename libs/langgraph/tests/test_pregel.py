@@ -10385,3 +10385,53 @@ async def test_delta_channel_async_write_ordering() -> None:
 
     state = await graph.aget_state(config)
     assert len(state.values["messages"]) == 6  # 3 human + 3 AI
+
+
+def test_sync_durability_without_checkpointer() -> None:
+    class State(TypedDict):
+        x: int
+
+    def step(state: State) -> State:
+        return {"x": state["x"] + 1}
+
+    graph = (
+        StateGraph(State)
+        .add_node("step", step)
+        .add_edge(START, "step")
+        .add_edge("step", END)
+        .compile()
+    )
+
+    assert graph.invoke({"x": 1}, durability="sync") == {"x": 2}
+    assert [chunk for chunk in graph.stream({"x": 1}, durability="sync")] == [
+        {"step": {"x": 2}}
+    ]
+
+
+def test_sync_durability_with_checkpointer_false_subgraph() -> None:
+    class State(TypedDict):
+        x: int
+
+    def step(state: State) -> State:
+        return {"x": state["x"] + 1}
+
+    subgraph = (
+        StateGraph(State)
+        .add_node("inner", step)
+        .add_edge(START, "inner")
+        .compile(checkpointer=False)
+    )
+    checkpointer = InMemorySaver()
+    parent = (
+        StateGraph(State)
+        .add_node("sub", subgraph)
+        .add_edge(START, "sub")
+        .compile(checkpointer=checkpointer)
+    )
+    config = {"configurable": {"thread_id": "sync-durability-subgraph"}}
+
+    assert parent.invoke({"x": 1}, config, durability="sync") == {"x": 2}
+    assert list(checkpointer.list(config))
+    assert [chunk for chunk in parent.stream({"x": 2}, config, durability="sync")] == [
+        {"sub": {"x": 3}}
+    ]
