@@ -2969,3 +2969,48 @@ async def test_pregel_user_raised_cancellederror_fails_run():
     with pytest.raises(NodeCancelledError) as excinfo:
         await graph.ainvoke({"vals": []})
     assert excinfo.value.node == "boom"
+
+
+def test_error_handler_not_rerun_on_resume_after_commit():
+    """Regression for #9002: an error handler that already ran and committed its
+    write must not re-execute when the thread is resumed, or its side effects
+    (refunds, alerts, external writes) are duplicated."""
+
+    class State(TypedDict):
+        log: Annotated[list, operator.add]
+
+    calls = {"a": 0, "h": 0, "b": 0}
+
+    def a(state: State) -> State:
+        calls["a"] += 1
+        raise ValueError("a failed")
+
+    def h(state: State) -> State:
+        calls["h"] += 1
+        return {"log": [f"h#{calls['h']}"]}
+
+    def b(state: State) -> State:
+        calls["b"] += 1
+        if calls["b"] == 1:
+            raise RuntimeError("b transient failure")
+        return {"log": ["b ok"]}
+
+    graph = (
+        StateGraph(State)
+        .add_node("a", a, error_handler=h)
+        .add_node("b", b)
+        .add_edge(START, "a")
+        .add_edge(START, "b")
+        .add_edge("a", END)
+        .add_edge("b", END)
+        .compile(checkpointer=InMemorySaver())
+    )
+    cfg = {"configurable": {"thread_id": "t1"}}
+
+    with pytest.raises(RuntimeError, match="b transient failure"):
+        graph.invoke({"log": []}, cfg)
+    assert calls["h"] == 1  # handler ran once during the first run
+
+    graph.invoke(None, cfg)  # resume the thread
+    # Handler already committed its write; it must NOT run again (no duplicate).
+    assert calls["h"] == 1, f"error handler re-ran on resume: calls={calls}"
