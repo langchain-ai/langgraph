@@ -1,7 +1,7 @@
 import asyncio
 import json
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import partial
@@ -50,6 +50,11 @@ TWO_NAMESPACE_LISTENER = {
     "compute_id": "prod-cluster",
     "compute_config": {"k8s_namespaces": ["agents", "agents-staging"]},
 }
+STORED_SOURCE_CONFIG = {
+    "listener_id": LISTENER_ID,
+    "listener_config": {"k8s_namespace": "agents"},
+    "resource_spec": {"image_pull_secrets": [{"name": "regcred"}]},
+}
 CREATED_ID = "dep-created"
 TRACKED_PACKAGES = ["langgraph:1.0.0"]
 SIGNED_UPLOAD_URL = "https://storage.example.com/signed"
@@ -96,6 +101,15 @@ def _patch(deployment_id: str) -> str:
 
 def _get(deployment_id: str) -> str:
     return f"GET /v2/deployments/{deployment_id}"
+
+
+def _external_deployment(source_config: dict) -> dict:
+    return {
+        "id": "dep-ext",
+        "name": "my-app",
+        "source": "external_docker",
+        "source_config": source_config,
+    }
 
 
 def _looks_like_a_uuid(value: str) -> bool:
@@ -320,7 +334,7 @@ class _AsyncioRunner:
 
 
 @contextmanager
-def _fake_runner() -> Iterator[_AsyncioRunner]:
+def _fake_runner() -> Generator[_AsyncioRunner, None, None]:
     yield _AsyncioRunner()
 
 
@@ -331,8 +345,14 @@ class DeployProject:
     timeline: list[str]
     uploads: list[tuple[str, str, int, dict[str, str] | None]]
 
-    def run(self, *args: str, host_url: str | None = CONTROL_PLANE_URL) -> Result:
+    def run(
+        self,
+        *args: str,
+        host_url: str | None = CONTROL_PLANE_URL,
+        name: str | None = "my-app",
+    ) -> Result:
         host_args = ("--host-url", host_url) if host_url else ()
+        name_args = ("--name", name) if name else ()
         return CliRunner().invoke(
             cli,
             [
@@ -340,8 +360,7 @@ class DeployProject:
                 "--api-key",
                 "test-key",
                 *host_args,
-                "--name",
-                "my-app",
+                *name_args,
                 "--no-input",
                 "--no-wait",
                 *args,
@@ -369,7 +388,9 @@ def deploy_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> DeployPro
     uploads: list[tuple[str, str, int, dict[str, str] | None]] = []
 
     @contextmanager
-    def fake_create_archive(config_path: Path, config: dict) -> Iterator[tuple]:
+    def fake_create_archive(
+        config_path: Path, config: dict
+    ) -> Generator[tuple, None, None]:
         timeline.append("create_archive")
         yield ARCHIVE
 
@@ -1281,9 +1302,13 @@ def test_an_invalid_image_pull_secret_name_is_rejected_before_any_docker_work(
     assert deploy_project.timeline == []
 
 
-def test_image_pull_secret_cannot_update_an_existing_deployment(
+def test_image_pull_secret_is_refused_when_the_stored_secrets_are_unknown(
     deploy_project: DeployProject,
 ) -> None:
+    deploy_project.control_plane.existing_deployments = [
+        {"id": "dep-1", "source": "external_docker"}
+    ]
+
     result = deploy_project.run(
         "--deployment-id",
         "dep-1",
@@ -1296,7 +1321,8 @@ def test_image_pull_secret_cannot_update_an_existing_deployment(
     assert result.exit_code != 0
     assert "--image-pull-secret" in result.output
     assert "dep-1" in result.output
-    assert deploy_project.timeline == []
+    assert deploy_project.docker.verbs() == []
+    assert _patch("dep-1") not in deploy_project.timeline
 
 
 def test_image_pull_secret_cannot_update_a_deployment_found_by_name(
@@ -1332,9 +1358,13 @@ def test_updating_a_deployment_never_looks_up_listeners(
     assert LIST_LISTENERS not in deploy_project.timeline
 
 
-def test_listener_flags_are_refused_for_a_deployment_id_without_any_call(
+def test_listener_flags_are_refused_for_a_deployment_id_with_an_unknown_placement(
     deploy_project: DeployProject,
 ) -> None:
+    deploy_project.control_plane.existing_deployments = [
+        {"id": "dep-ext", "source": "external_docker"}
+    ]
+
     result = deploy_project.run(
         "--push-to",
         PUSH_REPOSITORY,
@@ -1347,7 +1377,8 @@ def test_listener_flags_are_refused_for_a_deployment_id_without_any_call(
 
     assert result.exit_code != 0
     assert "fixed when an Agent Server is created" in result.output
-    assert deploy_project.timeline == []
+    assert deploy_project.docker.verbs() == []
+    assert _patch("dep-ext") not in deploy_project.timeline
 
 
 def test_listener_flags_are_refused_on_an_existing_deployment(
@@ -1369,6 +1400,198 @@ def test_listener_flags_are_refused_on_an_existing_deployment(
     assert result.exit_code != 0
     assert "fixed when an Agent Server is created" in result.output
     assert deploy_project.docker.verbs() == []
+
+
+def test_create_only_flags_equal_to_the_stored_ones_update_the_agent_server(
+    deploy_project: DeployProject,
+) -> None:
+    deploy_project.control_plane.listeners = [LISTENER]
+    deploy_project.control_plane.existing_deployments = [
+        _external_deployment(STORED_SOURCE_CONFIG)
+    ]
+
+    result = deploy_project.run(
+        "--push-to",
+        PUSH_REPOSITORY,
+        "--listener-id",
+        LISTENER_ID,
+        "--k8s-namespace",
+        "agents",
+        "--image-pull-secret",
+        "regcred",
+    )
+
+    assert result.exit_code == 0, result.output
+    assert _patch("dep-ext") in deploy_project.timeline
+    assert LIST_LISTENERS not in deploy_project.timeline
+    assert f"GET /v2/listeners/{LISTENER_ID}" not in deploy_project.timeline
+
+
+def test_an_agent_bound_upgrade_accepts_the_stored_listener(
+    deploy_project: DeployProject,
+) -> None:
+    deploy_project.control_plane.existing_deployments = [
+        _external_deployment(STORED_SOURCE_CONFIG)
+    ]
+
+    result = deploy_project.run(
+        "--agent-id",
+        "support-agent",
+        "--agent-environment",
+        "staging",
+        "--image-uri",
+        EXTERNAL_DIGEST,
+        "--listener-id",
+        LISTENER_ID,
+        name=None,
+    )
+
+    assert result.exit_code == 0, result.output
+    assert _patch("dep-ext") in deploy_project.timeline
+
+
+def test_a_deployment_id_with_the_stored_flags_updates_the_agent_server(
+    deploy_project: DeployProject,
+) -> None:
+    deploy_project.control_plane.existing_deployments = [
+        _external_deployment(STORED_SOURCE_CONFIG)
+    ]
+
+    result = deploy_project.run(
+        "--deployment-id",
+        "dep-ext",
+        "--push-to",
+        PUSH_REPOSITORY,
+        "--listener-id",
+        LISTENER_ID,
+    )
+
+    assert result.exit_code == 0, result.output
+    assert _patch("dep-ext") in deploy_project.timeline
+
+
+def test_a_namespace_alone_is_compared_only_with_the_stored_namespace(
+    deploy_project: DeployProject,
+) -> None:
+    deploy_project.control_plane.existing_deployments = [
+        _external_deployment(STORED_SOURCE_CONFIG)
+    ]
+
+    result = deploy_project.run(
+        "--push-to", PUSH_REPOSITORY, "--k8s-namespace", "agents"
+    )
+
+    assert result.exit_code == 0, result.output
+    assert _patch("dep-ext") in deploy_project.timeline
+
+
+def test_image_pull_secrets_match_the_stored_ones_in_any_order(
+    deploy_project: DeployProject,
+) -> None:
+    deploy_project.control_plane.existing_deployments = [
+        _external_deployment(
+            {
+                "resource_spec": {
+                    "image_pull_secrets": [{"name": "b-cred"}, {"name": "a-cred"}]
+                }
+            }
+        )
+    ]
+
+    result = deploy_project.run(
+        "--push-to",
+        PUSH_REPOSITORY,
+        "--image-pull-secret",
+        "a-cred",
+        "--image-pull-secret",
+        "b-cred",
+    )
+
+    assert result.exit_code == 0, result.output
+    assert _patch("dep-ext") in deploy_project.timeline
+
+
+@pytest.mark.parametrize(
+    ("flag", "value", "stored"),
+    [
+        pytest.param(
+            "--listener-id", OTHER_LISTENER_ID, LISTENER_ID, id="other_listener"
+        ),
+        pytest.param(
+            "--k8s-namespace", "agents-staging", "agents", id="other_namespace"
+        ),
+        pytest.param(
+            "--image-pull-secret", "other-cred", "regcred", id="other_pull_secret"
+        ),
+    ],
+)
+def test_a_create_only_flag_that_differs_from_the_stored_value_is_refused(
+    deploy_project: DeployProject, flag: str, value: str, stored: str
+) -> None:
+    deploy_project.control_plane.existing_deployments = [
+        _external_deployment(STORED_SOURCE_CONFIG)
+    ]
+
+    result = deploy_project.run("--push-to", PUSH_REPOSITORY, flag, value)
+
+    assert result.exit_code != 0
+    assert stored in result.output
+    assert deploy_project.docker.verbs() == []
+    assert _patch("dep-ext") not in deploy_project.timeline
+
+
+def test_a_listener_for_an_agent_server_created_without_one_is_refused(
+    deploy_project: DeployProject,
+) -> None:
+    deploy_project.control_plane.existing_deployments = [
+        _external_deployment({"listener_id": None, "listener_config": None})
+    ]
+
+    result = deploy_project.run(
+        "--push-to", PUSH_REPOSITORY, "--listener-id", LISTENER_ID
+    )
+
+    assert result.exit_code != 0
+    assert "created without a listener" in result.output
+    assert _patch("dep-ext") not in deploy_project.timeline
+
+
+def test_a_namespace_for_an_agent_server_without_a_reported_one_is_refused(
+    deploy_project: DeployProject,
+) -> None:
+    deploy_project.control_plane.existing_deployments = [
+        _external_deployment({"listener_id": LISTENER_ID, "listener_config": {}})
+    ]
+
+    result = deploy_project.run(
+        "--push-to",
+        PUSH_REPOSITORY,
+        "--listener-id",
+        LISTENER_ID,
+        "--k8s-namespace",
+        "agents",
+    )
+
+    assert result.exit_code != 0
+    assert "namespace was not reported" in result.output
+    assert "namespace None" not in result.output
+    assert _patch("dep-ext") not in deploy_project.timeline
+
+
+def test_a_known_listener_alone_updates_an_agent_server_without_a_reported_namespace(
+    deploy_project: DeployProject,
+) -> None:
+    deploy_project.control_plane.listeners = [LISTENER]
+    deploy_project.control_plane.existing_deployments = [
+        _external_deployment({"listener_id": LISTENER_ID, "listener_config": {}})
+    ]
+
+    result = deploy_project.run(
+        "--push-to", PUSH_REPOSITORY, "--listener-id", LISTENER_ID
+    )
+
+    assert result.exit_code == 0, result.output
+    assert _patch("dep-ext") in deploy_project.timeline
 
 
 def test_a_deployment_without_a_listener_announces_nothing(
@@ -1813,6 +2036,67 @@ def test_byoc_without_cli_builds_still_deploys_an_external_image(
     assert byoc_project.control_plane.bodies[CREATE_DEPLOYMENT]["source"] == (
         "external_docker"
     )
+
+
+@pytest.mark.parametrize(
+    ("type_args", "source_config"),
+    [
+        pytest.param([], {"resource_spec": {}}, id="unset_keeps_resource_spec_sizing"),
+        pytest.param(["--agent-server-type", "dev"], {"resource_spec": {}}, id="dev"),
+        pytest.param(
+            ["--agent-server-type", "dedicated"],
+            {"resource_spec": {}, "deployment_type": "prod"},
+            id="dedicated",
+        ),
+        pytest.param(
+            ["--agent-server-type", "prod"],
+            {"resource_spec": {}, "deployment_type": "prod"},
+            id="legacy_prod_is_dedicated",
+        ),
+        pytest.param(
+            ["--agent-server-type", "serverless"],
+            {"resource_spec": {}, "deployment_type": "dev_zero"},
+            id="serverless",
+        ),
+        pytest.param(
+            ["--agent-server-type", "dedicated", "--image-pull-secret", "regcred"],
+            {
+                "resource_spec": {"image_pull_secrets": [{"name": "regcred"}]},
+                "deployment_type": "prod",
+            },
+            id="dedicated_keeps_image_pull_secrets",
+        ),
+    ],
+)
+def test_byoc_image_uri_creates_the_requested_agent_server_type(
+    byoc_project: DeployProject, type_args: list[str], source_config: dict
+) -> None:
+    result = byoc_project.run("--image-uri", EXTERNAL_DIGEST, *type_args, host_url=None)
+
+    assert result.exit_code == 0, result.output
+    assert (
+        byoc_project.control_plane.bodies[CREATE_DEPLOYMENT]["source_config"]
+        == source_config
+    )
+
+
+def test_byoc_push_to_refuses_an_unsupported_type_before_any_docker_work(
+    byoc_project: DeployProject,
+) -> None:
+    byoc_project.control_plane.instance_flags = {}
+
+    result = byoc_project.run(
+        "--push-to",
+        PUSH_REPOSITORY,
+        "--agent-server-type",
+        "dedicated",
+        host_url=None,
+    )
+
+    assert result.exit_code == 2, result.output
+    assert "does not support dedicated Agent Servers" in result.output
+    assert byoc_project.docker.verbs() == []
+    assert CREATE_DEPLOYMENT not in byoc_project.timeline
 
 
 @pytest.mark.parametrize(

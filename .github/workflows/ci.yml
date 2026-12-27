@@ -29,6 +29,7 @@ jobs:
       python: ${{ steps.filter.outputs.python || 'true' }}
       deps: ${{ steps.filter.outputs.deps || 'true' }}
       sdk_py: ${{ steps.filter.outputs.sdk_py || 'true' }}
+      cli_dockerfile: ${{ steps.filter.outputs.cli_dockerfile || 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4
@@ -48,6 +49,10 @@ jobs:
             deps:
               - '**/pyproject.toml'
               - '**/uv.lock'
+            cli_dockerfile:
+              - 'libs/cli/**'
+              - '.github/workflows/ci.yml'
+              - '.github/actions/uv_setup/**'
             sdk_py:
               - 'libs/sdk-py/**'
               # The integration suite runs the local langgraph core inside the
@@ -93,18 +98,22 @@ jobs:
             "libs/sdk-py",
           ]
     if: needs.changes.outputs.python == 'true' || needs.changes.outputs.deps == 'true'
+    permissions:
+      contents: read
+      id-token: write
     uses: ./.github/workflows/_test.yml
     with:
       working-directory: ${{ matrix.working-directory }}
-    secrets: inherit
 
   # NOTE: we're testing langgraph separately because it requires a different matrix
   test-langgraph:
     needs: changes
     if: needs.changes.outputs.python == 'true' || needs.changes.outputs.deps == 'true'
     name: "cd libs/langgraph"
+    permissions:
+      contents: read
+      id-token: write
     uses: ./.github/workflows/_test_langgraph.yml
-    secrets: inherit
 
   check-sdk-methods:
     needs: changes
@@ -156,6 +165,31 @@ jobs:
           fi
           echo "Schema check passed - no changes detected"
 
+  check-cli-dockerfile:
+    needs: changes
+    if: needs.changes.outputs.cli_dockerfile == 'true'
+    name: Lint generated CLI Dockerfile
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/uv_setup
+        with:
+          python-version: "3.12"
+          cache-suffix: cli-dockerfile-lint
+          working-directory: libs/cli
+      - name: Generate and lint the Wolfi Dockerfile
+        working-directory: libs/cli
+        run: |
+          fixture=$(mktemp -d)
+          cp -R examples/graphs "$fixture/graphs"
+          jq '. + {image_distro: "wolfi", api_version: "0.19.2"}' examples/graphs/langgraph.json > "$fixture/graphs/langgraph.json"
+          uv run --locked --no-dev langgraph dockerfile -c "$fixture/graphs/langgraph.json" "$fixture/graphs/Dockerfile"
+          docker run --rm -i --network none \
+            hadolint/hadolint:v2.15.1@sha256:32dac94127fd60b7b7e3fbfc65e1383b9b5e25c9bfd7b8536de7a539fe68a12d \
+            hadolint --failure-threshold warning - < "$fixture/graphs/Dockerfile"
+
   integration-test:
     needs: changes
     if: needs.changes.outputs.python == 'true' || needs.changes.outputs.deps == 'true'
@@ -167,8 +201,12 @@ jobs:
     needs: changes
     if: needs.changes.outputs.sdk_py == 'true'
     name: "sdk-py integration test"
+    permissions:
+      contents: read
+      id-token: write
     uses: ./.github/workflows/_sdk_integration_test.yml
-    secrets: inherit
+    secrets:
+      LANGSMITH_API_KEY: ${{ secrets.LANGSMITH_API_KEY }}
 
   ci_success:
     name: "CI Success"
@@ -179,6 +217,7 @@ jobs:
         test-langgraph,
         check-sdk-methods,
         check-schema,
+        check-cli-dockerfile,
         integration-test,
         sdk-py-integration-test,
       ]

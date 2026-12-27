@@ -3,16 +3,12 @@ name: test
 on:
   workflow_call:
 
-permissions:
-  contents: read
-
 jobs:
   build:
     runs-on: ubuntu-latest
     strategy:
       matrix:
         python-version:
-          - "3.10"
           - "3.11"
           - "3.12"
           - "3.13"
@@ -30,12 +26,8 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache-suffix: "test-langgraph"
           working-directory: libs/langgraph
-      - name: Login to Docker Hub
-        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4
-        if: ${{ !github.event.pull_request.head.repo.fork }}
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_RO_TOKEN }}
+      - name: Log in to Docker Hub
+        uses: ./.github/actions/dockerhub-login
 
       - name: Install dependencies
         shell: bash

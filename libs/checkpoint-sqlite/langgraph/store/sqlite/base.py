@@ -11,7 +11,7 @@ from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from typing import Any, Literal, NamedTuple, cast
 
-import orjson
+import meteorjson as orjson
 import sqlite_vec  # type: ignore[import-untyped]
 from langgraph.store.base import (
     BaseStore,
@@ -376,7 +376,7 @@ class BaseSqliteStore:
             insertion_params = []
             vector_values = []
             embedding_request_params = []
-            now = datetime.datetime.now(datetime.timezone.utc)
+            now = datetime.datetime.now(datetime.UTC)
 
             # First handle main store insertions
             for op in inserts:

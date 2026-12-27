@@ -1,7 +1,5 @@
 from collections.abc import Sequence
-from typing import Generic
-
-from typing_extensions import Self
+from typing import Generic, Self
 
 from langgraph._internal._typing import MISSING
 from langgraph.channels.base import BaseChannel, Value

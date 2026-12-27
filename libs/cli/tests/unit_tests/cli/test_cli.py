@@ -136,13 +136,13 @@ services:
                 # syntax=docker/dockerfile:1.4
                 FROM langchain/langgraph-api:3.11
                 # -- Adding local package . --
-                ADD . /deps/cli
+                COPY . /deps/cli
                 # -- End of local package . --
                 # -- Adding local package ../../.. --
                 COPY --from=cli_1 . /deps/cli_1
                 # -- End of local package ../../.. --
                 # -- Installing all local dependencies --
-                RUN for dep in /deps/*; do             echo "Installing $$dep";             if [ -d "$$dep" ]; then                 echo "Installing $$dep";                 (cd "$$dep" && PYTHONDONTWRITEBYTECODE=1 uv pip install --system --no-cache-dir -c /api/constraints.txt -e .);             fi;         done
+                RUN for dep in /deps/*; do             echo "Installing $$dep";             if [ -d "$$dep" ]; then                 echo "Installing $$dep";                 PYTHONDONTWRITEBYTECODE=1 uv --directory "$$dep" pip install --system --no-cache-dir -c /api/constraints.txt -e .;             fi;         done
                 # -- End of local dependencies install --
                 ENV LANGSERVE_GRAPHS='{{"agent": "agent.py:graph"}}'
 {textwrap.indent(textwrap.dedent(FORMATTED_CLEANUP_LINES), "                ")}
@@ -263,6 +263,32 @@ def test_version_option() -> None:
     assert "LangGraph CLI, version" in result.output, (
         "Expected version information in output"
     )
+
+
+def test_up_deprecation_warning(mocker) -> None:
+    mocker.patch(
+        "langgraph_cli.docker.check_capabilities",
+        side_effect=click.ClickException("Docker is unavailable"),
+    )
+    config = Path(__file__).with_name("langgraph.json")
+    runner = CliRunner()
+
+    result = runner.invoke(cli, ["up", "--config", str(config)])
+
+    assert result.exit_code == 1, result.output
+    assert result.stderr.splitlines() == [
+        "Warning: `langgraph up` is deprecated and will be removed in a future release. "
+        "For local development, use `langgraph dev` with langgraph-api 0.19.0 or later. "
+        "To run in production, build an image with `langgraph build` and deploy it via "
+        "LangSmith or as a standalone Agent Server.",
+        "Starting February 1, 2027, `langgraph up` usage is billed as a self-hosted standalone Agent Server.",
+        "Error: Docker is unavailable",
+    ]
+
+    help_result = runner.invoke(cli, ["up", "--help"])
+    assert help_result.exit_code == 0, help_result.output
+    assert "[Deprecated]" in help_result.output
+    assert help_result.stderr == ""
 
 
 def test_up_help_shows_hosted_studio_options() -> None:

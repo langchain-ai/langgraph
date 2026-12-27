@@ -1,5 +1,4 @@
 import operator
-import sys
 import uuid
 from typing import Annotated
 
@@ -17,10 +16,6 @@ from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command, Durability, Interrupt, RetryPolicy, interrupt
 
 pytestmark = pytest.mark.anyio
-NEEDS_CONTEXTVARS = pytest.mark.skipif(
-    sys.version_info < (3, 11),
-    reason="Python 3.11+ is required for async contextvars support",
-)
 
 UNKNOWN_ID = "0" * 32
 
@@ -395,7 +390,6 @@ def test_a_superseded_checkpoint_is_not_checked(
     graph.invoke(Command(resume={ids["a?"]: "again", ids["b?"]: "again"}), pinned)
 
 
-@NEEDS_CONTEXTVARS
 async def test_unknown_id_is_refused_async(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:
@@ -410,7 +404,6 @@ async def test_unknown_id_is_refused_async(
     assert {i.value for i in state.interrupts} == {"a?", "b?"}
 
 
-@NEEDS_CONTEXTVARS
 async def test_a_retried_node_reuses_its_answer_async(
     async_checkpointer: BaseCheckpointSaver,
 ) -> None:

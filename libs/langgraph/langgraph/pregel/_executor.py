@@ -18,7 +18,7 @@ from langchain_core.runnables import RunnableConfig
 from langchain_core.runnables.config import get_executor_for_config
 from typing_extensions import ParamSpec
 
-from langgraph._internal._future import CONTEXT_NOT_SUPPORTED, run_coroutine_threadsafe
+from langgraph._internal._future import run_coroutine_threadsafe
 from langgraph.errors import GraphBubbleUp
 
 P = ParamSpec("P")
@@ -160,18 +160,13 @@ class AsyncBackgroundExecutor(AbstractAsyncContextManager):
         coro = cast(Coroutine[None, None, T], fn(*args, **kwargs))
         if self.semaphore:
             coro = gated(self.semaphore, coro)
-        if CONTEXT_NOT_SUPPORTED:
-            task = run_coroutine_threadsafe(
-                coro, self.loop, name=__name__, lazy=__next_tick__
-            )
-        else:
-            task = run_coroutine_threadsafe(
-                coro,
-                self.loop,
-                name=__name__,
-                context=copy_context(),
-                lazy=__next_tick__,
-            )
+        task = run_coroutine_threadsafe(
+            coro,
+            self.loop,
+            name=__name__,
+            context=copy_context(),
+            lazy=__next_tick__,
+        )
         self.tasks[task] = (__cancel_on_exit__, __reraise_on_exit__)
         task.add_done_callback(self.done)
         return task
@@ -200,9 +195,16 @@ class AsyncBackgroundExecutor(AbstractAsyncContextManager):
         # copy the tasks as done() callback may modify the dict
         tasks = self.tasks.copy()
         # cancel all tasks that should be cancelled
+        # (if we are exiting because of an external cancel, forward its
+        # message so tasks can tell why they were cancelled)
+        cancel_msg = (
+            exc_value.args[0]
+            if isinstance(exc_value, asyncio.CancelledError) and exc_value.args
+            else self.sentinel
+        )
         for task, (cancel, _) in tasks.items():
             if cancel:
-                task.cancel(self.sentinel)
+                task.cancel(cancel_msg)
         # wait for all tasks to finish
         if tasks:
             await asyncio.wait(tasks)

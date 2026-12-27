@@ -20,7 +20,7 @@ from typing import (
     cast,
 )
 
-import orjson
+import meteorjson as orjson
 from langgraph.store.base import (
     BaseStore,
     GetOp,
@@ -1402,14 +1402,8 @@ def _group_ops(ops: Iterable[Op]) -> tuple[dict[type, list[tuple[int, Op]]], int
 
 def _json_loads(content: bytes | orjson.Fragment) -> Any:
     if isinstance(content, orjson.Fragment):
-        if hasattr(content, "buf"):
-            content = content.buf
-        else:
-            if isinstance(content.contents, bytes):
-                content = content.contents
-            else:
-                content = content.contents.encode()
-    return orjson.loads(cast(bytes, content))
+        content = orjson.dumps(content)
+    return orjson.loads(content)
 
 
 def _decode_ns_bytes(namespace: str | bytes | list) -> tuple[str, ...]:

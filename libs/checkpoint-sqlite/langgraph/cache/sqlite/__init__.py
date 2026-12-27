@@ -46,7 +46,7 @@ class SqliteCache(BaseCache[ValueT]):
     def get(self, keys: Sequence[FullKey]) -> dict[FullKey, ValueT]:
         """Get the cached values for the given keys."""
         with self._lock, self._conn:
-            now = datetime.datetime.now(datetime.timezone.utc).timestamp()
+            now = datetime.datetime.now(datetime.UTC).timestamp()
             if not keys:
                 return {}
             placeholders = ",".join("(?, ?)" for _ in keys)
@@ -78,7 +78,7 @@ class SqliteCache(BaseCache[ValueT]):
     def set(self, mapping: Mapping[FullKey, tuple[ValueT, int | None]]) -> None:
         """Set the cached values for the given keys and TTLs."""
         with self._lock, self._conn:
-            now = datetime.datetime.now(datetime.timezone.utc)
+            now = datetime.datetime.now(datetime.UTC)
             for key, (value, ttl) in mapping.items():
                 if ttl is not None:
                     delta = datetime.timedelta(seconds=ttl)

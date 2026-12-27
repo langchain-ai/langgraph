@@ -3253,11 +3253,10 @@ def test_root_graph(
         },
         {
             "tools": [
-                ToolMessage(
+                _AnyIdToolMessage(
                     content="result for query",
                     name="search_api",
                     tool_call_id="tool_call123",
-                    id="00000000-0000-4000-8000-000000000004",
                 )
             ]
         },
@@ -3276,11 +3275,10 @@ def test_root_graph(
         },
         {
             "tools": [
-                ToolMessage(
+                _AnyIdToolMessage(
                     content="result for another",
                     name="search_api",
                     tool_call_id="tool_call456",
-                    id="00000000-0000-4000-8000-000000000005",
                 )
             ]
         },
@@ -3882,10 +3880,7 @@ def test_root_graph(
         interrupt_before=["agent"],
     ) == {
         "__root__": [
-            HumanMessage(
-                content="what is weather in sf",
-                id="00000000-0000-4000-8000-000000000008",
-            ),
+            _AnyIdHumanMessage(content="what is weather in sf"),
             AIMessage(
                 content="",
                 id="ai1",
@@ -3903,9 +3898,7 @@ def test_root_graph(
                 tool_call_id="tool_call123",
             ),
             AIMessage(content="answer", id="ai2"),
-            AIMessage(
-                content="an extra message", id="00000000-0000-4000-8000-000000000010"
-            ),
+            _AnyIdAIMessage(content="an extra message"),
             HumanMessage(content="what is weather in la"),
         ],
         "something_else": "value",

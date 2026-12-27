@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import httpx
 import pytest
@@ -66,7 +66,7 @@ async def test_async_create_for_thread():
 async def test_async_create_for_thread_with_end_time():
     """Test that CronClient.create_for_thread includes end_time in the payload."""
     cron = _cron_payload()
-    end_time = datetime(2025, 12, 31, 23, 59, 59, tzinfo=timezone.utc)
+    end_time = datetime(2025, 12, 31, 23, 59, 59, tzinfo=UTC)
 
     async def handler(request: httpx.Request) -> httpx.Response:
         assert request.method == "POST"
@@ -131,7 +131,7 @@ async def test_async_create():
 async def test_async_create_with_end_time():
     """Test that CronClient.create includes end_time in the payload."""
     cron = _cron_payload()
-    end_time = datetime(2025, 6, 15, 12, 0, 0, tzinfo=timezone.utc)
+    end_time = datetime(2025, 6, 15, 12, 0, 0, tzinfo=UTC)
 
     async def handler(request: httpx.Request) -> httpx.Response:
         assert request.method == "POST"
@@ -192,7 +192,7 @@ def test_sync_create_for_thread():
 def test_sync_create_for_thread_with_end_time():
     """Test that SyncCronClient.create_for_thread includes end_time in the payload."""
     cron = _cron_payload()
-    end_time = datetime(2025, 12, 31, 23, 59, 59, tzinfo=timezone.utc)
+    end_time = datetime(2025, 12, 31, 23, 59, 59, tzinfo=UTC)
 
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.method == "POST"
@@ -251,7 +251,7 @@ def test_sync_create():
 def test_sync_create_with_end_time():
     """Test that SyncCronClient.create includes end_time in the payload."""
     cron = _cron_payload()
-    end_time = datetime(2025, 6, 15, 12, 0, 0, tzinfo=timezone.utc)
+    end_time = datetime(2025, 6, 15, 12, 0, 0, tzinfo=UTC)
 
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.method == "POST"
@@ -366,7 +366,7 @@ async def test_async_update():
 async def test_async_update_with_end_time():
     """Test that CronClient.update includes end_time in the payload."""
     cron = _cron_response()
-    end_time = datetime(2025, 12, 31, 23, 59, 59, tzinfo=timezone.utc)
+    end_time = datetime(2025, 12, 31, 23, 59, 59, tzinfo=UTC)
 
     async def handler(request: httpx.Request) -> httpx.Response:
         assert request.method == "PATCH"
@@ -454,7 +454,7 @@ def test_sync_update():
 def test_sync_update_with_end_time():
     """Test that SyncCronClient.update includes end_time in the payload."""
     cron = _cron_response()
-    end_time = datetime(2025, 12, 31, 23, 59, 59, tzinfo=timezone.utc)
+    end_time = datetime(2025, 12, 31, 23, 59, 59, tzinfo=UTC)
 
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.method == "PATCH"

@@ -22,7 +22,6 @@ and v3's explicit-default semantics preserved.
 
 from __future__ import annotations
 
-import sys
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from typing import Any
@@ -35,11 +34,6 @@ from langgraph.constants import END, START
 from langgraph.errors import GraphDrained
 from langgraph.graph import StateGraph
 from langgraph.runtime import RunControl, Runtime
-
-NEEDS_CONTEXTVARS = pytest.mark.skipif(
-    sys.version_info < (3, 11),
-    reason="Python 3.11+ is required for async contextvars support",
-)
 
 
 @dataclass
@@ -91,7 +85,6 @@ class TestKwargForwardingSync:
 
 
 @pytest.mark.anyio
-@NEEDS_CONTEXTVARS
 class TestKwargForwardingAsync:
     async def test_context_reaches_node(self) -> None:
         run = await _build_context_reading_graph().astream_events(

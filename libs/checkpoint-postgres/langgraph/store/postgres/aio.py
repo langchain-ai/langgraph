@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 from types import TracebackType
 from typing import Any, cast
 
-import orjson
+import meteorjson as orjson
 from langgraph.store.base import (
     GetOp,
     ListNamespacesOp,
@@ -104,7 +104,6 @@ class AsyncPostgresStore(AsyncBatchedBaseStore, BasePostgresStore[_ainternal.Con
         Make sure to:
         1. Call `setup()` before first use to create necessary tables and indexes
         2. Have the pgvector extension available to use vector search
-        3. Use Python 3.10+ for async functionality
 
     Note:
         Semantic search is disabled by default. You can enable it by providing an `index` configuration
@@ -338,7 +337,7 @@ class AsyncPostgresStore(AsyncBatchedBaseStore, BasePostgresStore[_ainternal.Con
                             timeout=interval * 60,
                         )
                         break
-                    except asyncio.TimeoutError:
+                    except TimeoutError:
                         pass
 
                     expired_items = await self.sweep_ttl()
@@ -375,7 +374,7 @@ class AsyncPostgresStore(AsyncBatchedBaseStore, BasePostgresStore[_ainternal.Con
             try:
                 await asyncio.wait_for(self._ttl_sweeper_task, timeout=timeout)
                 success = True
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 success = False
         else:
             await self._ttl_sweeper_task

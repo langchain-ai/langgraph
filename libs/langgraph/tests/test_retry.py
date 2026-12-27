@@ -1,7 +1,6 @@
 import asyncio
 import contextlib
 import operator
-import sys
 import threading
 import time
 from collections import deque
@@ -12,6 +11,7 @@ from unittest.mock import Mock, patch
 from uuid import uuid4
 
 import httpx
+import httpx2
 import pytest
 import requests
 from langchain_core.callbacks import AsyncCallbackManagerForLLMRun, BaseCallbackHandler
@@ -66,23 +66,6 @@ from langgraph.types import (
     Send,
     TimeoutPolicy,
     interrupt,
-)
-
-NEEDS_CONTEXTVARS = pytest.mark.skipif(
-    sys.version_info < (3, 11),
-    reason="Python 3.11+ is required for async contextvars support",
-)
-
-# `asyncio.Task.cancelling()` is Python 3.11+. The LSD-1507 fix in
-# `langgraph/pregel/_retry.py` falls back to a no-op on 3.10 (preserves the
-# existing CancelledError-as-silent-tear-down behaviour) because there is no
-# reliable way to distinguish user-raised from framework-initiated
-# cancellation without that API. Tests for the converted behaviour gate on
-# the same Python version boundary.
-NEEDS_TASK_CANCELLING = pytest.mark.skipif(
-    sys.version_info < (3, 11),
-    reason="LSD-1507 user-cancellation conversion requires Python 3.11+ "
-    "(asyncio.Task.cancelling)",
 )
 
 
@@ -170,6 +153,16 @@ def test_checkpoint_ns_for_parent_command() -> None:
         _checkpoint_ns_for_parent_command("parent:1|1|child:1|1|node:1")
         == "parent:1|1|child:1"
     )
+
+
+@pytest.mark.parametrize(
+    "status_code, expected", [(302, False), (404, False), (429, False), (503, True)]
+)
+def test_default_retry_on_httpx2_status_error(status_code: int, expected: bool) -> None:
+    request = httpx2.Request("GET", "https://example.com")
+    response = httpx2.Response(status_code, request=request)
+    error = httpx2.HTTPStatusError("HTTP error", request=request, response=response)
+    assert _should_retry_on(RetryPolicy(), error) is expected
 
 
 def test_should_retry_default_retry_on():
@@ -899,7 +892,7 @@ async def test_arun_with_retry_does_not_swallow_proc_asyncio_timeout():
         async def ainvoke(self, input, config):
             nonlocal calls
             calls += 1
-            raise asyncio.TimeoutError("inner")
+            raise TimeoutError("inner")
 
     # `retry_on=NodeTimeoutError` + `calls == 1` is the load-bearing assertion:
     # if the proc's TimeoutError were misclassified as NodeTimeoutError it
@@ -1508,7 +1501,6 @@ async def test_state_graph_add_node_timeout_composes_with_retry():
     assert len(attempts) == 2
 
 
-@NEEDS_CONTEXTVARS
 @pytest.mark.anyio
 async def test_task_decorator_timeout_e2e():
     @task(timeout=TimeoutPolicy(idle_timeout=0.05))
@@ -1524,7 +1516,6 @@ async def test_task_decorator_timeout_e2e():
         await workflow.ainvoke(1)
 
 
-@NEEDS_CONTEXTVARS
 @pytest.mark.anyio
 async def test_task_decorator_preserves_user_idle_timeout_kwarg():
     @task(timeout=TimeoutPolicy(idle_timeout=1.0))
@@ -1539,7 +1530,6 @@ async def test_task_decorator_preserves_user_idle_timeout_kwarg():
     assert await workflow.ainvoke(5) == 5
 
 
-@NEEDS_CONTEXTVARS
 @pytest.mark.anyio
 async def test_task_decorator_preserves_user_timeout_kwarg():
     @task(timeout=1.0)
@@ -2865,7 +2855,6 @@ def test_error_handler_resumes_after_crash_multiple_nodes():
     assert "recovered_b:b" in result["results"]
 
 
-@NEEDS_TASK_CANCELLING
 @pytest.mark.anyio
 async def test_arun_with_retry_user_raised_cancelled_becomes_node_cancelled():
     class UserCancelsProc:
@@ -2881,7 +2870,6 @@ async def test_arun_with_retry_user_raised_cancelled_becomes_node_cancelled():
     assert isinstance(excinfo.value.__cause__, asyncio.CancelledError)
 
 
-@NEEDS_TASK_CANCELLING
 @pytest.mark.anyio
 async def test_arun_with_retry_user_raised_cancelled_with_timeout_policy():
     """The timeout path runs the node in a child task; the conversion must
@@ -2913,7 +2901,6 @@ def test_run_with_retry_sync_node_raising_cancelled_becomes_node_cancelled():
     assert isinstance(excinfo.value.__cause__, asyncio.CancelledError)
 
 
-@NEEDS_TASK_CANCELLING
 @pytest.mark.anyio
 async def test_arun_with_retry_external_cancel_propagates_as_cancelled():
     """When the asyncio task running ``arun_with_retry`` is cancelled from the
@@ -2953,7 +2940,6 @@ async def test_arun_with_retry_external_cancel_propagates_as_cancelled():
     assert not isinstance(observed[0], NodeCancelledError)
 
 
-@NEEDS_TASK_CANCELLING
 @pytest.mark.anyio
 async def test_pregel_user_raised_cancellederror_fails_run():
     """End-to-end: a two-branch graph where one branch raises

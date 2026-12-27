@@ -4,7 +4,7 @@ import asyncio
 import contextlib
 
 import httpx
-import orjson
+import meteorjson as orjson
 import pytest
 from starlette.applications import Starlette
 from starlette.responses import JSONResponse, Response

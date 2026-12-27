@@ -107,7 +107,7 @@ import functools
 import logging
 from collections import defaultdict
 from collections.abc import Iterable
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from importlib import util
 from typing import Any
 
@@ -420,8 +420,8 @@ class InMemoryStore(BaseStore):
                     value=dict(op.value),
                     key=key,
                     namespace=namespace,
-                    created_at=datetime.now(timezone.utc),
-                    updated_at=datetime.now(timezone.utc),
+                    created_at=datetime.now(UTC),
+                    updated_at=datetime.now(UTC),
                 )
 
     def _extract_texts(

@@ -1,5 +1,4 @@
 import json
-import sys
 import time
 from collections.abc import Callable
 from typing import Any, TypeVar
@@ -59,7 +58,6 @@ def wait_for(
 
 @pytest.mark.skip("This test times out in CI")
 async def test_nested_tracing():
-    lt_py_311 = sys.version_info < (3, 11)
     mock_client = _get_mock_client()
 
     class State(TypedDict):
@@ -70,10 +68,7 @@ async def test_nested_tracing():
         return await child_graph.ainvoke(content)
 
     async def parent_node(state: State, config: RunnableConfig) -> State:
-        if lt_py_311:
-            result = await some_traceable(state, langsmith_extra={"config": config})
-        else:
-            result = await some_traceable(state)
+        result = await some_traceable(state)
         return {"value": f"parent_{result['value']}"}
 
     async def child_node(state: State) -> State:

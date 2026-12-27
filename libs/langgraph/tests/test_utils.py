@@ -1,7 +1,6 @@
 import copy
 import functools
 import pickle
-import sys
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -10,7 +9,9 @@ from typing import (
     Any,
     ForwardRef,
     Literal,
+    NotRequired,
     Optional,
+    Required,
     TypeVar,
     Union,
 )
@@ -24,7 +25,7 @@ from langchain_core.runnables.config import var_child_runnable_config
 from langchain_core.tracers import LangChainTracer
 from langsmith import get_current_run_tree  # type: ignore
 from pydantic import BaseModel, Field
-from typing_extensions import NotRequired, Required, TypedDict
+from typing_extensions import TypedDict
 
 from langgraph._internal._config import (
     DEFAULT_RECURSION_LIMIT,
@@ -144,10 +145,6 @@ def test_runnable_callable_tracing_nested(rt_graph: CompiledStateGraph) -> None:
     assert isinstance(res["node_run_id"], uuid.UUID)
 
 
-@pytest.mark.skipif(
-    sys.version_info < (3, 11),
-    reason="Python 3.11+ is required for async contextvars support",
-)
 async def test_runnable_callable_tracing_nested_async(
     rt_graph: CompiledStateGraph,
 ) -> None:

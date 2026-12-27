@@ -5,6 +5,7 @@ from typing import (
     Annotated,
     Any,
     Literal,
+    NotRequired,
     TypeVar,
     cast,
     get_type_hints,
@@ -42,7 +43,7 @@ from langgraph.types import Checkpointer, Send
 from langgraph.typing import ContextT
 from langgraph.warnings import LangGraphDeprecatedSinceV10
 from pydantic import BaseModel
-from typing_extensions import NotRequired, TypedDict, deprecated
+from typing_extensions import TypedDict, deprecated
 
 from langgraph.prebuilt.tool_node import ToolCallWithContext, ToolNode
 

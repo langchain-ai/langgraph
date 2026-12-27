@@ -13,7 +13,6 @@ from langchain_core.runnables import RunnableConfig
 from typing_extensions import TypedDict
 
 from langgraph._internal._runnable import (
-    ASYNCIO_ACCEPTS_CONTEXT,
     RunnableCallable,
     RunnableSeq,
 )
@@ -227,7 +226,7 @@ async def test_trace_policy_scrubs_tracer_not_messages_stream_async() -> None:
     ]
 
     assert streamed == ["model reply", "from node"]
-    _assert_scrubbed_node_run(tracer, model_is_child=ASYNCIO_ACCEPTS_CONTEXT)
+    _assert_scrubbed_node_run(tracer, model_is_child=True)
 
 
 @pytest.mark.anyio
@@ -252,7 +251,7 @@ async def test_trace_policy_scrubs_tracer_not_astream_events() -> None:
         "model reply",
         "from node",
     ]
-    _assert_scrubbed_node_run(tracer, model_is_child=ASYNCIO_ACCEPTS_CONTEXT)
+    _assert_scrubbed_node_run(tracer, model_is_child=True)
 
 
 class _HandlerWithTapMethods(BaseCallbackHandler):

@@ -36,6 +36,8 @@ from langgraph.checkpoint.serde.event_hooks import emit_serde_event
 from langgraph.checkpoint.serde.types import (
     SendProtocol,
     _DeltaSnapshot,
+    _TranscriptRef,
+    _TranscriptWrite,
 )
 from langgraph.store.base import Item
 
@@ -44,7 +46,7 @@ if TYPE_CHECKING:
         AllowedMsgpackModules,
     )
 
-LC_REVIVER = Reviver(allowed_objects="core")
+LC_REVIVER = Reviver(allowed_objects="core", secrets_from_env=False)
 EMPTY_BYTES = b""
 logger = logging.getLogger(__name__)
 
@@ -59,7 +61,7 @@ _warned_unreconstructable_types: set[tuple[str, str]] = set()
 
 
 def _is_safe_json_type(id_list: list[str]) -> bool:
-    """Return True if an lc=2 id refers to a type in SAFE_MSGPACK_TYPES.
+    """Return True if a JSON constructor path refers to a type in SAFE_MSGPACK_TYPES.
 
     Safe types bypass the ``allowed_json_modules`` gate so that old "json" format
     checkpoints (written before the msgpack migration) can be resumed without
@@ -193,15 +195,31 @@ class JsonPlusSerializer(SerializerProtocol):
                 except InvalidModuleError as e:
                     if not is_safe:
                         logger.warning(
-                            "Object %s is not in the deserialization allowlist.\n%s",
+                            "Object %r is not in the deserialization allowlist.\n%s",
                             value["id"],
                             e.message,
                         )
+        elif (
+            value.get("lc", None) == 1
+            and value.get("type", None) == "constructor"
+            and value.get("id", None) is not None
+        ):
+            key = tuple(value["id"])
+            import_path = LC_REVIVER.import_mappings.get(key, key)
+            try:
+                self._check_allowed_json_modules(import_path)
+            except InvalidModuleError as e:
+                logger.warning(
+                    "Object %r is not in the deserialization allowlist.\n%s",
+                    value["id"],
+                    e.message,
+                )
+                return value
 
         return LC_REVIVER(value)
 
     def _revive_lc2(self, value: dict[str, Any]) -> Any:
-        self._check_allowed_json_modules(value)
+        self._check_allowed_json_modules(value["id"])
 
         [*module, name] = value["id"]
         # The `method` field on lc:2 envelopes is intentionally ignored.
@@ -242,8 +260,8 @@ class JsonPlusSerializer(SerializerProtocol):
             )
             return None
 
-    def _check_allowed_json_modules(self, value: dict[str, Any]) -> None:
-        needed = tuple(value["id"])
+    def _check_allowed_json_modules(self, path: Sequence[str]) -> None:
+        needed = tuple(path)
         dotted = ".".join(needed)
         # Safe types (the same set already allowed for msgpack deserialization) are
         # permitted without an explicit allowlist — they are known-safe LangGraph and
@@ -254,7 +272,7 @@ class JsonPlusSerializer(SerializerProtocol):
 
         if not self._allowed_json_modules:
             raise InvalidModuleError(
-                f"Refused to deserialize JSON constructor: {dotted}. "
+                f"Refused to deserialize JSON constructor: {dotted!r}. "
                 "No allowed_json_modules configured.\n\n"
                 "Unblock with ONE of:\n"
                 f"  • JsonPlusSerializer(allowed_json_modules=[{needed!r}, ...])\n"
@@ -269,7 +287,7 @@ class JsonPlusSerializer(SerializerProtocol):
             return
 
         raise InvalidModuleError(
-            f"Refused to deserialize JSON constructor: {dotted}. "
+            f"Refused to deserialize JSON constructor: {dotted!r}. "
             "Symbol is not in the deserialization allowlist.\n\n"
             "Add exactly this symbol to unblock:\n"
             f"  JsonPlusSerializer(allowed_json_modules=[{needed!r}, ...])\n"
@@ -284,10 +302,15 @@ class JsonPlusSerializer(SerializerProtocol):
             return "bytes", obj
         elif isinstance(obj, bytearray):
             return "bytearray", obj
+        elif isinstance(obj, _TranscriptWrite):
+            raise TypeError(_TRANSCRIPT_UNSUPPORTED)
         else:
             try:
                 return "msgpack", _msgpack_enc(obj)
             except ormsgpack.MsgpackEncodeError as exc:
+                # ormsgpack drops the message raised in `_msgpack_default`
+                if "_TranscriptWrite" in str(exc):
+                    raise TypeError(_TRANSCRIPT_UNSUPPORTED) from exc
                 if self.pickle_fallback:
                     return "pickle", pickle.dumps(obj)
                 raise exc
@@ -314,6 +337,14 @@ class JsonPlusSerializer(SerializerProtocol):
 
 # --- msgpack ---
 
+# A saver that stores transcripts replaces each `_TranscriptWrite` with its
+# `_TranscriptRef` before serializing; one that doesn't would store every entry
+# in every checkpoint.
+_TRANSCRIPT_UNSUPPORTED = (
+    "this checkpointer does not store transcripts: it must override "
+    "`get_transcript` and store each `_TranscriptWrite` in `put`"
+)
+
 EXT_CONSTRUCTOR_SINGLE_ARG = 0
 EXT_CONSTRUCTOR_POS_ARGS = 1
 EXT_CONSTRUCTOR_KW_ARGS = 2
@@ -322,11 +353,18 @@ EXT_PYDANTIC_V1 = 4
 EXT_PYDANTIC_V2 = 5
 EXT_NUMPY_ARRAY = 6
 EXT_DELTA_SNAPSHOT = 7
+EXT_TRANSCRIPT_REF = 8
 
 
 def _msgpack_default(obj: Any) -> str | ormsgpack.Ext:
     if isinstance(obj, _DeltaSnapshot):
         return ormsgpack.Ext(EXT_DELTA_SNAPSHOT, _msgpack_enc(obj.value))
+    elif isinstance(obj, _TranscriptRef):
+        return ormsgpack.Ext(
+            EXT_TRANSCRIPT_REF, _msgpack_enc([obj.transcript_id, obj.head])
+        )
+    elif isinstance(obj, _TranscriptWrite):
+        raise TypeError(_TRANSCRIPT_UNSUPPORTED)
     elif hasattr(obj, "model_dump") and callable(obj.model_dump):  # pydantic v2
         return ormsgpack.Ext(
             EXT_PYDANTIC_V2,
@@ -653,7 +691,9 @@ def _create_msgpack_ext_hook(
         return False
 
     def ext_hook(code: int, data: bytes) -> Any:
-        if code == EXT_DELTA_SNAPSHOT:
+        if code == EXT_TRANSCRIPT_REF:
+            return _TranscriptRef(*ormsgpack.unpackb(data))
+        elif code == EXT_DELTA_SNAPSHOT:
             return _DeltaSnapshot(
                 ormsgpack.unpackb(
                     data, ext_hook=ext_hook, option=ormsgpack.OPT_NON_STR_KEYS
@@ -863,6 +903,9 @@ def _msgpack_ext_hook_to_json(code: int, data: bytes) -> Any:
             return arr.reshape(shape, order=order).tolist()
         except Exception:
             return
+    elif code == EXT_TRANSCRIPT_REF:
+        transcript_id, head = ormsgpack.unpackb(data)
+        return {"transcript_id": transcript_id, "head": head}
 
 
 class InvalidModuleError(Exception):

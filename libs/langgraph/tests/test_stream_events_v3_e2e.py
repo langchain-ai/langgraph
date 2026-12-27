@@ -9,7 +9,6 @@ results through a single stream_events(version="v3") / astream_events(version="v
 from __future__ import annotations
 
 import operator
-import sys
 from typing import Annotated, Any
 
 import pytest
@@ -27,12 +26,6 @@ from langgraph.graph import MessagesState, StateGraph
 from langgraph.stream import StreamChannel, StreamTransformer
 from langgraph.stream._types import ProtocolEvent
 from langgraph.types import StreamWriter, interrupt
-
-NEEDS_CONTEXTVARS = pytest.mark.skipif(
-    sys.version_info < (3, 11),
-    reason="Python 3.11+ is required for async contextvars support",
-)
-
 
 # ---------------------------------------------------------------------------
 # State and graph builders
@@ -531,7 +524,6 @@ class TestStreamV2E2EErrors:
 
 
 @pytest.mark.anyio
-@NEEDS_CONTEXTVARS
 class TestStreamV2E2EAsync:
     async def test_all_projections_async(self) -> None:
         """Async run exercises values projection."""

@@ -10,7 +10,10 @@ from langgraph.checkpoint.base import BaseCheckpointSaver, Checkpoint
 from langgraph.checkpoint.base.id import uuid6
 from langgraph.checkpoint.serde.types import _DeltaSnapshot
 
-from langgraph.checkpoint.conformance.spec._delta_fixtures import build_delta_chain
+from langgraph.checkpoint.conformance.spec._delta_fixtures import (
+    build_delta_chain,
+    bump_versions,
+)
 from langgraph.checkpoint.conformance.test_utils import generate_metadata
 
 
@@ -82,6 +85,7 @@ async def test_history_multi_channel(
     tid = str(uuid4())
     configs: list = []
     parent_cfg = None
+    versions: dict[str, int] = {}
 
     for step in range(5):
         config = {"configurable": {"thread_id": tid, "checkpoint_ns": ""}}
@@ -90,19 +94,18 @@ async def test_history_multi_channel(
                 "checkpoint_id"
             ]
         cv: dict = {}
-        cvs: dict = {}
         if step == 1:
             cv["a"] = _DeltaSnapshot("snap_a")
-            cvs["a"] = step + 1
         if step == 3:
             cv["b"] = _DeltaSnapshot("snap_b")
-            cvs["b"] = step + 1
+        # Every step writes both channels, so both move from step 1 on.
+        cvs = bump_versions(versions, ["a", "b"] if step > 0 else [])
         cp = Checkpoint(
             v=1,
             id=str(uuid6(clock_seq=-1)),
             ts="",
             channel_values=cv,
-            channel_versions=cvs,
+            channel_versions=dict(versions),
             versions_seen={},
             updated_channels=None,
         )
@@ -160,6 +163,7 @@ async def test_history_migration_plain_value_as_seed(
     tid = str(uuid4())
     configs: list = []
     parent_cfg = None
+    versions: dict[str, int] = {}
 
     for step in range(4):
         config = {"configurable": {"thread_id": tid, "checkpoint_ns": ""}}
@@ -168,17 +172,17 @@ async def test_history_migration_plain_value_as_seed(
                 "checkpoint_id"
             ]
         cv: dict = {}
-        cvs: dict = {}
         # Step 1: plain value (migration case — old checkpoint before delta)
         if step == 1:
             cv["ch"] = [10, 20, 30]
-            cvs["ch"] = step + 1
+        # Steps 1 and 3 apply the writes stored at steps 0 and 2.
+        cvs = bump_versions(versions, ["ch"] if step in (1, 3) else [])
         cp = Checkpoint(
             v=1,
             id=str(uuid6(clock_seq=-1)),
             ts="",
             channel_values=cv,
-            channel_versions=cvs,
+            channel_versions=dict(versions),
             versions_seen={},
             updated_channels=None,
         )
@@ -216,6 +220,7 @@ async def test_history_seed_ancestor_own_writes_are_replayed(
     tid = str(uuid4())
     configs: list = []
     parent_cfg = None
+    versions: dict[str, int] = {}
 
     # Each step's write is labelled by the role it plays, so the assertion
     # below reads directly rather than by step index.
@@ -235,16 +240,16 @@ async def test_history_seed_ancestor_own_writes_are_replayed(
                 "checkpoint_id"
             ]
         cv: dict = {}
-        cvs: dict = {}
         if step in values_by_step:
             cv["ch"] = values_by_step[step]
-            cvs["ch"] = step + 1
+        # Every step writes, so the version moves on every step after a value.
+        cvs = bump_versions(versions, ["ch"])
         cp = Checkpoint(
             v=1,
             id=str(uuid6(clock_seq=-1)),
             ts="",
             channel_values=cv,
-            channel_versions=cvs,
+            channel_versions=dict(versions),
             versions_seen={},
             updated_channels=None,
         )

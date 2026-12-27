@@ -3,14 +3,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
-import sys
 import threading
 import time
 import weakref
 from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, NamedTuple
 
 from langchain_core.callbacks import BaseCallbackHandler
@@ -51,12 +50,6 @@ from langgraph.runtime import ExecutionInfo, Runtime
 from langgraph.types import Command, PregelExecutableTask, RetryPolicy, TimeoutPolicy
 
 logger = logging.getLogger(__name__)
-SUPPORTS_EXC_NOTES = sys.version_info >= (3, 11)
-# `asyncio.Task.cancelling()` was added in Python 3.11. It reports the number of
-# pending cancel requests on the task: ``0`` means no external code asked us to
-# cancel — so a ``CancelledError`` observed here was raised by the task body
-# itself (the user's node) rather than by pregel cancelling sibling tasks.
-SUPPORTS_TASK_CANCELLING = sys.version_info >= (3, 11)
 
 
 def _timeout_secs(value: float | timedelta) -> float:
@@ -222,7 +215,7 @@ class _TimedAttemptScope:
                     return
                 remaining = self._last_progress + idle_timeout_s - time.monotonic()
             if remaining <= 0:
-                raise asyncio.TimeoutError
+                raise TimeoutError
             await asyncio.sleep(remaining)
 
     def _guard_send(
@@ -325,12 +318,8 @@ def _is_user_raised_cancelled() -> bool:
     signal we use to convert the exception into a regular
     :class:`NodeCancelledError`.
 
-    Returns ``False`` when we can't tell (``cancelling()`` unavailable, or no
-    current task — neither should happen in practice from ``arun_with_retry``)
-    so framework-initiated cancellation continues to propagate unchanged.
+    Returns `False` if there is no current task.
     """
-    if not SUPPORTS_TASK_CANCELLING:
-        return False
     current = asyncio.current_task()
     if current is None:
         return False
@@ -361,7 +350,7 @@ def _start_timed_attempt(
         checkpoint_ns=(
             execution_info.checkpoint_ns if execution_info is not None else None
         ),
-        started_at=datetime.now(timezone.utc),
+        started_at=datetime.now(UTC),
         run_timeout_secs=timeout.run_timeout_secs,
         idle_timeout_secs=timeout.idle_timeout_secs,
         refresh_on=timeout.refresh_on,
@@ -385,7 +374,7 @@ def _finish_timed_attempt(
         _AttemptEvent(
             context=context,
             event="finish",
-            finished_at=datetime.now(timezone.utc),
+            finished_at=datetime.now(UTC),
             status="error" if error is not None else "success",
             error_type=type(error).__name__ if error is not None else None,
             error_message=str(error) if error is not None else None,
@@ -402,7 +391,7 @@ def _emit_progress(
         _AttemptEvent(
             context=context,
             event="progress",
-            progress_at=datetime.now(timezone.utc),
+            progress_at=datetime.now(UTC),
         ),
     )
 
@@ -419,7 +408,7 @@ def _dispatch_observer(
 
 async def _run_timeout_watchdog(run_timeout_s: float) -> None:
     await asyncio.sleep(run_timeout_s)
-    raise asyncio.TimeoutError
+    raise TimeoutError
 
 
 async def _arun_with_timeout(
@@ -490,7 +479,7 @@ async def _arun_with_timeout(
             kind = watchdogs[watchdog]
             try:
                 await watchdog
-            except asyncio.TimeoutError as exc:
+            except TimeoutError as exc:
                 elapsed = time.monotonic() - start
                 scope.close()
                 task.writes.clear()
@@ -659,8 +648,7 @@ def run_with_retry(
             # treating the task as a silent tear-down (LSD-1507).
             raise NodeCancelledError(task.name) from exc
         except Exception as exc:
-            if SUPPORTS_EXC_NOTES:
-                exc.add_note(f"During task with name '{task.name}' and id '{task.id}'")
+            exc.add_note(f"During task with name '{task.name}' and id '{task.id}'")
             if not retry_policy:
                 raise
 
@@ -807,8 +795,7 @@ async def arun_with_retry(
             raise
         except Exception as exc:
             _finish_timed_attempt(config, attempt_ctx, exc)
-            if SUPPORTS_EXC_NOTES:
-                exc.add_note(f"During task with name '{task.name}' and id '{task.id}'")
+            exc.add_note(f"During task with name '{task.name}' and id '{task.id}'")
             if not retry_policy:
                 raise
 

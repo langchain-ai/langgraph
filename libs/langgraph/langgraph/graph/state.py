@@ -16,6 +16,9 @@ from typing import (
     Any,
     Generic,
     Literal,
+    NotRequired,
+    Required,
+    Self,
     TypeVar,
     Union,
     cast,
@@ -30,7 +33,7 @@ from langgraph.cache.base import BaseCache
 from langgraph.checkpoint.base import Checkpoint
 from langgraph.store.base import BaseStore
 from pydantic import BaseModel, TypeAdapter
-from typing_extensions import NotRequired, Required, Self, Unpack, is_typeddict
+from typing_extensions import Unpack, is_typeddict
 
 from langgraph._internal import _serde
 from langgraph._internal._constants import (
@@ -1225,6 +1228,15 @@ class StateGraph(Generic[StateT, ContextT, InputT, OutputT]):
                 the standard `StreamTransformer` constructor shape by
                 accepting `scope` as their first argument. Appended after the
                 built-in stream transformers.
+
+                !!! warning "Deprecated v3 streaming API"
+
+                    `transformers` is deprecated along with
+                    `stream_events(version="v3")` and
+                    `astream_events(version="v3")`, and will be removed in
+                    LangGraph 1.4.0. Use `stream()` or `astream()` with
+                    `stream_mode` and `version="v2"` instead. See the
+                    [migration guide](https://docs.langchain.com/oss/python/migrate/event-streaming).
 
         Returns:
             CompiledStateGraph: The compiled `StateGraph`.

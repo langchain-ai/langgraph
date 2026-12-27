@@ -339,7 +339,7 @@ def _studio_link(
     is_flag=True,
     help="Wait for services to start before returning. Implies --detach",
 )
-@cli.command(help="🚀 Launch Agent Server.")
+@cli.command(help="[Deprecated] 🚀 Launch Agent Server.")
 @log_command
 def up(
     config: pathlib.Path,
@@ -359,6 +359,19 @@ def up(
     image: str | None,
     base_image: str | None,
 ):
+    click.secho(
+        "Warning: `langgraph up` is deprecated and will be removed in a future release. "
+        "For local development, use `langgraph dev` with langgraph-api 0.19.0 or later. "
+        "To run in production, build an image with `langgraph build` and deploy it via "
+        "LangSmith or as a standalone Agent Server.",
+        err=True,
+        fg="yellow",
+    )
+    click.secho(
+        "Starting February 1, 2027, `langgraph up` usage is billed as a self-hosted standalone Agent Server.",
+        err=True,
+        fg="yellow",
+    )
     studio_link = _studio_link(
         port=port,
         studio_url=studio_url,
@@ -853,13 +866,6 @@ def dev(
     try:
         from langgraph_api.cli import run_server  # type: ignore
     except ImportError:
-        py_version_msg = ""
-        if sys.version_info < (3, 11):
-            py_version_msg = (
-                "\n\nNote: The in-mem server requires Python 3.11 or higher to be installed."
-                f" You are currently using Python {sys.version_info.major}.{sys.version_info.minor}."
-                ' Please upgrade your Python version before installing "langgraph-cli[inmem]".'
-            )
         try:
             from importlib import util
 
@@ -868,18 +874,15 @@ def dev(
                     "Required package 'langgraph-api' is not installed.\n"
                     "Please install it with:\n\n"
                     '    pip install -U "langgraph-cli[inmem]"'
-                    f"{py_version_msg}"
                 ) from None
         except ImportError:
             raise click.UsageError(
                 "Could not verify package installation. Please ensure Python is up to date and\n"
                 "langgraph-cli is installed with the 'inmem' extra: pip install -U \"langgraph-cli[inmem]\""
-                f"{py_version_msg}"
             ) from None
         raise click.UsageError(
             "Could not import run_server. This likely means your installation is incomplete.\n"
             "Please ensure langgraph-cli is installed with the 'inmem' extra: pip install -U \"langgraph-cli[inmem]\""
-            f"{py_version_msg}"
         ) from None
 
     config_json = langgraph_cli.config.validate_config_file(pathlib.Path(config))

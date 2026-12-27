@@ -4,7 +4,9 @@ import asyncio
 import concurrent
 import concurrent.futures
 import contextlib
+import os
 import queue
+import sys
 import warnings
 import weakref
 from collections import defaultdict, deque
@@ -24,13 +26,13 @@ from typing import (
     Any,
     Generic,
     Literal,
+    Self,
     cast,
     get_type_hints,
     overload,
 )
 from uuid import UUID, uuid5
 
-from langchain_core._api import beta
 from langchain_core.globals import get_debug
 from langchain_core.runnables import (
     RunnableSequence,
@@ -52,7 +54,7 @@ from langgraph.checkpoint.base import (
 )
 from langgraph.store.base import BaseStore
 from pydantic import BaseModel, TypeAdapter
-from typing_extensions import Self, Unpack, deprecated, is_typeddict
+from typing_extensions import Unpack, deprecated, is_typeddict
 
 from langgraph._internal import _serde
 from langgraph._internal._config import (
@@ -132,6 +134,7 @@ from langgraph.pregel._algo import (
 )
 from langgraph.pregel._call import identifier
 from langgraph.pregel._checkpoint import (
+    TranscriptForks,
     achannels_from_checkpoint,
     acheckpoint_superseded,
     channels_from_checkpoint,
@@ -203,7 +206,7 @@ from langgraph.types import (
     ensure_valid_checkpointer,
 )
 from langgraph.typing import ContextT, InputT, OutputT, StateT
-from langgraph.warnings import LangGraphDeprecatedSinceV10
+from langgraph.warnings import LangGraphDeprecatedSinceV10, LangGraphDeprecatedSinceV13
 
 __all__ = ("NodeBuilder", "Pregel")
 
@@ -452,6 +455,23 @@ def _normalize_stream_transformer_factories(
 
         factories.append(factory)
     return factories
+
+
+_LANGGRAPH_DIR = os.path.dirname(os.path.dirname(__file__)) + os.sep
+
+
+def _stacklevel_outside_langgraph() -> int:
+    """`stacklevel` for the caller's `warnings.warn` that skips langgraph's frames.
+
+    `invoke()` runs `stream()` for its caller, so a fixed `stacklevel` names a
+    langgraph frame, where Python's default filters hide a `DeprecationWarning`.
+    """
+    frame = sys._getframe(1).f_back
+    level = 2
+    while frame is not None and frame.f_code.co_filename.startswith(_LANGGRAPH_DIR):
+        frame = frame.f_back
+        level += 1
+    return level
 
 
 class Pregel(
@@ -732,7 +752,16 @@ class Pregel(
     input_channels: str | Sequence[str]
 
     step_timeout: float | None = None
-    """Maximum time to wait for a step to complete, in seconds."""
+    """Maximum time for a step to complete, in seconds.
+
+    Enforced by `ainvoke()` and `astream()`, which cancel the step's async nodes
+    at the deadline and raise `TimeoutError`. A sync node is not stopped: it keeps
+    running in a worker thread until it returns.
+
+    `invoke()` and `stream()` can't stop a running node, so they raise
+    `TimeoutError` only once the step's nodes return. Using `step_timeout` with
+    them is deprecated and will raise an error in LangGraph 1.4.
+    """
 
     debug: bool
     """Whether to print debug information during execution."""
@@ -1691,6 +1720,7 @@ class Pregel(
             checkpoint = (
                 copy_checkpoint(saved.checkpoint) if saved else empty_checkpoint()
             )
+            transcripts = TranscriptForks(saved.checkpoint if saved else None)
             checkpoint_previous_versions = (
                 saved.checkpoint["channel_versions"].copy() if saved else {}
             )
@@ -1788,7 +1818,8 @@ class Pregel(
                     stored_versions=checkpoint_previous_versions,
                     trigger_to_nodes=self.trigger_to_nodes,
                 )
-                next_config = checkpointer.put(
+                next_config = transcripts.put(
+                    checkpointer,
                     checkpoint_config,
                     next_checkpoint,
                     checkpoint_metadata,
@@ -1864,7 +1895,8 @@ class Pregel(
                         stored_versions=checkpoint_previous_versions,
                         trigger_to_nodes=self.trigger_to_nodes,
                     )
-                    next_config = checkpointer.put(
+                    next_config = transcripts.put(
+                        checkpointer,
                         checkpoint_config,
                         next_checkpoint,
                         checkpoint_metadata,
@@ -2114,7 +2146,8 @@ class Pregel(
                 stored_versions=checkpoint_previous_versions,
                 trigger_to_nodes=self.trigger_to_nodes,
             )
-            next_config = checkpointer.put(
+            next_config = transcripts.put(
+                checkpointer,
                 checkpoint_config,
                 checkpoint,
                 checkpoint_metadata,
@@ -2194,6 +2227,7 @@ class Pregel(
             checkpoint = (
                 copy_checkpoint(saved.checkpoint) if saved else empty_checkpoint()
             )
+            transcripts = TranscriptForks(saved.checkpoint if saved else None)
             checkpoint_previous_versions = (
                 saved.checkpoint["channel_versions"].copy() if saved else {}
             )
@@ -2289,7 +2323,8 @@ class Pregel(
                     stored_versions=checkpoint_previous_versions,
                     trigger_to_nodes=self.trigger_to_nodes,
                 )
-                next_config = await checkpointer.aput(
+                next_config = await transcripts.aput(
+                    checkpointer,
                     checkpoint_config,
                     next_checkpoint,
                     checkpoint_metadata,
@@ -2365,7 +2400,8 @@ class Pregel(
                         stored_versions=checkpoint_previous_versions,
                         trigger_to_nodes=self.trigger_to_nodes,
                     )
-                    next_config = await checkpointer.aput(
+                    next_config = await transcripts.aput(
+                        checkpointer,
                         checkpoint_config,
                         next_checkpoint,
                         checkpoint_metadata,
@@ -2614,7 +2650,8 @@ class Pregel(
                 stored_versions=checkpoint_previous_versions,
                 trigger_to_nodes=self.trigger_to_nodes,
             )
-            next_config = await checkpointer.aput(
+            next_config = await transcripts.aput(
+                checkpointer,
                 checkpoint_config,
                 checkpoint,
                 checkpoint_metadata,
@@ -2855,6 +2892,16 @@ class Pregel(
                 )
             durability = "async" if checkpoint_during else "exit"
 
+        if self.step_timeout:
+            warnings.warn(
+                "Using `step_timeout` with `invoke()` or `stream()` is deprecated "
+                "and will raise an error: they can't stop a running node, so they "
+                "raise `TimeoutError` only once it returns. "
+                "Use `ainvoke()` or `astream()` instead",
+                category=LangGraphDeprecatedSinceV13,
+                stacklevel=_stacklevel_outside_langgraph(),
+            )
+
         if stream_mode is None:
             # if being called as a node in another graph, default to values mode
             # but don't overwrite stream_mode arg if provided
@@ -3073,21 +3120,14 @@ class Pregel(
                     or "custom" in stream_modes
                     or "tools" in stream_modes
                 ):
-                    # we are careful to have a single waiter live at any one time
-                    # because on exit we increment semaphore count by exactly 1
-                    waiter: concurrent.futures.Future | None = None
-                    # because sync futures cannot be cancelled, we instead
-                    # release the stream semaphore on exit, which will cause
-                    # a pending waiter to return immediately
-                    loop.stack.callback(stream._count.release)
+                    # resolved by the stream, so it never occupies a task worker
+                    waiter: concurrent.futures.Future[None] | None = None
 
                     def get_waiter() -> concurrent.futures.Future[None]:
                         nonlocal waiter
                         if waiter is None or waiter.done():
-                            waiter = loop.submit(stream.wait)
-                            return waiter
-                        else:
-                            return waiter
+                            waiter = stream.waiter()
+                        return waiter
 
                 # Similarly to Bulk Synchronous Parallel / Pregel model
                 # computation proceeds in steps, while there are channel updates.
@@ -3645,7 +3685,6 @@ class Pregel(
                 await asyncio.shield(run_manager.on_chain_error(e))
             raise
 
-    @beta(message="The v3 streaming protocol on Pregel is experimental.")
     def _pregel_stream_v3(
         self,
         input: InputT | Command | None,
@@ -3664,10 +3703,6 @@ class Pregel(
         ``subgraphs`` since v3 owns them (``stream_mode`` is derived from the
         transformer mux; ``subgraphs`` is always True so nested namespaces
         flow through scoped muxes).
-
-        !!! warning
-
-            The v3 streaming protocol is experimental and may change.
         """
         parent_ns = _resolve_parent_ns(self.config, config)
         compiled_factories = _normalize_stream_transformer_factories(
@@ -3701,7 +3736,6 @@ class Pregel(
         )
         return GraphRunStream(graph_iter, mux)
 
-    @beta(message="The v3 streaming protocol on Pregel is experimental.")
     async def _apregel_stream_v3(
         self,
         input: InputT | Command | None,
@@ -3720,10 +3754,6 @@ class Pregel(
         ``subgraphs`` since v3 owns them (``stream_mode`` is derived from the
         transformer mux; ``subgraphs`` is always True so nested namespaces
         flow through scoped muxes).
-
-        !!! warning
-
-            The v3 streaming protocol is experimental and may change.
         """
         parent_ns = _resolve_parent_ns(self.config, config)
         compiled_factories = _normalize_stream_transformer_factories(
@@ -3797,9 +3827,12 @@ class Pregel(
         `GraphRunStream` whose typed projections the caller drives by
         iterating — no background thread.
 
-        !!! warning
+        !!! warning "Deprecated v3 streaming API"
 
-            The `version="v3"` API is experimental and may change.
+            `version="v3"` is deprecated and will be removed in LangGraph
+            1.4.0. Use `stream()` with `stream_mode` and `version="v2"`
+            instead. See the
+            [migration guide](https://docs.langchain.com/oss/python/migrate/event-streaming).
 
         Builds a `StreamMux` from the built-in transformers, this
         graph's compile-time `stream_transformers`, and any additional
@@ -3814,9 +3847,8 @@ class Pregel(
             `BaseChatModel.invoke` through the v2 event protocol, so
             the inner v1 handler does not see `on_llm_new_token`
             chunks. The inner stream still yields a finalized message
-            via `on_llm_end`. Use `stream_events(version="v3")` for the
-            inner graph as well, or call `chat_model.stream(...)`
-            explicitly, to get token-level streaming.
+            via `on_llm_end`. Call `chat_model.stream(...)` explicitly
+            to get token-level streaming.
 
         Args:
             input: Graph input.
@@ -3856,6 +3888,13 @@ class Pregel(
             v1/v2 path is not implemented in langchain-core.
         """
         if version == "v3":
+            warnings.warn(
+                '`stream_events(version="v3")` is deprecated. Use `stream()` with '
+                '`stream_mode` and `version="v2"` instead. See '
+                "https://docs.langchain.com/oss/python/migrate/event-streaming",
+                category=LangGraphDeprecatedSinceV13,
+                stacklevel=2,
+            )
             _reject_v3_invariant_kwargs(kwargs)
             return self._pregel_stream_v3(
                 input,
@@ -3906,13 +3945,23 @@ class Pregel(
         limitation as the sync path applies — see `stream_events` for
         details.
 
-        !!! warning
+        !!! warning "Deprecated v3 streaming API"
 
-            The `version="v3"` API is experimental and may change.
+            `version="v3"` is deprecated and will be removed in LangGraph
+            1.4.0. Use `astream()` with `stream_mode` and `version="v2"`
+            instead. See the
+            [migration guide](https://docs.langchain.com/oss/python/migrate/event-streaming).
 
         See `stream_events` for full argument and return documentation.
         """
         if version == "v3":
+            warnings.warn(
+                '`astream_events(version="v3")` is deprecated. Use `astream()` with '
+                '`stream_mode` and `version="v2"` instead. See '
+                "https://docs.langchain.com/oss/python/migrate/event-streaming",
+                category=LangGraphDeprecatedSinceV13,
+                stacklevel=2,
+            )
             _reject_v3_invariant_kwargs(kwargs)
             return self._apregel_stream_v3(
                 input,

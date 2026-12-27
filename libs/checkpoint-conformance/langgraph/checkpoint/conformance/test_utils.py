@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
 
@@ -27,7 +27,7 @@ def generate_checkpoint(
     return Checkpoint(
         v=1,
         id=checkpoint_id or str(uuid6(clock_seq=-1)),
-        ts=datetime.now(timezone.utc).isoformat(),
+        ts=datetime.now(UTC).isoformat(),
         channel_values=channel_values if channel_values is not None else {},
         channel_versions=channel_versions if channel_versions is not None else {},
         versions_seen=versions_seen if versions_seen is not None else {},

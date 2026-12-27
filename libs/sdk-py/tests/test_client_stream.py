@@ -2,17 +2,21 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, assert_type
 
 import httpx
-import orjson
+import meteorjson as orjson
 import pytest
-from typing_extensions import assert_type
 
 from langgraph_sdk._async.runs import _wrap_stream_v2
 from langgraph_sdk._shared.utilities import _sse_to_v2_dict
 from langgraph_sdk._sync.runs import _wrap_stream_v2_sync
-from langgraph_sdk.client import HttpClient, SyncHttpClient
+from langgraph_sdk.client import (
+    HttpClient,
+    RunsClient,
+    SyncHttpClient,
+    SyncRunsClient,
+)
 from langgraph_sdk.errors import InternalServerError, NotFoundError
 from langgraph_sdk.schema import (
     CheckpointPayload,
@@ -20,6 +24,8 @@ from langgraph_sdk.schema import (
     CustomStreamPart,
     DebugPayload,
     DebugStreamPart,
+    GapPayload,
+    GapStreamPart,
     MetadataStreamPart,
     RunMetadataPayload,
     StreamPart,
@@ -1099,6 +1105,86 @@ async def test_async_run_check_sends_caller_headers_and_accepts_json_without_bod
     _assert_run_check_headers(seen)
 
 
+# --- gap events reach callers, also after the SDK reconnects ---
+
+EXPIRED = b'event: gap\ndata: {"reason": "expired"}\n\n'
+TOO_LARGE = (
+    b'id: 2\nevent: gap\ndata: {"reason": "too_large", "mode": "messages|sub:1"}\n\n'
+)
+
+
+def _gap_steps(stream_cls: type) -> list[Step]:
+    """The stream drops; its rejoin opens with a gap and has another mid-stream."""
+    return [
+        _ok(stream_cls, [_event(0)], drop=True, location=RUN_STREAM),
+        _ok(stream_cls, [EXPIRED, _event(1), TOO_LARGE, END]),
+    ]
+
+
+GAP_PARTS = [
+    ("values", 0),
+    ("gap", {"reason": "expired"}),
+    ("values", 1),
+    ("gap", {"reason": "too_large", "mode": "messages|sub:1"}),
+    ("end", None),
+]
+
+GAP_PARTS_V2 = [
+    {"type": "gap", "ns": [], "data": {"reason": "expired"}, "interrupts": []},
+    {
+        "type": "gap",
+        "ns": [],
+        "data": {"reason": "too_large", "mode": "messages|sub:1"},
+        "interrupts": [],
+    },
+]
+
+
+@pytest.mark.usefixtures("no_sleep")
+def test_sync_stream_keeps_gaps_after_a_reconnect():
+    parts, _ = _run_sync(_gap_steps(ListByteStream))
+    assert [(p.event, p.data) for p in parts] == GAP_PARTS
+
+
+@pytest.mark.usefixtures("no_sleep")
+async def test_async_stream_keeps_gaps_after_a_reconnect():
+    parts, _ = await _run_async(_gap_steps(AsyncListByteStream))
+    assert [(p.event, p.data) for p in parts] == GAP_PARTS
+
+
+@pytest.mark.usefixtures("no_sleep")
+def test_sync_v2_stream_types_gaps_after_a_reconnect():
+    handler, _ = _scripted(_gap_steps(ListByteStream))
+    with httpx.Client(
+        transport=httpx.MockTransport(handler), base_url="https://example.com"
+    ) as client:
+        parts = list(
+            SyncRunsClient(SyncHttpClient(client)).stream("t1", "a", version="v2")
+        )
+    gaps: list[GapStreamPart] = [p for p in parts if p["type"] == "gap"]
+    assert gaps == GAP_PARTS_V2
+
+
+@pytest.mark.usefixtures("no_sleep")
+async def test_async_v2_stream_types_gaps_after_a_reconnect():
+    sync_handler, _ = _scripted(_gap_steps(AsyncListByteStream))
+
+    async def handler(request):
+        return sync_handler(request)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="https://example.com"
+    ) as client:
+        parts = [
+            p
+            async for p in RunsClient(HttpClient(client)).stream(
+                "t1", "a", version="v2"
+            )
+        ]
+    gaps: list[GapStreamPart] = [p for p in parts if p["type"] == "gap"]
+    assert gaps == GAP_PARTS_V2
+
+
 # --- _sse_to_v2_dict conversion ---
 
 
@@ -1272,3 +1358,6 @@ def _check_v2_type_narrowing(part: StreamPartV2) -> None:
     elif part["type"] == "metadata":
         assert_type(part, MetadataStreamPart)
         assert_type(part["data"], RunMetadataPayload)
+    elif part["type"] == "gap":
+        assert_type(part, GapStreamPart)
+        assert_type(part["data"], GapPayload)

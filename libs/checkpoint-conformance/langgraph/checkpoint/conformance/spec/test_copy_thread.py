@@ -104,9 +104,14 @@ async def test_copy_thread_preserves_metadata(
         sorted(dst_tuples, key=lambda t: t.metadata.get("step", 0)),
         strict=True,
     ):
-        for key in s.metadata:
+        for key in generate_metadata():
             assert s.metadata.get(key) == d.metadata.get(key), (
                 f"metadata[{key!r}] mismatch: {s.metadata.get(key)!r} != {d.metadata.get(key)!r}"
+            )
+        # A saver may add `thread_id` itself; on a copy it names the new thread.
+        if "thread_id" in d.metadata:
+            assert d.metadata["thread_id"] == dst, (
+                f"metadata['thread_id'] is {d.metadata['thread_id']!r}, expected {dst!r}"
             )
 
 

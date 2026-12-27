@@ -1,4 +1,6 @@
-from typing_extensions import NotRequired, Required, TypedDict
+from typing import NotRequired, Required
+
+from typing_extensions import TypedDict
 
 from langgraph.graph import StateGraph
 from langgraph.managed import RemainingSteps

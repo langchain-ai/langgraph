@@ -8,9 +8,8 @@ from __future__ import annotations
 
 import copy
 import operator
-import sys
 from dataclasses import dataclass
-from typing import Annotated, Any, TypeVar
+from typing import Annotated, Any, TypeVar, assert_type
 
 import pytest
 from langchain_core.language_models.chat_model_stream import (
@@ -20,7 +19,7 @@ from langchain_core.language_models.chat_model_stream import (
 from langchain_core.messages import AIMessage, BaseMessage
 from langgraph.checkpoint.memory import InMemorySaver
 from pydantic import BaseModel, ValidationError
-from typing_extensions import TypedDict, assert_type
+from typing_extensions import TypedDict
 
 from langgraph._internal._constants import INTERRUPT
 from langgraph.constants import END, START
@@ -60,11 +59,6 @@ from langgraph.types import (
     interrupt,
 )
 from tests.fake_chat import FakeChatModel
-
-NEEDS_CONTEXTVARS = pytest.mark.skipif(
-    sys.version_info < (3, 11),
-    reason="Python 3.11+ is required for async contextvars support",
-)
 
 # --- state and graph builders ---
 
@@ -589,7 +583,6 @@ class TestV2StreamAsync:
             assert isinstance(metadata, dict)
             assert "langgraph_node" in metadata
 
-    @NEEDS_CONTEXTVARS
     @pytest.mark.anyio
     async def test_custom(self) -> None:
         graph = _make_custom_graph()
@@ -724,7 +717,6 @@ class TestV2InvokeAsync:
         assert result["value"] == "x_a_b"
         assert result["items"] == ["a", "b"]
 
-    @NEEDS_CONTEXTVARS
     @pytest.mark.anyio
     async def test_ainvoke_v2_graph_output_with_interrupts(self) -> None:
         def my_node(state: SimpleState) -> dict[str, Any]:

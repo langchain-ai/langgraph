@@ -1,6 +1,4 @@
-from typing import Any, Literal, TypedDict
-
-from typing_extensions import Required
+from typing import Any, Literal, Required, TypedDict
 
 Distros = Literal["debian", "wolfi", "bookworm"]
 MiddlewareOrders = Literal["auth_first", "middleware_first"]

@@ -771,6 +771,105 @@ async def test_tool_node_reraises_invalid_resume_async(
     assert result["messages"][-1].content == "approved=True"
 
 
+class _Notes(TypedDict):
+    topic: str
+
+
+def _note_taker() -> Any:
+    """A graph for a tool to run, as a Deep Agents subagent is run."""
+    return (
+        StateGraph(_Notes)
+        .add_node("note", lambda state: {"topic": state["topic"]})
+        .add_edge(START, "note")
+        .compile()
+    )
+
+
+# A tool runs its graph with metadata of its own, as Deep Agents does.
+_RUN_CONFIG: RunnableConfig = {"metadata": {"lc_subagent_tool_call_id": "own"}}
+
+
+def _research_two_topics() -> dict[str, Any]:
+    return {
+        "messages": [
+            AIMessage(
+                "",
+                tool_calls=[
+                    ToolCall(name="research", args={"topic": t}, id=f"call_{t}")
+                    for t in ("apples", "bananas")
+                ],
+            )
+        ]
+    }
+
+
+def _named_calls(
+    checkpoints: list[Any],
+) -> tuple[set[str | None], set[tuple[str | None, str]]]:
+    """The tool call ids the parent's checkpoints name, and the (call id, topic)
+    pairs the tools' graphs' checkpoints name."""
+    parent: set[str | None] = set()
+    tools: set[tuple[str | None, str]] = set()
+    for c in checkpoints:
+        call = c.metadata.get("lc_tool_call_id")
+        if not c.config["configurable"]["checkpoint_ns"]:
+            parent.add(call)
+        elif topic := c.checkpoint["channel_values"].get("topic"):
+            tools.add((call, topic))
+    return parent, tools
+
+
+def test_tool_node_names_the_tool_call_in_the_checkpoints_of_graphs_tools_run(
+    sync_checkpointer: BaseCheckpointSaver,
+) -> None:
+    note_taker = _note_taker()
+
+    @dec_tool
+    def research(topic: str) -> str:
+        """Research a topic."""
+        note_taker.invoke({"topic": topic}, _RUN_CONFIG)
+        return topic
+
+    graph = (
+        StateGraph(MessagesState)
+        .add_node("tools", ToolNode([research]))
+        .add_edge(START, "tools")
+        .compile(checkpointer=sync_checkpointer)
+    )
+    config: RunnableConfig = {"configurable": {"thread_id": "1"}}
+    graph.invoke(_research_two_topics(), config)
+
+    parent, tools = _named_calls(list(sync_checkpointer.list(config)))
+    assert parent == {None}
+    assert tools == {("call_apples", "apples"), ("call_bananas", "bananas")}
+
+
+async def test_tool_node_names_the_tool_call_in_the_checkpoints_of_graphs_tools_run_async(
+    async_checkpointer: BaseCheckpointSaver,
+) -> None:
+    note_taker = _note_taker()
+
+    @dec_tool
+    async def research(topic: str) -> str:
+        """Research a topic."""
+        await note_taker.ainvoke({"topic": topic}, _RUN_CONFIG)
+        return topic
+
+    graph = (
+        StateGraph(MessagesState)
+        .add_node("tools", ToolNode([research]))
+        .add_edge(START, "tools")
+        .compile(checkpointer=async_checkpointer)
+    )
+    config: RunnableConfig = {"configurable": {"thread_id": "1"}}
+    await graph.ainvoke(_research_two_topics(), config)
+
+    checkpoints = [c async for c in async_checkpointer.alist(config)]
+    parent, tools = _named_calls(checkpoints)
+    assert parent == {None}
+    assert tools == {("call_apples", "apples"), ("call_bananas", "bananas")}
+
+
 @pytest.mark.parametrize("input_type", ["dict", "tool_calls"])
 async def test_tool_node_command(input_type: str) -> None:
 

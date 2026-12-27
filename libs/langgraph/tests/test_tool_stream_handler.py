@@ -288,11 +288,18 @@ class TestSyncGraphSyncTool:
             inner.invoke({"messages": []}, control=control)
             return "unreachable"
 
-        graph = _build_graph(_caller_sync("drained", {}), [drained])
+        # a checkpointer lets the inner graph drain: one that can't resume
+        # finishes instead
+        graph = _build_graph(
+            _caller_sync("drained", {}), [drained], checkpointer=InMemorySaver()
+        )
         chunks: list = []
         with pytest.raises(GraphDrained):
             for chunk in graph.stream(
-                {"messages": []}, stream_mode=["tools"], subgraphs=True
+                {"messages": []},
+                {"configurable": {"thread_id": "drained-tool"}},
+                stream_mode=["tools"],
+                subgraphs=True,
             ):
                 chunks.append(chunk)
 

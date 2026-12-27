@@ -222,9 +222,9 @@ async def test_put_parent_config(saver: BaseCheckpointSaver) -> None:
     tup = await saver.aget_tuple(stored2)
     assert tup is not None
     assert tup.parent_config is not None
-    assert (
-        tup.parent_config["configurable"]["checkpoint_id"]
-        == stored1["configurable"]["checkpoint_id"]
+    # str(): savers may return ids as UUID objects.
+    assert str(tup.parent_config["configurable"]["checkpoint_id"]) == str(
+        stored1["configurable"]["checkpoint_id"]
     )
 
 

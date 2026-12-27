@@ -2,16 +2,14 @@
 
 import math
 from collections import Counter, defaultdict
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from statistics import fmean
 from typing import Any
 
 
 def _timestamp(value: str) -> datetime:
     timestamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    return timestamp.replace(tzinfo=timestamp.tzinfo or timezone.utc).astimezone(
-        timezone.utc
-    )
+    return timestamp.replace(tzinfo=timestamp.tzinfo or UTC).astimezone(UTC)
 
 
 def _iso(value: datetime) -> str:
