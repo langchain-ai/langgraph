@@ -126,6 +126,8 @@ def _warn_invalid_state_schema(schema: type[Any] | Any) -> None:
 
 
 def _get_node_name(node: StateNode[Any, ContextT]) -> str:
+    if isinstance(node, Runnable):
+        return node.get_name()
     try:
         return getattr(node, "__name__", node.__class__.__name__)
     except AttributeError:

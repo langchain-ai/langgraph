@@ -371,3 +371,24 @@ def test_is_field_channel() -> None:
     # No channel cases
     assert _is_field_channel(int) is None
     assert _is_field_channel(Annotated[int, "just_metadata"]) is None
+
+
+def test_add_sequence_runnable_names() -> None:
+    """StateGraph.add_sequence preserves Runnable names just like add_node."""
+    from langchain_core.runnables import RunnableLambda
+
+    from langgraph.graph import START, StateGraph
+
+    class Counter(TypedDict):
+        count: int
+
+    increment = RunnableLambda(
+        lambda state: {"count": state["count"] + 1}, name="increment"
+    )
+    double = RunnableLambda(
+        lambda state: {"count": state["count"] * 2}, name="double"
+    )
+
+    graph = StateGraph(Counter).add_sequence([increment, double])
+    graph.add_edge(START, "increment")
+    assert graph.compile().invoke({"count": 2}) == {"count": 6}
