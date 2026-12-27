@@ -33,6 +33,7 @@ from langgraph._internal._constants import (
     CONFIG_KEY_TASK_ID,
     CONFIG_KEY_THREAD_ID,
     CONFIG_KEY_TIMED_ATTEMPT_OBSERVER,
+    ERROR_SOURCE_NODE,
 )
 from langgraph._internal._runnable import RunnableCallable
 from langgraph._internal._timeout import coerce_timeout_policy
@@ -57,6 +58,7 @@ from langgraph.pregel._retry import (
     arun_with_retry,
     run_with_retry,
 )
+from langgraph.pregel._runner import FuturesDict
 from langgraph.pregel.protocol import StreamProtocol
 from langgraph.runtime import DEFAULT_RUNTIME, ExecutionInfo, Runtime
 from langgraph.types import (
@@ -2715,6 +2717,106 @@ def test_set_node_defaults_combined_retry_and_error_handler():
     assert result["foo"] == "handled"
     assert attempts == 2
     assert captured["error"] == "Always fails"
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["invoke", "ainvoke"])
+@pytest.mark.parametrize("parallel", [False, True], ids=["single", "parallel"])
+@pytest.mark.anyio
+async def test_error_handler_waits_for_successful_marker_write(asynchronous, parallel):
+    """After a failed marker write, resume can safely retry the node and its handler."""
+
+    class State(TypedDict):
+        value: str
+
+    class FailOnce(InMemorySaver):
+        fail = True
+
+        def put_writes(self, config, writes, task_id, task_path=""):
+            if self.fail and any(ch == ERROR_SOURCE_NODE for ch, _ in writes):
+                self.fail = False
+                raise OSError("could not save failure")
+            super().put_writes(config, writes, task_id, task_path)
+
+    handled = []
+
+    def fail(state):
+        raise ValueError("node failed")
+
+    def handle(state):
+        handled.append(state["value"])
+        return {"value": "recovered"}
+
+    saver = FailOnce()
+    graph = (
+        StateGraph(State)
+        .add_node("fail", fail, error_handler=handle)
+        .add_edge(START, "fail")
+    )
+    if parallel:
+        graph.add_node("sibling", lambda state: {}).add_edge(START, "sibling")
+    config = {"configurable": {"thread_id": "retry-write"}}
+
+    async def run(data):
+        app = graph.compile(checkpointer=saver)
+        if asynchronous:
+            return await app.ainvoke(data, config, durability="sync")
+        return app.invoke(data, config, durability="sync")
+
+    with pytest.raises(OSError, match="could not save failure"):
+        await run({"value": "input"})
+    assert not handled
+    assert await run(None) == {"value": "recovered"}
+    assert handled == ["input"]
+
+
+@pytest.mark.anyio
+async def test_handler_does_not_overtake_delayed_commit(monkeypatch):
+    """An already finished task can be observed before its done callback runs."""
+
+    class State(TypedDict):
+        value: str
+
+    order = []
+    original = FuturesDict.on_done
+
+    def delayed(self, task, future):
+        if task.name == "fail":
+            loop = asyncio.get_running_loop()
+            loop.call_soon(loop.call_soon, original, self, task, future)
+        else:
+            original(self, task, future)
+
+    class Recorder(InMemorySaver):
+        async def aput_writes(self, config, writes, task_id, task_path=""):
+            marker = any(ch == ERROR_SOURCE_NODE for ch, _ in writes)
+            if marker:
+                await asyncio.sleep(0)  # Let a prematurely scheduled handler run.
+            await super().aput_writes(config, writes, task_id, task_path)
+            if marker:
+                order.append("saved")
+
+    async def fail(state):
+        raise ValueError("failure")
+
+    async def handle(state):
+        order.append("handled")
+        return {"value": "recovered"}
+
+    monkeypatch.setattr(FuturesDict, "on_done", delayed)
+    graph = (
+        StateGraph(State)
+        .add_node("fail", fail, error_handler=handle)
+        .add_node("sibling", lambda state: {})
+        .add_edge(START, "fail")
+        .add_edge(START, "sibling")
+        .compile(checkpointer=Recorder())
+    )
+    await graph.ainvoke(
+        {"value": "input"},
+        {"configurable": {"thread_id": "delayed"}},
+        durability="sync",
+    )
+    assert order == ["saved", "handled"]
 
 
 def test_error_handler_resumes_after_crash():

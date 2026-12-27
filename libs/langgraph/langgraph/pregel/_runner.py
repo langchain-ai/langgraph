@@ -104,6 +104,16 @@ class FuturesDict(Generic[F, E], dict[F, PregelExecutableTask | None]):
         self.counter = 0
         self.done: set[F] = set()
         self.failed: set[F] = set()
+        self._error_commits: dict[F, concurrent.futures.Future[None]] = {}
+
+    def error_commit(self, fut: F) -> concurrent.futures.Future[None]:
+        # wait() may observe a failed task before its done callback has even
+        # started. Only the callback commits. Its completion means the marker
+        # write is registered with the loop, not necessarily durable yet.
+        with self.lock:
+            if fut not in self._error_commits:
+                self._error_commits[fut] = concurrent.futures.Future()
+            return self._error_commits[fut]
 
     def __setitem__(
         self,
@@ -123,9 +133,18 @@ class FuturesDict(Generic[F, E], dict[F, PregelExecutableTask | None]):
         fut: F,
     ) -> None:
         # Called automatically by future.add_done_callback registered in __setitem__.
+        exc = _exception(fut)
+        commit = self.error_commit(fut) if exc is not None else None
         try:
             if cb := self.callback():
-                cb(task, _exception(fut))
+                cb(task, exc)
+        except BaseException as err:
+            if commit is not None:
+                commit.set_exception(err)
+            raise
+        else:
+            if commit is not None:
+                commit.set_result(None)
         finally:
             with self.lock:
                 self.done.add(fut)
@@ -314,6 +333,11 @@ class PregelRunner:
                     SKIP_RERAISE_SET.add(fut)
                     handled_futures.add(fut)
                     if self.schedule_error_handler is not None:
+                        futures.error_commit(fut).result(
+                            timeout=max(0, end_time - time.monotonic())
+                            if end_time
+                            else None
+                        )
                         if handler_task := self.schedule_error_handler(task, task_exc):
                             handler_fut = self.submit()(  # type: ignore[misc]
                                 run_with_retry,
@@ -516,6 +540,14 @@ class PregelRunner:
                     SKIP_RERAISE_SET.add(fut)
                     handled_futures.add(fut)
                     if self.aschedule_error_handler is not None:
+                        await asyncio.wait_for(
+                            asyncio.shield(
+                                asyncio.wrap_future(futures.error_commit(fut))
+                            ),
+                            timeout=max(0, end_time - loop.time())
+                            if end_time
+                            else None,
+                        )
                         if handler_task := await self.aschedule_error_handler(
                             task, task_exc
                         ):

@@ -1849,9 +1849,11 @@ class SyncPregelLoop(PregelLoop, AbstractContextManager):
         if not handler_node:
             return None
         # ensure error + ERROR_SOURCE_NODE writes are durable before handler runs
-        if self._error_handler_write_futs:
-            futs, self._error_handler_write_futs = self._error_handler_write_futs, []
-            concurrent.futures.wait(futs)
+        # Done callbacks can still append sibling writes from worker threads.
+        # Drain in place so none are left on a detached list. Unlike wait(),
+        # result() also propagates a failed write before any handler side effects.
+        while self._error_handler_write_futs:
+            self._error_handler_write_futs.pop().result()
         handler_task = prepare_node_error_handler_task(
             failed_task,
             handler_node_name=handler_node,
