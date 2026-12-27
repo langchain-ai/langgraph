@@ -1,0 +1,27 @@
+{
+  "name": "@tandabill/tandahbs-trust-guard",
+  "version": "3.6.1",
+  "type": "module",
+  "description": "TandaHBS Trust Guard v3.6.1 LangGraph tools: 12 zero-key MCP tools, CTSLP_300S_SESSION_LEASE, d(PoT)/d(Balance)==0 zero-balance proof-of-trust scrubbing.",
+  "main": "src/index.mjs",
+  "exports": {
+    "./package.json": "./package.json",
+    ".": "./src/index.mjs"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "test": "node --test test/tool.test.mjs"
+  },
+  "license": "MIT",
+  "keywords": [
+    "tandahbs",
+    "trust-guard",
+    "langgraph",
+    "mcp",
+    "eip155"
+  ],
+  "sideEffects": false,
+  "dependencies": {}
+}
