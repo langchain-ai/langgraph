@@ -953,6 +953,11 @@ class PregelLoop:
             )
             if handler_task is not None:
                 self.tasks[handler_task.id] = handler_task
+                # The handler may already have run and committed its writes in a
+                # prior run; restore them so the runner skips it (non-empty writes)
+                # instead of re-executing it and duplicating its side effects.
+                # No-op when the handler never ran (no matching pending write).
+                self._reapply_writes_to_succeeded_nodes({handler_task.id: handler_task})
 
     def _pending_interrupts(self) -> set[str]:
         """Return the ids of interrupts that are still waiting for an answer."""
