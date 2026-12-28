@@ -60,6 +60,7 @@ from typing import (
     get_type_hints,
 )
 
+from langchain_core.callbacks import AsyncCallbackManager, CallbackManager
 from langchain_core.messages import (
     AIMessage,
     AnyMessage,
@@ -986,6 +987,24 @@ class ToolNode(RunnableCallable):
         # Validate tool exists when we actually need to execute it
         if tool is None:
             if invalid_tool_message := self._validate_tool_call(call):
+                # Fire tool callbacks for the rejected call so callback-based
+                # tracing can see hallucinated tool calls, consistent with the
+                # invalid-arguments path where `tool.invoke` emits
+                # `on_tool_start` / `on_tool_error`.
+                error = ValueError(str(invalid_tool_message.content))
+                callback_manager = CallbackManager.configure(
+                    inheritable_callbacks=config.get("callbacks"),
+                    inheritable_tags=config.get("tags"),
+                    inheritable_metadata=config.get("metadata"),
+                )
+                run_manager = callback_manager.on_tool_start(
+                    {"name": call["name"]},
+                    str(call["args"]),
+                    name=call["name"],
+                    inputs=call["args"],
+                    tool_call_id=call.get("id"),
+                )
+                run_manager.on_tool_error(error)
                 return invalid_tool_message
             # This should never happen if validation works correctly
             msg = f"Tool {call['name']} is not registered with ToolNode"
@@ -1146,6 +1165,24 @@ class ToolNode(RunnableCallable):
         # Validate tool exists when we actually need to execute it
         if tool is None:
             if invalid_tool_message := self._validate_tool_call(call):
+                # Fire tool callbacks for the rejected call so callback-based
+                # tracing can see hallucinated tool calls, consistent with the
+                # invalid-arguments path where `tool.invoke` emits
+                # `on_tool_start` / `on_tool_error`.
+                error = ValueError(str(invalid_tool_message.content))
+                callback_manager = AsyncCallbackManager.configure(
+                    inheritable_callbacks=config.get("callbacks"),
+                    inheritable_tags=config.get("tags"),
+                    inheritable_metadata=config.get("metadata"),
+                )
+                run_manager = await callback_manager.on_tool_start(
+                    {"name": call["name"]},
+                    str(call["args"]),
+                    name=call["name"],
+                    inputs=call["args"],
+                    tool_call_id=call.get("id"),
+                )
+                await run_manager.on_tool_error(error)
                 return invalid_tool_message
             # This should never happen if validation works correctly
             msg = f"Tool {call['name']} is not registered with ToolNode"

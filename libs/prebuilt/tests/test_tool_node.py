@@ -14,6 +14,7 @@ from typing import (
 from unittest.mock import Mock
 
 import pytest
+from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.messages import (
     AIMessage,
     AnyMessage,
@@ -84,6 +85,22 @@ def _create_config_with_runtime(store: BaseStore | None = None) -> RunnableConfi
         RunnableConfig with __pregel_runtime in configurable dict.
     """
     return {"configurable": {"__pregel_runtime": _create_mock_runtime(store)}}
+
+
+class _RecordingCallbackHandler(BaseCallbackHandler):
+    """Record tool callback events for assertions."""
+
+    def __init__(self) -> None:
+        self.events: list[tuple[str, str]] = []
+
+    def on_tool_start(
+        self, serialized: dict[str, Any] | None, input_str: str, **kwargs: Any
+    ) -> None:
+        name = serialized.get("name") if isinstance(serialized, dict) else None
+        self.events.append(("start", str(name)))
+
+    def on_tool_error(self, error: BaseException, **kwargs: Any) -> None:
+        self.events.append(("error", str(error)))
 
 
 def tool1(some_val: int, some_other_val: str) -> str:
@@ -269,6 +286,62 @@ async def test_tool_node_tool_call_input() -> None:
             status="error",
         ),
     ]
+
+
+def test_unknown_tool_fires_tool_callbacks() -> None:
+    handler = _RecordingCallbackHandler()
+    config = _create_config_with_runtime()
+    config["callbacks"] = [handler]
+    result = ToolNode([tool1]).invoke(
+        [
+            {
+                "name": "tool2",
+                "args": {"some_val": 1, "some_other_val": "bar"},
+                "id": "some 1",
+                "type": "tool_call",
+            }
+        ],
+        config=config,
+    )
+    assert result["messages"] == [
+        ToolMessage(
+            content="Error: tool2 is not a valid tool, try one of [tool1].",
+            name="tool2",
+            tool_call_id="some 1",
+            status="error",
+        )
+    ]
+    assert [event[0] for event in handler.events] == ["start", "error"]
+    assert handler.events[0][1] == "tool2"
+    assert "tool2 is not a valid tool" in handler.events[1][1]
+
+
+async def test_unknown_tool_fires_tool_callbacks_async() -> None:
+    handler = _RecordingCallbackHandler()
+    config = _create_config_with_runtime()
+    config["callbacks"] = [handler]
+    result = await ToolNode([tool1]).ainvoke(
+        [
+            {
+                "name": "tool2",
+                "args": {"some_val": 1, "some_other_val": "bar"},
+                "id": "some 1",
+                "type": "tool_call",
+            }
+        ],
+        config=config,
+    )
+    assert result["messages"] == [
+        ToolMessage(
+            content="Error: tool2 is not a valid tool, try one of [tool1].",
+            name="tool2",
+            tool_call_id="some 1",
+            status="error",
+        )
+    ]
+    assert [event[0] for event in handler.events] == ["start", "error"]
+    assert handler.events[0][1] == "tool2"
+    assert "tool2 is not a valid tool" in handler.events[1][1]
 
 
 def test_tool_node_error_handling_default_invocation() -> None:
