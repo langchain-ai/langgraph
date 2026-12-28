@@ -906,7 +906,7 @@ def create_checkpoint(
     return Checkpoint(
         v=LATEST_VERSION,
         ts=ts,
-        id=id or str(uuid6(clock_seq=step)),
+        id=id or str(uuid6(clock_seq=step, after=checkpoint["id"])),
         channel_values=values,
         channel_versions=checkpoint["channel_versions"],
         versions_seen=checkpoint["versions_seen"],

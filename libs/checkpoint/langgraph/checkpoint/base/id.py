@@ -76,7 +76,12 @@ def _subsec_decode(value: int) -> int:
     return -(-value * 10**6 // 2**20)
 
 
-def uuid6(node: int | None = None, clock_seq: int | None = None) -> UUID:
+def uuid6(
+    node: int | None = None,
+    clock_seq: int | None = None,
+    *,
+    after: str | UUID | None = None,
+) -> UUID:
     r"""UUID version 6 is a field-compatible version of UUIDv1, reordered for
     improved DB locality. It is expected that UUIDv6 will primarily be
     used in contexts where there are existing v1 UUIDs. Systems that do
@@ -85,7 +90,12 @@ def uuid6(node: int | None = None, clock_seq: int | None = None) -> UUID:
     If 'node' is not given, a random 48-bit number is chosen.
 
     If 'clock_seq' is given, it is used as the sequence number;
-    otherwise a random 14-bit sequence number is chosen."""
+    otherwise a random 14-bit sequence number is chosen.
+
+    If 'after' is a UUIDv6, the result sorts after it even when this
+    process's clock is behind the clock that generated 'after' (for
+    example, a checkpoint loaded by a later process). A value that is
+    not a UUIDv6 is ignored."""
 
     global _last_v6_timestamp
 
@@ -93,6 +103,13 @@ def uuid6(node: int | None = None, clock_seq: int | None = None) -> UUID:
     # 0x01b21dd213814000 is the number of 100-ns intervals between the
     # UUID epoch 1582-10-15 00:00:00 and the Unix epoch 1970-01-01 00:00:00.
     timestamp = nanoseconds // 100 + 0x01B21DD213814000
+    if after is not None:
+        try:
+            previous = after if isinstance(after, UUID) else UUID(after)
+        except ValueError:
+            previous = None
+        if previous is not None and previous.version == 6:
+            timestamp = max(timestamp, previous.time + 1)
     if _last_v6_timestamp is not None and timestamp <= _last_v6_timestamp:
         timestamp = _last_v6_timestamp + 1
     _last_v6_timestamp = timestamp
