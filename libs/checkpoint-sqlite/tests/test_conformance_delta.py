@@ -1,4 +1,4 @@
-"""Run delta-channel conformance capabilities against AsyncSqliteSaver."""
+"""Run channel history conformance capabilities against AsyncSqliteSaver."""
 
 from __future__ import annotations
 
@@ -10,19 +10,13 @@ from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
 
 @pytest.mark.asyncio
-async def test_delta_channel_conformance():
+@pytest.mark.parametrize("capability", ["delta_channel_history", "transcript"])
+async def test_channel_conformance(capability: str) -> None:
     @checkpointer_test(name="AsyncSqliteSaver")
     async def sqlite_saver():
         async with AsyncSqliteSaver.from_conn_string(":memory:") as saver:
             yield saver
 
-    report = await validate(
-        sqlite_saver,
-        capabilities={
-            "delta_channel_history",
-        },
-    )
-    for cap, result in report.results.items():
-        if result.passed is False:
-            details = "\n".join(result.failures or [])
-            pytest.fail(f"Capability {cap} failed:\n{details}")
+    report = await validate(sqlite_saver, capabilities={capability})
+    result = report.results[capability]
+    assert result.passed is True and result.tests_passed > 0, result

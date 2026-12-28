@@ -12,8 +12,8 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from contextlib import asynccontextmanager
-from typing import Any, TypeVar, cast
+from contextlib import asynccontextmanager, suppress
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 import aiosqlite
 from langchain_core.runnables import RunnableConfig
@@ -42,6 +42,14 @@ from langgraph.checkpoint.sqlite.utils import (
     pending_writes_sql,
     search_where,
 )
+
+if TYPE_CHECKING:
+    from langgraph.checkpoint.serde.types import _Transcript, _TranscriptRef
+
+if hasattr(BaseCheckpointSaver, "aget_transcript"):
+    from langgraph.checkpoint.sqlite import _transcript
+else:
+    _transcript = None
 
 T = TypeVar("T", bound=Callable)
 
@@ -139,6 +147,7 @@ class AsyncSqliteSaver(BaseCheckpointSaver[str]):
         self.lock = asyncio.Lock()
         self.loop = asyncio.get_running_loop()
         self.is_setup = False
+        self._has_transcript_tables = False
 
     @classmethod
     @asynccontextmanager
@@ -313,6 +322,60 @@ class AsyncSqliteSaver(BaseCheckpointSaver[str]):
             self.aget_delta_channel_history(config=config, channels=channels),
             self.loop,
         ).result()
+
+    def get_transcript(
+        self, *, config: RunnableConfig, ref: _TranscriptRef
+    ) -> _Transcript:
+        """Read a transcript from a thread other than the event loop that owns the saver."""
+        try:
+            if asyncio.get_running_loop() is self.loop:
+                raise asyncio.InvalidStateError(
+                    "Synchronous calls to AsyncSqliteSaver are only allowed from a "
+                    "different thread. Use `await checkpointer.aget_transcript(...)`."
+                )
+        except RuntimeError:
+            pass
+        return asyncio.run_coroutine_threadsafe(
+            self.aget_transcript(config=config, ref=ref), self.loop
+        ).result()
+
+    async def aget_transcript(
+        self, *, config: RunnableConfig, ref: _TranscriptRef
+    ) -> _Transcript:
+        """Read a persisted transcript prefix, including any inherited entries."""
+        if _transcript is None:
+            raise NotImplementedError(
+                "Transcript storage requires langgraph-checkpoint>=4.4.0"
+            )
+        await self.setup()
+        scope = (
+            str(config["configurable"]["thread_id"]),
+            config["configurable"].get("checkpoint_ns", ""),
+        )
+        async with self.lock, self.conn.cursor() as cur:
+            if not self._has_transcript_tables:
+                self._has_transcript_tables = await _transcript.tables_exist(cur)
+                if not self._has_transcript_tables:
+                    return _transcript.empty_transcript(ref)
+            return await _transcript.get_transcript(cur, self.serde, scope, ref)
+
+    @asynccontextmanager
+    async def _write_transaction(self) -> AsyncGenerator[aiosqlite.Cursor, None]:
+        """Take the SQLite write lock before validating transcript state."""
+        async with self.lock, self.conn.cursor() as cur:
+            try:
+                await cur.execute("BEGIN IMMEDIATE")
+            except asyncio.CancelledError:
+                with suppress(aiosqlite.OperationalError):
+                    await cur.execute("ROLLBACK")
+                raise
+            try:
+                yield cur
+                await cur.execute("COMMIT")
+            except BaseException:
+                if self.conn.in_transaction:
+                    await cur.execute("ROLLBACK")
+                raise
 
     async def setup(self) -> None:
         """Set up the checkpoint database asynchronously.
@@ -552,26 +615,56 @@ class AsyncSqliteSaver(BaseCheckpointSaver[str]):
         await self.setup()
         thread_id = config["configurable"]["thread_id"]
         checkpoint_ns = config["configurable"]["checkpoint_ns"]
-        type_, serialized_checkpoint = self.serde.dumps_typed(checkpoint)
+        scope = (str(thread_id), checkpoint_ns)
+        parent_id = get_checkpoint_id(config)
         serialized_metadata = json.dumps(
             get_checkpoint_metadata(config, metadata), ensure_ascii=False
         ).encode("utf-8", "ignore")
-        async with (
-            self.lock,
-            self.conn.execute(
-                "INSERT OR REPLACE INTO checkpoints (thread_id, checkpoint_ns, checkpoint_id, parent_checkpoint_id, type, checkpoint, metadata) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (
-                    str(config["configurable"]["thread_id"]),
-                    checkpoint_ns,
+        query = "INSERT OR REPLACE INTO checkpoints (thread_id, checkpoint_ns, checkpoint_id, parent_checkpoint_id, type, checkpoint, metadata) VALUES (?, ?, ?, ?, ?, ?, ?)"
+        writes = (
+            _transcript.transcript_writes(checkpoint.get("channel_values", {}))
+            if _transcript
+            else {}
+        )
+        if writes and _transcript is not None:
+            async with self._write_transaction() as cur:
+                if not self._has_transcript_tables:
+                    await _transcript.create_tables(cur)
+                refs = await _transcript.put_transcripts(
+                    cur,
+                    self.serde,
+                    scope,
                     checkpoint["id"],
-                    config["configurable"].get("checkpoint_id"),
-                    type_,
-                    serialized_checkpoint,
-                    serialized_metadata,
-                ),
-            ),
-        ):
-            await self.conn.commit()
+                    parent_id,
+                    writes,
+                    new_versions,
+                )
+                if refs is not None:
+                    stored = {
+                        **checkpoint,
+                        "channel_values": {**checkpoint["channel_values"], **refs},
+                    }
+                    await cur.execute(
+                        query,
+                        (
+                            *scope,
+                            checkpoint["id"],
+                            parent_id,
+                            *self.serde.dumps_typed(stored),
+                            serialized_metadata,
+                        ),
+                    )
+            self._has_transcript_tables = True
+        else:
+            params = (
+                *scope,
+                checkpoint["id"],
+                parent_id,
+                *self.serde.dumps_typed(checkpoint),
+                serialized_metadata,
+            )
+            async with self.lock, self.conn.execute(query, params):
+                await self.conn.commit()
         return {
             "configurable": {
                 "thread_id": thread_id,
@@ -631,16 +724,18 @@ class AsyncSqliteSaver(BaseCheckpointSaver[str]):
         Returns:
             None
         """
-        async with self.lock, self.conn.cursor() as cur:
-            await cur.execute(
-                "DELETE FROM checkpoints WHERE thread_id = ?",
-                (str(thread_id),),
-            )
-            await cur.execute(
-                "DELETE FROM writes WHERE thread_id = ?",
-                (str(thread_id),),
-            )
-            await self.conn.commit()
+        await self.setup()
+        async with self._write_transaction() as cur:
+            scope = (str(thread_id),)
+            await cur.execute("DELETE FROM checkpoints WHERE thread_id = ?", scope)
+            await cur.execute("DELETE FROM writes WHERE thread_id = ?", scope)
+            if _transcript is not None and (
+                self._has_transcript_tables or await _transcript.tables_exist(cur)
+            ):
+                await cur.execute(
+                    "DELETE FROM transcript_entries WHERE thread_id = ?", scope
+                )
+                await cur.execute("DELETE FROM transcripts WHERE thread_id = ?", scope)
 
     async def aget_delta_channel_history(
         self, *, config: RunnableConfig, channels: Sequence[str]

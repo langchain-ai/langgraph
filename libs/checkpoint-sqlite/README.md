@@ -61,6 +61,8 @@ with SqliteSaver.from_conn_string(":memory:") as checkpointer:
 
 ### Async
 
+`AsyncSqliteSaver` supports `TranscriptChannel` with `langgraph-checkpoint>=4.4.0`. Existing SQLite databases add the transcript tables on the first transcript write. This does not convert existing list-based checkpoints to transcripts.
+
 ```python
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
