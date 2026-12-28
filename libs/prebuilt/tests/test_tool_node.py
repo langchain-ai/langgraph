@@ -2888,3 +2888,166 @@ def test_basetool_subclass_optional_injected_store_without_store() -> None:
         config=_create_config_with_runtime(store=store),
     )
     assert res_with_store["messages"][0].content == "q:has_store"
+
+
+async def test_basetool_subclass_future_annotations_with_type_checking_ref() -> None:
+    """Postponed annotations (`from __future__ import annotations`) with a TYPE_CHECKING-only ref."""
+    source = """
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Annotated
+
+from langchain_core.tools import BaseTool, InjectedToolArg
+from langgraph.store.base import BaseStore
+from pydantic import BaseModel
+
+from langgraph.prebuilt import InjectedState, InjectedStore
+from langgraph.prebuilt.tool_node import ToolRuntime
+
+if TYPE_CHECKING:
+    from nonexistent_module import CallbackManagerForToolRun
+
+
+class QueryArgs(BaseModel):
+    query: str
+
+
+class FutureAnnotationsTool(BaseTool):
+    name: str = "future_ann_tool"
+    description: str = "tool using postponed annotations"
+    args_schema: type[BaseModel] = QueryArgs
+
+    def _run(
+        self,
+        query: str,
+        run_manager: CallbackManagerForToolRun | None = None,
+        runtime: Annotated[ToolRuntime, InjectedToolArg] = None,
+        foo: Annotated[str, InjectedState("foo")] = "",
+        store: Annotated[BaseStore, InjectedStore()] = None,
+    ) -> str:
+        store_val = store.get(("ns",), "k").value["v"]
+        return f"{query}|{runtime.tool_call_id}|{foo}|{store_val}"
+
+    async def _arun(
+        self,
+        query: str,
+        run_manager: CallbackManagerForToolRun | None = None,
+        runtime: Annotated[ToolRuntime, InjectedToolArg] = None,
+        foo: Annotated[str, InjectedState("foo")] = "",
+        store: Annotated[BaseStore, InjectedStore()] = None,
+    ) -> str:
+        store_val = store.get(("ns",), "k").value["v"]
+        return f"async:{query}|{runtime.tool_call_id}|{foo}|{store_val}"
+"""
+    ns: dict[str, Any] = {}
+    exec(source, ns)
+    ns["FutureAnnotationsTool"].model_rebuild(_types_namespace=ns)
+    tool = ns["FutureAnnotationsTool"]()
+
+    # Confirm annotations are postponed strings rather than live objects
+    assert isinstance(tool._run.__annotations__["runtime"], str)
+    assert isinstance(tool._run.__annotations__["run_manager"], str)
+
+    injected = _get_all_injected_args(tool)
+    assert injected.runtime == "runtime"
+    assert injected.state == {"foo": "foo"}
+    assert injected.store == "store"
+    assert {"runtime", "foo", "store"} <= injected.all_injected_keys
+
+    store = InMemoryStore()
+    store.put(("ns",), "k", {"v": "stored"})
+    node = ToolNode([tool])
+    call = {
+        "name": "future_ann_tool",
+        "args": {"query": "hi"},
+        "id": "call-future",
+        "type": "tool_call",
+    }
+    state_input = {"messages": [AIMessage("", tool_calls=[call])], "foo": "bar"}
+
+    sync_result = node.invoke(
+        state_input, config=_create_config_with_runtime(store=store)
+    )
+    assert sync_result["messages"][0].content == "hi|call-future|bar|stored"
+
+    async_result = await node.ainvoke(
+        state_input, config=_create_config_with_runtime(store=store)
+    )
+    assert async_result["messages"][0].content == "async:hi|call-future|bar|stored"
+
+
+def test_required_injected_store_raises_without_store() -> None:
+    """Required InjectedStore without a default must still raise when no store is configured."""
+
+    class QueryArgs(BaseModel):
+        query: str
+
+    class RequiredStoreTool(BaseTool):
+        name: str = "required_store_tool"
+        description: str = "tool with required store"
+        args_schema: type[BaseModel] = QueryArgs
+
+        def _run(
+            self,
+            query: str,
+            store: Annotated[BaseStore, InjectedStore()],
+        ) -> str:
+            return f"{query}:{store}"
+
+    @dec_tool
+    def required_store_fn(
+        query: str,
+        store: Annotated[BaseStore, InjectedStore()],
+    ) -> str:
+        """Tool function with required store."""
+        return f"{query}:{store}"
+
+    node = ToolNode([RequiredStoreTool(), required_store_fn])
+
+    for tool_name in ("required_store_tool", "required_store_fn"):
+        call = {
+            "name": tool_name,
+            "args": {"query": "q"},
+            "id": f"call-{tool_name}",
+            "type": "tool_call",
+        }
+        with pytest.raises(
+            ValueError,
+            match="Cannot inject store into tools with InjectedStore annotations",
+        ):
+            node.invoke(
+                {"messages": [AIMessage("", tool_calls=[call])]},
+                config=_create_config_with_runtime(store=None),
+            )
+
+
+def test_structured_tool_optional_injected_store_without_store() -> None:
+    """Optional InjectedStore with a default on @tool should fall back to default without a store."""
+
+    @dec_tool
+    def optional_store_fn(
+        query: str,
+        store: Annotated[BaseStore | None, InjectedStore()] = None,
+    ) -> str:
+        """Tool function with optional store."""
+        return f"{query}:{'has_store' if store is not None else 'no_store'}"
+
+    node = ToolNode([optional_store_fn])
+    call = {
+        "name": "optional_store_fn",
+        "args": {"query": "q"},
+        "id": "call-opt-store-fn",
+        "type": "tool_call",
+    }
+    res_no_store = node.invoke(
+        {"messages": [AIMessage("", tool_calls=[call])]},
+        config=_create_config_with_runtime(store=None),
+    )
+    assert res_no_store["messages"][0].content == "q:no_store"
+
+    store = InMemoryStore()
+    res_with_store = node.invoke(
+        {"messages": [AIMessage("", tool_calls=[call])]},
+        config=_create_config_with_runtime(store=store),
+    )
+    assert res_with_store["messages"][0].content == "q:has_store"

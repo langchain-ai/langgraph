@@ -40,6 +40,7 @@ Typical Usage:
 from __future__ import annotations
 
 import asyncio
+import functools
 import inspect
 import json
 from collections.abc import Awaitable, Callable
@@ -2039,17 +2040,34 @@ def _get_injection_from_type(
     return None
 
 
+def _unwrap_for_type_hints(func: Callable[..., Any]) -> Callable[..., Any]:
+    """Unwrap bound methods, partials, and decorators to the underlying function."""
+    current: Any = func
+    while True:
+        if isinstance(current, functools.partial):
+            current = current.func
+            continue
+        if inspect.ismethod(current):
+            current = current.__func__
+            continue
+        unwrapped = inspect.unwrap(current)
+        if unwrapped is current:
+            return current
+        current = unwrapped
+
+
 def _get_type_hints_safe(func: Callable[..., Any]) -> dict[str, Any]:
     """Resolve type hints while tolerating unresolvable forward references."""
+    target = _unwrap_for_type_hints(func)
     try:
-        return get_type_hints(func, include_extras=True)
-    except Exception:
-        # Fall back to per-parameter resolution so an unresolvable annotation
-        # (e.g. a TYPE_CHECKING-only `run_manager` or return type on `_run`)
-        # does not break detection of other injected parameters or fail init.
-        unwrapped = inspect.unwrap(func)
-        raw_annotations = getattr(unwrapped, "__annotations__", None) or {}
-        globalns = getattr(unwrapped, "__globals__", {})
+        return get_type_hints(target, include_extras=True)
+    except (NameError, TypeError, AttributeError):
+        # Fall back to per-parameter resolution via get_type_hints so an
+        # unresolvable annotation (e.g. a TYPE_CHECKING-only `run_manager` or
+        # return type on `_run`) does not break detection of other injected
+        # parameters or fail init.
+        raw_annotations = getattr(target, "__annotations__", None) or {}
+        globalns = getattr(target, "__globals__", {})
         resolved: dict[str, Any] = {}
         for param_name, ann in raw_annotations.items():
             if param_name == "return":
@@ -2057,9 +2075,18 @@ def _get_type_hints_safe(func: Callable[..., Any]) -> dict[str, Any]:
             if not isinstance(ann, str):
                 resolved[param_name] = ann
                 continue
+
+            def _annotation_holder() -> None:
+                pass
+
+            _annotation_holder.__annotations__ = {"value": ann}
             try:
-                resolved[param_name] = eval(ann, globalns)
-            except Exception:
+                resolved[param_name] = get_type_hints(
+                    _annotation_holder,
+                    globalns=globalns,
+                    include_extras=True,
+                )["value"]
+            except (NameError, TypeError, AttributeError, SyntaxError):
                 continue
         return resolved
 
