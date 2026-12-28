@@ -659,6 +659,7 @@ class _InjectedArgs:
     runtime: str | None
     all_injected_keys: set[str]
     _optional_state_args: set[str]
+    _store_optional: bool = False
 
 
 class ToolNode(RunnableCallable):
@@ -1479,12 +1480,14 @@ class ToolNode(RunnableCallable):
         # Inject store
         if injected.store:
             if tool_runtime.store is None:
-                msg = (
-                    "Cannot inject store into tools with InjectedStore annotations - "
-                    "please compile your graph with a store."
-                )
-                raise ValueError(msg)
-            injected_args[injected.store] = tool_runtime.store
+                if not injected._store_optional:
+                    msg = (
+                        "Cannot inject store into tools with InjectedStore annotations - "
+                        "please compile your graph with a store."
+                    )
+                    raise ValueError(msg)
+            else:
+                injected_args[injected.store] = tool_runtime.store
 
         # Inject runtime
         if injected.runtime:
@@ -2036,6 +2039,43 @@ def _get_injection_from_type(
     return None
 
 
+def _get_type_hints_safe(func: Callable[..., Any]) -> dict[str, Any]:
+    """Resolve type hints while tolerating unresolvable forward references."""
+    try:
+        return get_type_hints(func, include_extras=True)
+    except Exception:
+        # Fall back to per-parameter resolution so an unresolvable annotation
+        # (e.g. a TYPE_CHECKING-only `run_manager` or return type on `_run`)
+        # does not break detection of other injected parameters or fail init.
+        unwrapped = inspect.unwrap(func)
+        raw_annotations = getattr(unwrapped, "__annotations__", None) or {}
+        globalns = getattr(unwrapped, "__globals__", {})
+        resolved: dict[str, Any] = {}
+        for param_name, ann in raw_annotations.items():
+            if param_name == "return":
+                continue
+            if not isinstance(ann, str):
+                resolved[param_name] = ann
+                continue
+            try:
+                resolved[param_name] = eval(ann, globalns)
+            except Exception:
+                continue
+        return resolved
+
+
+def _has_param_default(funcs: Sequence[Callable[..., Any]], param_name: str) -> bool:
+    """Return True if any callable in `funcs` gives `param_name` a default value."""
+    for fn in funcs:
+        try:
+            param = inspect.signature(fn).parameters.get(param_name)
+        except (TypeError, ValueError):
+            continue
+        if param is not None and param.default is not inspect.Parameter.empty:
+            return True
+    return False
+
+
 def _get_all_injected_args(tool: BaseTool) -> _InjectedArgs:
     """Extract all injected arguments from tool in a single pass.
 
@@ -2053,7 +2093,19 @@ def _get_all_injected_args(tool: BaseTool) -> _InjectedArgs:
     schema_annotations = get_all_basemodel_annotations(full_schema)
 
     func = getattr(tool, "func", None) or getattr(tool, "coroutine", None)
-    func_annotations = get_type_hints(func, include_extras=True) if func else {}
+    if func is not None:
+        func_annotations = _get_type_hints_safe(func)
+        sig_funcs: list[Callable[..., Any]] = [func]
+    else:
+        func_annotations = {}
+        sig_funcs = []
+        # BaseTool subclasses define logic on _run/_arun rather than func/coroutine;
+        # inspect _arun first so _run takes precedence when both declare a parameter.
+        for attr in ("_arun", "_run"):
+            method = getattr(tool, attr, None)
+            if method is not None:
+                func_annotations.update(_get_type_hints_safe(method))
+                sig_funcs.append(method)
 
     # Combine both annotation sources, preferring schema annotations
     # In the future, we might want to add more restrictions here...
@@ -2062,6 +2114,7 @@ def _get_all_injected_args(tool: BaseTool) -> _InjectedArgs:
     # Track injected args
     state_args: dict[str, str | None] = {}
     store_arg: str | None = None
+    store_optional = False
     runtime_arg: str | None = None
     all_injected_keys: set[str] = set()
     _optional_state_args: set[str] = set()
@@ -2080,7 +2133,9 @@ def _get_all_injected_args(tool: BaseTool) -> _InjectedArgs:
             if isinstance(state_inj, InjectedState) and state_inj.field:
                 state_args[name] = state_inj.field
                 field_info = full_schema.model_fields.get(name)
-                if field_info and not field_info.is_required():
+                if (field_info is not None and not field_info.is_required()) or (
+                    field_info is None and _has_param_default(sig_funcs, name)
+                ):
                     _optional_state_args.add(name)
             else:
                 state_args[name] = None
@@ -2088,6 +2143,10 @@ def _get_all_injected_args(tool: BaseTool) -> _InjectedArgs:
         # Check for InjectedStore
         if _get_injection_from_type(type_, InjectedStore):
             store_arg = name
+            field_info = full_schema.model_fields.get(name)
+            store_optional = (
+                field_info is not None and not field_info.is_required()
+            ) or (field_info is None and _has_param_default(sig_funcs, name))
 
         # Check for ToolRuntime
         if _get_injection_from_type(type_, ToolRuntime):
@@ -2099,4 +2158,5 @@ def _get_all_injected_args(tool: BaseTool) -> _InjectedArgs:
         runtime=runtime_arg,
         all_injected_keys=all_injected_keys,
         _optional_state_args=_optional_state_args,
+        _store_optional=store_optional,
     )

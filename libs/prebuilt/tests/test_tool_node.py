@@ -49,6 +49,7 @@ from langgraph.prebuilt.tool_node import (
     ToolCallRequest,
     ToolInvocationError,
     ToolRuntime,
+    _get_all_injected_args,
     tools_condition,
 )
 
@@ -2726,3 +2727,164 @@ def test_tool_node_list_return_mixed_with_regular_tool() -> None:
     tool_call_ids = {m.tool_call_id for m in all_msgs}
     assert list_tool_id in tool_call_ids
     assert regular_tool_id in tool_call_ids
+
+
+def test_basetool_subclass_custom_args_schema_injected_args() -> None:
+    """BaseTool subclasses with custom args_schema should detect injected args on _run."""
+
+    class QueryArgs(BaseModel):
+        query: str
+
+    class CustomSubclassTool(BaseTool):
+        name: str = "custom_subclass_tool"
+        description: str = "test tool"
+        args_schema: type[BaseModel] = QueryArgs
+
+        def _run(
+            self,
+            query: str,
+            runtime: Annotated[ToolRuntime, InjectedToolArg] = None,
+            state: Annotated[dict, InjectedState] = None,
+            foo: Annotated[str, InjectedState("foo")] = "",
+            store: Annotated[BaseStore, InjectedStore()] = None,
+        ) -> str:
+            store_val = store.get(("ns",), "k").value["v"]
+            return f"{query}|{runtime.tool_call_id}|{state['foo']}|{foo}|{store_val}"
+
+    tool = CustomSubclassTool()
+    injected = _get_all_injected_args(tool)
+    assert injected.runtime == "runtime"
+    assert injected.state == {"state": None, "foo": "foo"}
+    assert injected.store == "store"
+    assert {"runtime", "state", "foo", "store"} <= injected.all_injected_keys
+
+    store = InMemoryStore()
+    store.put(("ns",), "k", {"v": "stored"})
+    node = ToolNode([tool])
+    call = {
+        "name": "custom_subclass_tool",
+        "args": {"query": "hi", "foo": "forged"},
+        "id": "call-1",
+        "type": "tool_call",
+    }
+    state_input = {"messages": [AIMessage("", tool_calls=[call])], "foo": "real_foo"}
+    result = node.invoke(state_input, config=_create_config_with_runtime(store=store))
+    assert result["messages"][0].content == "hi|call-1|real_foo|real_foo|stored"
+
+
+async def test_basetool_subclass_custom_args_schema_arun_only() -> None:
+    """Async-only BaseTool subclasses should detect injected args on _arun."""
+
+    class QueryArgs(BaseModel):
+        query: str
+
+    class AsyncOnlyTool(BaseTool):
+        name: str = "async_only_tool"
+        description: str = "async test tool"
+        args_schema: type[BaseModel] = QueryArgs
+
+        def _run(self, *args: Any, **kwargs: Any) -> str:
+            raise NotImplementedError
+
+        async def _arun(
+            self,
+            query: str,
+            runtime: Annotated[ToolRuntime, InjectedToolArg] = None,
+            foo: Annotated[str, InjectedState("foo")] = "",
+        ) -> str:
+            return f"{query}|{runtime.tool_call_id}|{foo}"
+
+    tool = AsyncOnlyTool()
+    injected = _get_all_injected_args(tool)
+    assert injected.runtime == "runtime"
+    assert injected.state == {"foo": "foo"}
+    assert {"runtime", "foo"} <= injected.all_injected_keys
+
+    node = ToolNode([tool])
+    call = {
+        "name": "async_only_tool",
+        "args": {"query": "hello"},
+        "id": "call-async",
+        "type": "tool_call",
+    }
+    state_input = {"messages": [AIMessage("", tool_calls=[call])], "foo": "bar"}
+    result = await node.ainvoke(state_input, config=_create_config_with_runtime())
+    assert result["messages"][0].content == "hello|call-async|bar"
+
+
+def test_basetool_subclass_unresolvable_type_checking_annotation() -> None:
+    """Unresolvable TYPE_CHECKING annotations on _run must not break ToolNode init."""
+
+    class QueryArgs(BaseModel):
+        query: str
+
+    class TypeCheckingAnnotationTool(BaseTool):
+        name: str = "tc_tool"
+        description: str = "tool with TYPE_CHECKING-only annotation"
+        args_schema: type[BaseModel] = QueryArgs
+
+        def _run(
+            self,
+            query: str,
+            run_manager: "NonExistentTypeCheckingOnlyType | None" = None,  # noqa: F821
+            runtime: Annotated[ToolRuntime, InjectedToolArg] = None,
+        ) -> str:
+            return f"{query}|{runtime.tool_call_id}"
+
+    tool = TypeCheckingAnnotationTool()
+    injected = _get_all_injected_args(tool)
+    assert injected.runtime == "runtime"
+    assert "runtime" in injected.all_injected_keys
+
+    node = ToolNode([tool])
+    call = {
+        "name": "tc_tool",
+        "args": {"query": "ok"},
+        "id": "call-tc",
+        "type": "tool_call",
+    }
+    result = node.invoke(
+        {"messages": [AIMessage("", tool_calls=[call])]},
+        config=_create_config_with_runtime(),
+    )
+    assert result["messages"][0].content == "ok|call-tc"
+
+
+def test_basetool_subclass_optional_injected_store_without_store() -> None:
+    """Optional InjectedStore with a default should not raise when no store is configured."""
+
+    class QueryArgs(BaseModel):
+        query: str
+
+    class OptionalStoreTool(BaseTool):
+        name: str = "optional_store_tool"
+        description: str = "tool with optional store"
+        args_schema: type[BaseModel] = QueryArgs
+
+        def _run(
+            self,
+            query: str,
+            store: Annotated[BaseStore | None, InjectedStore()] = None,
+        ) -> str:
+            return f"{query}:{'has_store' if store is not None else 'no_store'}"
+
+    tool = OptionalStoreTool()
+    node = ToolNode([tool])
+    call = {
+        "name": "optional_store_tool",
+        "args": {"query": "q"},
+        "id": "call-opt-store",
+        "type": "tool_call",
+    }
+    res_no_store = node.invoke(
+        {"messages": [AIMessage("", tool_calls=[call])]},
+        config=_create_config_with_runtime(store=None),
+    )
+    assert res_no_store["messages"][0].content == "q:no_store"
+
+    store = InMemoryStore()
+    res_with_store = node.invoke(
+        {"messages": [AIMessage("", tool_calls=[call])]},
+        config=_create_config_with_runtime(store=store),
+    )
+    assert res_with_store["messages"][0].content == "q:has_store"
