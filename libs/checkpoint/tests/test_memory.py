@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import itertools
 import logging
 from pathlib import Path
@@ -827,3 +828,154 @@ def test_transcript_write_is_not_serializable(
     serde = JsonPlusSerializer(pickle_fallback=pickle_fallback)
     with pytest.raises(TypeError, match="does not store transcripts"):
         serde.dumps_typed({"messages": write} if nested else write)
+
+
+def _snapshot_saver(saver: InMemorySaver) -> tuple[Any, Any, Any, Any]:
+    return (
+        copy.deepcopy(saver.storage),
+        copy.deepcopy(saver.blobs),
+        copy.deepcopy(saver.transcripts),
+        copy.deepcopy(saver.transcript_entries),
+    )
+
+
+def test_transcript_initial_storage_and_identical_replay() -> None:
+    saver = InMemorySaver()
+    config: RunnableConfig = {"configurable": {"thread_id": "t", "checkpoint_ns": ""}}
+    entry = _TranscriptEntry(1, "m1", "hello")
+    cp = empty_checkpoint()
+    cp["channel_versions"] = {"messages": 1}
+    cp["channel_values"] = {"messages": _TranscriptWrite("T", 0, 1, [entry])}
+
+    saved = saver.put(config, cp, {}, {"messages": 1})
+    got = saver.get(saved)
+    assert got is not None
+    assert got["channel_values"] == {"messages": _TranscriptRef("T", 1)}
+    assert saver.get_transcript(
+        config=config, ref=_TranscriptRef("T", 1)
+    ) == _Transcript("T", [entry], False)
+
+    # Replay with identical _TranscriptWrite
+    replayed = saver.put(config, cp, {}, {"messages": 1})
+    assert replayed == saved
+    got_after_write_replay = saver.get(saved)
+    assert got_after_write_replay is not None
+    assert got_after_write_replay["channel_values"] == {
+        "messages": _TranscriptRef("T", 1)
+    }
+    assert saver.get_transcript(
+        config=config, ref=_TranscriptRef("T", 1)
+    ) == _Transcript("T", [entry], False)
+    assert len(saver.transcript_entries[("t", "", "T")]) == 1
+
+    # Replay with equivalent _TranscriptRef
+    cp["channel_values"] = {"messages": _TranscriptRef("T", 1)}
+    replayed_ref = saver.put(config, cp, {}, {"messages": 1})
+    assert replayed_ref == saved
+    assert saver.get_transcript(
+        config=config, ref=_TranscriptRef("T", 1)
+    ) == _Transcript("T", [entry], False)
+
+
+def test_transcript_replay_omitting_channel_rejected() -> None:
+    saver = InMemorySaver()
+    config: RunnableConfig = {"configurable": {"thread_id": "t", "checkpoint_ns": ""}}
+    entry = _TranscriptEntry(1, "m1", "hello")
+    cp = empty_checkpoint()
+    cp["channel_versions"] = {"messages": 1}
+    cp["channel_values"] = {"messages": _TranscriptWrite("T", 0, 1, [entry])}
+
+    saved = saver.put(config, cp, {}, {"messages": 1})
+    before_snapshot = _snapshot_saver(saver)
+
+    cp["channel_values"] = {}
+    with pytest.raises(ValueError, match="changes the pointer on messages"):
+        saver.put(config, cp, {}, {"messages": 1})
+
+    got = saver.get(saved)
+    assert got is not None
+    assert got["channel_values"] == {"messages": _TranscriptRef("T", 1)}
+    assert saver.get_transcript(
+        config=config, ref=_TranscriptRef("T", 1)
+    ) == _Transcript("T", [entry], False)
+    assert _snapshot_saver(saver) == before_snapshot
+
+
+def test_transcript_replay_incompatible_replacement_rejected() -> None:
+    saver = InMemorySaver()
+    config: RunnableConfig = {"configurable": {"thread_id": "t", "checkpoint_ns": ""}}
+    entry = _TranscriptEntry(1, "m1", "hello")
+    cp = empty_checkpoint()
+    cp["channel_versions"] = {"messages": 1}
+    cp["channel_values"] = {"messages": _TranscriptWrite("T", 0, 1, [entry])}
+
+    saved = saver.put(config, cp, {}, {"messages": 1})
+    before_snapshot = _snapshot_saver(saver)
+
+    cp["channel_values"] = {"messages": "hello"}
+    with pytest.raises(ValueError, match="changes the pointer on messages"):
+        saver.put(config, cp, {}, {"messages": 1})
+
+    got = saver.get(saved)
+    assert got is not None
+    assert got["channel_values"] == {"messages": _TranscriptRef("T", 1)}
+    assert saver.get_transcript(
+        config=config, ref=_TranscriptRef("T", 1)
+    ) == _Transcript("T", [entry], False)
+    assert _snapshot_saver(saver) == before_snapshot
+
+
+def test_transcript_replay_omitting_one_of_multiple_channels_rejected() -> None:
+    saver = InMemorySaver()
+    config: RunnableConfig = {"configurable": {"thread_id": "t", "checkpoint_ns": ""}}
+    e1 = _TranscriptEntry(1, "m1", "hello")
+    e2 = _TranscriptEntry(1, "n1", "note")
+    cp = empty_checkpoint()
+    cp["channel_versions"] = {"messages": 1, "notes": 1}
+    cp["channel_values"] = {
+        "messages": _TranscriptWrite("T1", 0, 1, [e1]),
+        "notes": _TranscriptWrite("T2", 0, 1, [e2]),
+    }
+
+    saved = saver.put(config, cp, {}, {"messages": 1, "notes": 1})
+    before_snapshot = _snapshot_saver(saver)
+
+    cp["channel_values"] = {"notes": _TranscriptWrite("T2", 0, 1, [e2])}
+    with pytest.raises(ValueError, match="changes the pointer on messages"):
+        saver.put(config, cp, {}, {"messages": 1, "notes": 1})
+
+    got = saver.get(saved)
+    assert got is not None
+    assert got["channel_values"] == {
+        "messages": _TranscriptRef("T1", 1),
+        "notes": _TranscriptRef("T2", 1),
+    }
+    assert saver.get_transcript(
+        config=config, ref=_TranscriptRef("T1", 1)
+    ) == _Transcript("T1", [e1], False)
+    assert saver.get_transcript(
+        config=config, ref=_TranscriptRef("T2", 1)
+    ) == _Transcript("T2", [e2], False)
+    assert _snapshot_saver(saver) == before_snapshot
+
+
+def test_ordinary_checkpoint_replay_compatible() -> None:
+    saver = InMemorySaver()
+    config: RunnableConfig = {"configurable": {"thread_id": "t", "checkpoint_ns": ""}}
+    cp = empty_checkpoint()
+    cp["channel_versions"] = {"count": 1}
+    cp["channel_values"] = {"count": 1}
+
+    saved = saver.put(config, cp, {}, {"count": 1})
+    replayed = saver.put(config, cp, {}, {"count": 1})
+    assert replayed == saved
+    got = saver.get(saved)
+    assert got is not None
+    assert got["channel_values"] == {"count": 1}
+
+    cp["channel_values"] = {}
+    replayed_empty = saver.put(config, cp, {}, {"count": 1})
+    assert replayed_empty == saved
+    got_empty = saver.get(saved)
+    assert got_empty is not None
+    assert got_empty["channel_values"] == {}

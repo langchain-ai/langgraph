@@ -189,7 +189,7 @@ class InMemorySaver(
         thread_id: str,
         checkpoint_ns: str,
         checkpoint_id: str,
-        channels: Iterable[str],
+        channels: Iterable[str] | None = None,
     ) -> dict[str, _TranscriptRef]:
         """The transcript pointers a stored checkpoint holds on `channels`."""
         saved = self.storage[thread_id][checkpoint_ns].get(checkpoint_id)
@@ -197,7 +197,7 @@ class InMemorySaver(
             return {}
         versions = self.serde.loads_typed(saved[0])["channel_versions"]
         refs: dict[str, _TranscriptRef] = {}
-        for k in channels:
+        for k in versions if channels is None else channels:
             blob = self.blobs.get((thread_id, checkpoint_ns, k, versions.get(k, "")))
             if blob is not None and blob[0] != "empty":
                 value = self.serde.loads_typed(blob)
@@ -225,12 +225,6 @@ class InMemorySaver(
             for k, v in values.items()
             if isinstance(v, (_TranscriptWrite, _TranscriptRef))
         }
-        if not writes:
-            return values, lambda: None
-        stored_values = {
-            **values,
-            **{k: _TranscriptRef(w.transcript_id, w.head) for k, w in writes.items()},
-        }
         thread_id = config["configurable"]["thread_id"]
         checkpoint_ns = config["configurable"]["checkpoint_ns"]
         for w in writes.values():
@@ -241,9 +235,17 @@ class InMemorySaver(
                         "message_id"
                     )
         if checkpoint_id in self.storage[thread_id][checkpoint_ns]:
-            stored_refs = self._checkpoint_refs(
-                thread_id, checkpoint_ns, checkpoint_id, writes
-            )
+            stored_refs = self._checkpoint_refs(thread_id, checkpoint_ns, checkpoint_id)
+            if not writes and not stored_refs:
+                return values, lambda: None
+            for k, ref in stored_refs.items():
+                if (
+                    k not in writes
+                    or _TranscriptRef(writes[k].transcript_id, writes[k].head) != ref
+                ):
+                    raise ValueError(
+                        f"replay of checkpoint {checkpoint_id} changes the pointer on {k}"
+                    )
             for k, w in writes.items():
                 if stored_refs.get(k) != _TranscriptRef(w.transcript_id, w.head):
                     raise ValueError(
@@ -258,7 +260,20 @@ class InMemorySaver(
                             f"replay of checkpoint {checkpoint_id} changes entry {e.seq} "
                             f"of transcript {w.transcript_id}"
                         )
+            stored_values = {
+                **values,
+                **{
+                    k: _TranscriptRef(w.transcript_id, w.head)
+                    for k, w in writes.items()
+                },
+            }
             return stored_values, lambda: None
+        if not writes:
+            return values, lambda: None
+        stored_values = {
+            **values,
+            **{k: _TranscriptRef(w.transcript_id, w.head) for k, w in writes.items()},
+        }
         parent_heads = {
             r.transcript_id: r.head for r in self._parent_refs(config, writes).values()
         }
