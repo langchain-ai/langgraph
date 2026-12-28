@@ -282,6 +282,8 @@ class PregelLoop:
     _reapplied_task_ids: set[str]
     # Tasks that wrote during this run, the only ones exit mode saves at exit.
     _written_task_ids: set[str]
+    # Task IDs that may have entries in `checkpoint_pending_writes`.
+    _pending_write_task_ids: set[str]
     # A checkpoint addressed by `checkpoint_id` that the thread has moved past,
     # so it may already have children.
     _addressed_checkpoint_superseded: bool = False
@@ -449,6 +451,7 @@ class PregelLoop:
         )
         runtime = self.config[CONF].get(CONFIG_KEY_RUNTIME)
         self.control = runtime.control if isinstance(runtime, Runtime) else None
+        self._pending_write_task_ids = set()
 
     def _push_graph_lifecycle_event(
         self,
@@ -519,9 +522,12 @@ class PregelLoop:
             ] + list(writes)
         else:
             # remove existing writes for this task
-            self.checkpoint_pending_writes = [
-                w for w in self.checkpoint_pending_writes if w[0] != task_id
-            ]
+            if task_id in self._pending_write_task_ids:
+                self.checkpoint_pending_writes = [
+                    w for w in self.checkpoint_pending_writes if w[0] != task_id
+                ]
+            else:
+                self._pending_write_task_ids.add(task_id)
             writes_to_save = writes
 
         # check if any writes are to an UntrackedValue channel
@@ -802,6 +808,7 @@ class PregelLoop:
                 self._exit_delta_writes.append((self.step, tid, path, ch, v))
         # clear pending writes
         self.checkpoint_pending_writes.clear()
+        self._pending_write_task_ids.clear()
         # only replay (re-execute) done tasks on the first tick
         self.is_replaying = False
         # save checkpoint
@@ -1026,6 +1033,7 @@ class PregelLoop:
             self.checkpoint_pending_writes = [
                 w for w in self.checkpoint_pending_writes if w[1] != RESUME
             ]
+        self._pending_write_task_ids = {w[0] for w in self.checkpoint_pending_writes}
         # The parent checkpoint subgraphs replay from, when a fork below would
         # otherwise move it
         replay_bound: RunnableConfig | None = None
@@ -1177,6 +1185,9 @@ class PregelLoop:
                 self.checkpoint_pending_writes = [
                     w for w in self.checkpoint_pending_writes if w[1] != INTERRUPT
                 ]
+                self._pending_write_task_ids = {
+                    w[0] for w in self.checkpoint_pending_writes
+                }
                 self._put_checkpoint({"source": "fork"})
             # produce values output
             self._emit(

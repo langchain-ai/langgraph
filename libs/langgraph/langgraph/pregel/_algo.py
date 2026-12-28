@@ -436,11 +436,24 @@ def prepare_next_tasks(
     input_cache: dict[INPUT_CACHE_KEY_TYPE, Any] = {}
     checkpoint_id_bytes = binascii.unhexlify(checkpoint["id"].replace("-", ""))
     null_version = checkpoint_null_version(checkpoint)
+    resume_writes: tuple[PendingWrite | None, dict[str, Any]] | None = None
+    if pending_writes:
+        null_resume_write: PendingWrite | None = None
+        task_resume_writes: dict[str, Any] = {}
+        for w in pending_writes:
+            if w[1] == RESUME:
+                if w[0] == NULL_TASK_ID:
+                    if null_resume_write is None:
+                        null_resume_write = w
+                elif w[0] not in task_resume_writes:
+                    task_resume_writes[w[0]] = w[2]
+        resume_writes = (null_resume_write, task_resume_writes)
     tasks: list[PregelTask | PregelExecutableTask] = []
     # Consume pending tasks
     tasks_channel = cast(Topic[Send] | None, channels.get(TASKS))
     if tasks_channel and tasks_channel.is_available():
-        for idx, _ in enumerate(tasks_channel.get()):
+        sends = tasks_channel.get()
+        for idx in range(len(sends)):
             if task := prepare_single_task(
                 (PUSH, idx),
                 None,
@@ -461,6 +474,8 @@ def prepare_next_tasks(
                 input_cache=input_cache,
                 cache_policy=cache_policy,
                 retry_policy=retry_policy,
+                sends=sends,
+                resume_writes=resume_writes,
             ):
                 tasks.append(task)
 
@@ -507,6 +522,7 @@ def prepare_next_tasks(
             input_cache=input_cache,
             cache_policy=cache_policy,
             retry_policy=retry_policy,
+            resume_writes=resume_writes,
         ):
             tasks.append(task)
     return {t.id: t for t in tasks}
@@ -541,6 +557,8 @@ def prepare_single_task(
     input_cache: dict[INPUT_CACHE_KEY_TYPE, Any] | None = None,
     cache_policy: CachePolicy | None = None,
     retry_policy: Sequence[RetryPolicy] = (),
+    sends: Sequence[Send] | None = None,
+    resume_writes: tuple[PendingWrite | None, dict[str, Any]] | None = None,
 ) -> None | PregelTask | PregelExecutableTask:
     """Prepares a single task for the next Pregel step, given a task path, which
     uniquely identifies a PUSH or PULL task within the graph."""
@@ -568,6 +586,7 @@ def prepare_single_task(
             retry_policy=retry_policy,
             parent_ns=parent_ns,
             task_id_func=task_id_func,
+            resume_writes=resume_writes,
         )
 
     elif task_path[0] == PUSH:
@@ -591,6 +610,8 @@ def prepare_single_task(
             retry_policy=retry_policy,
             parent_ns=parent_ns,
             task_id_func=task_id_func,
+            sends=sends,
+            resume_writes=resume_writes,
         )
 
     elif task_path[0] == PULL:
@@ -630,6 +651,7 @@ def prepare_single_task(
                 config[CONF].get(CONFIG_KEY_RESUME_MAP),
                 step,
                 stop,
+                resume_writes=resume_writes,
             )
             # create task input
             try:
@@ -818,6 +840,7 @@ def prepare_push_task_functional(
     parent_ns: str,
     # namespace: bytes, *parts: str | bytes
     task_id_func: _TaskIDFn,
+    resume_writes: tuple[PendingWrite | None, dict[str, Any]] | None = None,
 ) -> PregelTask | PregelExecutableTask:
     """Prepare a push task with an attached caller. Used for the functional API."""
     configurable = config.get(CONF, {})
@@ -877,6 +900,7 @@ def prepare_push_task_functional(
             configurable.get(CONFIG_KEY_RESUME_MAP),
             step,
             stop,
+            resume_writes=resume_writes,
         )
         runtime = cast(Runtime, configurable.get(CONFIG_KEY_RUNTIME, DEFAULT_RUNTIME))
         runtime = runtime.override(
@@ -957,14 +981,17 @@ def prepare_push_task_send(
     parent_ns: str,
     task_id_func: _TaskIDFn,
     processes: Mapping[str, PregelNode],
+    sends: Sequence[Send] | None = None,
+    resume_writes: tuple[PendingWrite | None, dict[str, Any]] | None = None,
 ) -> PregelTask | PregelExecutableTask | None:
     if len(task_path) == 2:
         # SEND tasks, executed in superstep n+1
         # (PUSH, idx of pending send)
         idx = cast(int, task_path[1])
-        if not channels[TASKS].is_available():
-            return
-        sends: Sequence[Send] = channels[TASKS].get()
+        if sends is None:
+            if not channels[TASKS].is_available():
+                return
+            sends = channels[TASKS].get()
         if idx < 0 or idx >= len(sends):
             return
         packet = sends[idx]
@@ -1040,6 +1067,7 @@ def prepare_push_task_send(
             config[CONF].get(CONFIG_KEY_RESUME_MAP),
             step,
             stop,
+            resume_writes=resume_writes,
         )
         runtime = cast(Runtime, configurable.get(CONFIG_KEY_RUNTIME, DEFAULT_RUNTIME))
         runtime = runtime.override(
@@ -1295,28 +1323,36 @@ def _scratchpad(
     resume_map: dict[str, Any] | None,
     step: int,
     stop: int,
+    *,
+    resume_writes: tuple[PendingWrite | None, dict[str, Any]] | None = None,
 ) -> PregelScratchpad:
-    if len(pending_writes) > 0:
-        # find global resume value
-        for w in pending_writes:
-            if w[0] == NULL_TASK_ID and w[1] == RESUME:
-                null_resume_write = w
-                break
+    if resume_writes is not None or len(pending_writes) > 0:
+        if resume_writes is not None:
+            null_resume_write, task_resume_writes = resume_writes
+            if task_id in task_resume_writes:
+                raw = task_resume_writes[task_id]
+                task_resume_write = raw if isinstance(raw, list) else [raw]
+            else:
+                task_resume_write = []
         else:
-            # None cannot be used as a resume value, because it would be difficult to
-            # distinguish from missing when used over http
             null_resume_write = None
-
-        # find task-specific resume value
-        for w in pending_writes:
-            if w[0] == task_id and w[1] == RESUME:
-                task_resume_write = w[2]
-                if not isinstance(task_resume_write, list):
-                    task_resume_write = [task_resume_write]
-                break
-        else:
-            task_resume_write = []
-        del w
+            task_resume_raw: Any = MISSING
+            for w in pending_writes:
+                if w[1] == RESUME:
+                    if w[0] == NULL_TASK_ID and null_resume_write is None:
+                        null_resume_write = w
+                        if task_resume_raw is not MISSING:
+                            break
+                    if w[0] == task_id and task_resume_raw is MISSING:
+                        task_resume_raw = w[2]
+                        if null_resume_write is not None:
+                            break
+            if task_resume_raw is MISSING:
+                task_resume_write = []
+            elif isinstance(task_resume_raw, list):
+                task_resume_write = task_resume_raw
+            else:
+                task_resume_write = [task_resume_raw]
 
         # find the resume value for the task's next interrupt
         if resume_map:
