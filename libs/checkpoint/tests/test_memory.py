@@ -827,3 +827,104 @@ def test_transcript_write_is_not_serializable(
     serde = JsonPlusSerializer(pickle_fallback=pickle_fallback)
     with pytest.raises(TypeError, match="does not store transcripts"):
         serde.dumps_typed({"messages": write} if nested else write)
+
+
+def test_int_thread_id_normalized_to_str() -> None:
+    saver = InMemorySaver()
+    str_config: RunnableConfig = {
+        "configurable": {"thread_id": "7", "checkpoint_ns": ""}
+    }
+    int_config: RunnableConfig = {"configurable": {"thread_id": 7, "checkpoint_ns": ""}}
+
+    checkpoint = empty_checkpoint()
+    checkpoint["channel_values"] = {"messages": ["hello"]}
+    checkpoint["channel_versions"] = {"messages": 1}
+
+    # Stored with string thread_id (as Pregel does), read/listed/deleted with int thread_id
+    saved_config = saver.put(
+        str_config, checkpoint, {"source": "input", "step": 0}, {"messages": 1}
+    )
+    saver.put_writes(
+        {
+            "configurable": {
+                "thread_id": 7,
+                "checkpoint_ns": "",
+                "checkpoint_id": saved_config["configurable"]["checkpoint_id"],
+            }
+        },
+        [("messages", "write-1")],
+        task_id="task-1",
+    )
+
+    assert list(saver.storage.keys()) == ["7"]
+
+    got = saver.get_tuple(int_config)
+    assert got is not None
+    assert got.config["configurable"]["thread_id"] == "7"
+    assert got.checkpoint["channel_values"] == {"messages": ["hello"]}
+    assert got.pending_writes == [("task-1", "messages", "write-1")]
+
+    got_by_id = saver.get_tuple(
+        {
+            "configurable": {
+                "thread_id": 7,
+                "checkpoint_ns": "",
+                "checkpoint_id": saved_config["configurable"]["checkpoint_id"],
+            }
+        }
+    )
+    assert got_by_id is not None
+    assert got_by_id.checkpoint["id"] == checkpoint["id"]
+
+    listed = list(saver.list({"configurable": {"thread_id": 7}}))
+    assert len(listed) == 1
+    assert listed[0].config["configurable"]["thread_id"] == "7"
+
+    saver.delete_thread(7)  # type: ignore[arg-type]
+    assert "7" not in saver.storage
+    assert saver.writes == {}
+    assert saver.blobs == {}
+    assert saver.get_tuple(str_config) is None
+    assert list(saver.list(int_config)) == []
+
+
+async def test_int_thread_id_put_transcript_and_async() -> None:
+    saver = InMemorySaver()
+    int_config: RunnableConfig = {
+        "configurable": {"thread_id": 42, "checkpoint_ns": ""}
+    }
+    str_config: RunnableConfig = {
+        "configurable": {"thread_id": "42", "checkpoint_ns": ""}
+    }
+
+    checkpoint = empty_checkpoint()
+    checkpoint["channel_values"] = {
+        "messages": _TranscriptWrite("T", 0, 1, [_TranscriptEntry(1, "m1", "a")])
+    }
+    checkpoint["channel_versions"] = {"messages": 1}
+
+    saved = await saver.aput(int_config, checkpoint, {}, {"messages": 1})
+    assert saved["configurable"]["thread_id"] == "42"
+    assert list(saver.storage.keys()) == ["42"]
+
+    transcript = await saver.aget_transcript(
+        config=int_config, ref=_TranscriptRef("T", 1)
+    )
+    assert transcript.entries == [_TranscriptEntry(1, "m1", "a")]
+
+    got = await saver.aget_tuple(int_config)
+    assert got is not None
+    assert got.config["configurable"]["thread_id"] == "42"
+
+    listed = [c async for c in saver.alist({"configurable": {"thread_id": 42}})]
+    assert len(listed) == 1
+
+    history = await saver.aget_delta_channel_history(
+        config=int_config, channels=["messages"]
+    )
+    assert "messages" in history
+
+    await saver.adelete_thread(42)  # type: ignore[arg-type]
+    assert await saver.aget_tuple(str_config) is None
+    assert saver.transcripts == {}
+    assert saver.transcript_entries == {}

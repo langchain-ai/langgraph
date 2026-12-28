@@ -178,7 +178,7 @@ class InMemorySaver(
     ) -> dict[str, _TranscriptRef]:
         """The transcript pointers held by the checkpoint `config` points at."""
         return self._checkpoint_refs(
-            config["configurable"]["thread_id"],
+            str(config["configurable"]["thread_id"]),
             config["configurable"]["checkpoint_ns"],
             config["configurable"].get("checkpoint_id") or "",
             channels,
@@ -231,7 +231,7 @@ class InMemorySaver(
             **values,
             **{k: _TranscriptRef(w.transcript_id, w.head) for k, w in writes.items()},
         }
-        thread_id = config["configurable"]["thread_id"]
+        thread_id = str(config["configurable"]["thread_id"])
         checkpoint_ns = config["configurable"]["checkpoint_ns"]
         for w in writes.values():
             for e in w.entries:
@@ -368,7 +368,7 @@ class InMemorySaver(
     def get_transcript(
         self, *, config: RunnableConfig, ref: _TranscriptRef
     ) -> _Transcript:
-        thread_id = config["configurable"]["thread_id"]
+        thread_id = str(config["configurable"]["thread_id"])
         checkpoint_ns = config["configurable"].get("checkpoint_ns", "")
         transcript_id: str | None = ref.transcript_id
         head = ref.head
@@ -420,7 +420,7 @@ class InMemorySaver(
         """
         if not channels:
             return {}
-        thread_id = config["configurable"]["thread_id"]
+        thread_id = str(config["configurable"]["thread_id"])
         checkpoint_ns = config["configurable"].get("checkpoint_ns", "")
         ns_storage = self.storage.get(thread_id, {}).get(checkpoint_ns, {})
         checkpoint_id = get_checkpoint_id(config) or max(ns_storage, default="")
@@ -502,7 +502,7 @@ class InMemorySaver(
         Returns:
             The retrieved checkpoint tuple, or None if no matching checkpoint was found.
         """
-        thread_id: str = config["configurable"]["thread_id"]
+        thread_id: str = str(config["configurable"]["thread_id"])
         checkpoint_ns: str = config["configurable"].get("checkpoint_ns", "")
         if checkpoint_id := get_checkpoint_id(config):
             if saved := self.storage[thread_id][checkpoint_ns].get(checkpoint_id):
@@ -592,7 +592,9 @@ class InMemorySaver(
         Yields:
             An iterator of matching checkpoint tuples.
         """
-        thread_ids = (config["configurable"]["thread_id"],) if config else self.storage
+        thread_ids = (
+            (str(config["configurable"]["thread_id"]),) if config else self.storage
+        )
         config_checkpoint_ns = (
             config["configurable"].get("checkpoint_ns") if config else None
         )
@@ -701,7 +703,7 @@ class InMemorySaver(
             RunnableConfig: The updated config containing the saved checkpoint's timestamp.
         """
         c = checkpoint.copy()
-        thread_id = config["configurable"]["thread_id"]
+        thread_id = str(config["configurable"]["thread_id"])
         checkpoint_ns = config["configurable"]["checkpoint_ns"]
         values: dict[str, Any] = c.pop("channel_values")  # type: ignore[misc]
         values, commit_transcripts = self._put_transcripts(
@@ -750,7 +752,7 @@ class InMemorySaver(
         Returns:
             RunnableConfig: The updated config containing the saved writes' timestamp.
         """
-        thread_id = config["configurable"]["thread_id"]
+        thread_id = str(config["configurable"]["thread_id"])
         checkpoint_ns = config["configurable"].get("checkpoint_ns", "")
         checkpoint_id = config["configurable"]["checkpoint_id"]
         outer_key = (thread_id, checkpoint_ns, checkpoint_id)
@@ -776,6 +778,7 @@ class InMemorySaver(
         Returns:
             None
         """
+        thread_id = str(thread_id)
         if thread_id in self.storage:
             del self.storage[thread_id]
         for k in list(self.writes.keys()):
