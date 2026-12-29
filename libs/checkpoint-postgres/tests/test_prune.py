@@ -267,7 +267,8 @@ async def test_keep_latest_keeps_each_namespace_head_with_its_writes_and_blobs(
         pytest.param({"m": "w.w."}, [0, 2, 3], id="never stored"),
         pytest.param({"m": "wws"}, [2], id="stored by the head"),
         pytest.param({"m": "sxw."}, [0, 2, 3], id="stored where nothing wrote"),
-        pytest.param({"m": "s..w."}, [3, 4], id="stored under the same version"),
+        pytest.param({"m": "s.."}, [0, 2], id="the head has the snapshot's version"),
+        pytest.param({"m": "s..w."}, [0, 3, 4], id="stored under the same version"),
         pytest.param(
             {"m": "ww.b.w.", "f": ".bw....", "unused": "......."},
             [1, 2, 3, 5, 6],

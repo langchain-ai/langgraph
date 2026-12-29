@@ -370,7 +370,9 @@ def _delta_checkpoints(
     chain = yield PRUNE_CHAIN_SQL, (channels, thread_id, ns), True
     blobs = yield PRUNE_STORED_SQL, (thread_id, ns, channels), True
     writes = yield PRUNE_WRITTEN_SQL, (thread_id, ns, channels), True
-    versions = {(b["channel"], b["version"]) for b in blobs}
+    # Savers before 3.1.2 find a snapshot only on the checkpoint with its marker.
+    marked = {(c["channel"], c["version"]) for c in chain if c["inline"]}
+    versions = {(b["channel"], b["version"]) for b in blobs} - marked
     stored = {
         (c["checkpoint_id"], c["channel"])
         for c in chain
