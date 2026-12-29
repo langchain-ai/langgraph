@@ -35,7 +35,6 @@ from langgraph.checkpoint.postgres.base import (
     _DeltaStage2Row,
     _execute,
     _keep_latest,
-    _refuse_delta_threads,
 )
 from langgraph.checkpoint.postgres.shallow import ShallowPostgresSaver
 
@@ -420,19 +419,21 @@ class PostgresSaver(BasePostgresSaver):
         `"keep_latest"` keeps the latest checkpoint of each namespace (the one
         `get_tuple` loads, plus its parent when it predates v4 and has pending
         sends), with its pending writes and the blobs it references, and
-        deletes the rest. A kept checkpoint whose parent it deletes is left with
-        no parent. A subgraph call's namespace is deleted with the root
+        deletes the rest. A subgraph call's namespace is deleted with the root
         checkpoint the call started from, except a `checkpointer=True`
         subgraph's, which keeps its latest checkpoint. Each thread is pruned in
         its own transaction, on one snapshot of it, so a run appending to the
-        thread meanwhile is safe; forking or replaying from a checkpoint being
+        thread meanwhile is safe (with a `DeltaChannel`, if it runs this version
+        of the saver or later); forking or replaying from a checkpoint being
         deleted is not. A thread that fails because another transaction changed
         it leaves the threads before it pruned, and retrying is safe.
 
-        `"keep_latest"` refuses threads that use a `DeltaChannel`, since it
-        rebuilds the latest value from older checkpoints: if any requested
-        thread does, nothing is pruned. A thread that starts using one before
-        its turn in the batch is refused then, after the threads before it.
+        A `DeltaChannel`'s latest value is rebuilt from older checkpoints, so
+        `"keep_latest"` also keeps the ones holding its writes, back to its last
+        snapshot. After `update_state`, it can keep more than it needs until the
+        next run. A kept checkpoint's parent becomes the next one kept, if any.
+        Only the latest checkpoint is promised to read right: with several
+        `DeltaChannel`s, an older one can miss part of a value.
 
         Args:
             thread_ids: The thread IDs to prune.
@@ -441,8 +442,6 @@ class PostgresSaver(BasePostgresSaver):
         Raises:
             TypeError: If `thread_ids` is a single string.
             ValueError: If `strategy` is unknown.
-            NotImplementedError: If `strategy` is `"keep_latest"` and a thread
-                uses a `DeltaChannel`.
             psycopg.errors.SerializationFailure: If another transaction, such
                 as a second prune, changes a thread's rows while `"keep_latest"`
                 prunes it.
@@ -461,8 +460,6 @@ class PostgresSaver(BasePostgresSaver):
                 for sql in PRUNE_DELETE_THREADS_SQL:
                     cur.execute(sql, (thread_ids,))
             return
-        with self._cursor() as cur:
-            _execute(cur, _refuse_delta_threads(thread_ids))
         for thread_id in thread_ids:
             with self._cursor() as cur:
                 if self.pipe:
@@ -603,6 +600,11 @@ class PostgresSaver(BasePostgresSaver):
                     break
                 cursor = oldest
                 stage1_sql = _build_delta_stage1_sql(channels, paged=True)
+
+        # No page held a walk's next ancestor: a prune relinked the chain between
+        # two pages, or the ancestor's ID sorts above the target's.
+        if any(walk_cursor_by_ch.values()):
+            return super().get_delta_channel_history(config=config, channels=channels)
 
         # Stage 2: per-channel UNION ALL — one writes branch per channel
         # with non-empty chain, plus one blob branch per seeded channel.
