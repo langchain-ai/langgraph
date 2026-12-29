@@ -9,6 +9,7 @@ from contextlib import AbstractAsyncContextManager, AbstractContextManager, Exit
 from contextvars import copy_context
 from types import TracebackType
 from typing import (
+    Any,
     Protocol,
     TypeVar,
     cast,
@@ -157,9 +158,13 @@ class AsyncBackgroundExecutor(AbstractAsyncContextManager):
         __next_tick__: bool = False,  # noop in async (always True)
         **kwargs: P.kwargs,
     ) -> asyncio.Future[T]:
-        coro = cast(Coroutine[None, None, T], fn(*args, **kwargs))
+        coro: Coroutine[None, None, T]
         if self.semaphore:
-            coro = gated(self.semaphore, coro)
+            # Create the inner coroutine only after the semaphore is acquired,
+            # so a task cancelled while queued cannot leak an unawaited coroutine.
+            coro = gated(self.semaphore, fn, args, kwargs)
+        else:
+            coro = cast(Coroutine[None, None, T], fn(*args, **kwargs))
         task = run_coroutine_threadsafe(
             coro,
             self.loop,
@@ -221,10 +226,15 @@ class AsyncBackgroundExecutor(AbstractAsyncContextManager):
                     pass
 
 
-async def gated(semaphore: asyncio.Semaphore, coro: Coroutine[None, None, T]) -> T:
-    """A coroutine that waits for a semaphore before running another coroutine."""
+async def gated(
+    semaphore: asyncio.Semaphore,
+    fn: Callable[..., Awaitable[T]],
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> T:
+    """Wait for a semaphore before creating and running another coroutine."""
     async with semaphore:
-        return await coro
+        return await fn(*args, **kwargs)
 
 
 def next_tick(fn: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:

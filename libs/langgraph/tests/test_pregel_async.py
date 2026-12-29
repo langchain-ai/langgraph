@@ -7,6 +7,7 @@ import operator
 import random
 import threading
 import uuid
+import warnings
 from collections import Counter, defaultdict, deque
 from dataclasses import replace
 from time import perf_counter
@@ -3574,6 +3575,41 @@ async def test_max_concurrency(async_checkpointer: BaseCheckpointSaver) -> None:
     state = await graph.aget_state(thread1)
     assert state.values == ["0", "1"]
     assert await graph.ainvoke(None, thread1) == ["0", "1", *range(100), "3"]
+
+
+async def test_max_concurrency_cancelled_queued_tasks_no_unawaited_coroutine() -> None:
+    class State(TypedDict):
+        n: int
+
+    async def worker(x: dict) -> dict:
+        if x["i"] == 0:
+            raise ValueError("stop")
+        await asyncio.Event().wait()
+        return {}
+
+    builder = StateGraph(State)
+    builder.add_node("worker", worker)
+    builder.add_conditional_edges(
+        START, lambda s: [Send("worker", {"i": i}) for i in range(s["n"])]
+    )
+    graph = builder.compile()
+
+    with warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter("always", RuntimeWarning)
+        with pytest.raises(ValueError, match="stop"):
+            await asyncio.wait_for(
+                graph.ainvoke({"n": 8}, {"max_concurrency": 1}), timeout=3
+            )
+        await asyncio.sleep(0)
+        gc.collect()
+
+    unawaited = [
+        w
+        for w in seen
+        if issubclass(w.category, RuntimeWarning)
+        and "was never awaited" in str(w.message)
+    ]
+    assert not unawaited
 
 
 async def test_max_concurrency_control(async_checkpointer: BaseCheckpointSaver) -> None:
