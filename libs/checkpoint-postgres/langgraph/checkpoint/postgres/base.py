@@ -4,6 +4,7 @@ import random
 import warnings
 from collections.abc import Generator, Mapping, Sequence
 from importlib.metadata import version as get_version
+from itertools import zip_longest
 from typing import Any, TypedDict, cast
 
 from langchain_core.runnables import RunnableConfig
@@ -175,29 +176,39 @@ PRUNE_DELETE_THREADS_SQL = (
 # threads worth pruning, and can go quadratic. They look rows up by primary key
 # instead (`LATERAL ... LIMIT 1`, `= ANY`).
 
-# A `DeltaChannel` leaves update counters in checkpoint metadata, or a
-# snapshot: an inline `true` marker with a blob behind it, which a plain `True`
-# value never has. LangGraph.js inlines no values, but marks the threads its
-# DeltaChannel graphs start with `delta_writes_versioned`.
-PRUNE_DELTA_THREADS_SQL = """
-SELECT thread_id FROM checkpoints
-WHERE thread_id = ANY(%s) AND (
-    metadata ? 'counters_since_delta_snapshot'
-    OR metadata ? 'delta_writes_versioned'
-)
-UNION
-SELECT c.thread_id
-FROM checkpoints c
-CROSS JOIN LATERAL jsonb_each(c.checkpoint -> 'channel_values') AS v
-CROSS JOIN LATERAL (
-    SELECT 1 FROM checkpoint_blobs b
-    WHERE b.thread_id = c.thread_id
-    AND b.checkpoint_ns = c.checkpoint_ns
-    AND b.channel = v.key
-    AND b.version = c.checkpoint -> 'channel_versions' ->> v.key
-    LIMIT 1
-) AS snapshot
-WHERE c.thread_id = ANY(%s) AND v.value = 'true'::jsonb
+# The `DeltaChannel`s of each namespace. One leaves update counters in checkpoint
+# metadata, or a snapshot: an inline `true` marker with a blob behind it, which a
+# plain `True` value never has. LangGraph.js inlines no values, but marks the
+# threads its DeltaChannel graphs start with `delta_writes_versioned`. `channels`
+# is empty when that mark is all there is.
+PRUNE_DELTA_CHANNELS_SQL = """
+SELECT
+    checkpoint_ns,
+    array_remove(array_agg(channel), NULL) AS channels
+FROM (
+    SELECT
+        checkpoint_ns,
+        jsonb_object_keys(metadata -> 'counters_since_delta_snapshot') AS channel
+    FROM checkpoints
+    WHERE thread_id = %s
+    UNION
+    SELECT c.checkpoint_ns, v.key
+    FROM checkpoints c
+    CROSS JOIN LATERAL jsonb_each(c.checkpoint -> 'channel_values') AS v
+    CROSS JOIN LATERAL (
+        SELECT 1 FROM checkpoint_blobs b
+        WHERE b.thread_id = c.thread_id
+        AND b.checkpoint_ns = c.checkpoint_ns
+        AND b.channel = v.key
+        AND b.version = c.checkpoint -> 'channel_versions' ->> v.key
+        LIMIT 1
+    ) AS snapshot
+    WHERE c.thread_id = %s AND v.value = 'true'::jsonb
+    UNION
+    SELECT checkpoint_ns, NULL FROM checkpoints
+    WHERE thread_id = %s AND metadata ? 'delta_writes_versioned'
+) AS found
+GROUP BY checkpoint_ns
 """
 
 # Per namespace: the latest checkpoint, the parent it reads its pending sends
@@ -236,6 +247,38 @@ CROSS JOIN LATERAL (
 
 PRUNE_SNAPSHOT_SQL = "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"
 
+# What `_delta_checkpoints` walks, read in one scan each and joined in Python: a
+# lookup of the blobs and writes per checkpoint goes quadratic on a huge thread
+# the planner takes for a tiny one. `names_all` is whether a checkpoint names
+# every `DeltaChannel` it stores no value for: one a run saved does, but
+# `update_state` only since langgraph 1.2.13 (JS 1.5.0).
+PRUNE_CHAIN_SQL = """
+SELECT
+    c.checkpoint_id,
+    c.parent_checkpoint_id,
+    (
+        c.metadata ->> 'source' = 'loop'
+        OR c.metadata ? 'counters_since_delta_snapshot'
+    ) AS names_all,
+    ch AS channel,
+    c.checkpoint -> 'channel_versions' ->> ch AS version,
+    c.checkpoint -> 'channel_values' -> ch <> 'null' AS inline
+FROM checkpoints c
+LEFT JOIN unnest(%s::text[]) AS ch ON true
+WHERE c.thread_id = %s AND c.checkpoint_ns = %s
+"""
+
+PRUNE_STORED_SQL = """
+SELECT channel, version FROM checkpoint_blobs
+WHERE thread_id = %s AND checkpoint_ns = %s AND channel = ANY(%s)
+AND type <> 'empty'
+"""
+
+PRUNE_WRITTEN_SQL = """
+SELECT DISTINCT checkpoint_id, channel FROM checkpoint_writes
+WHERE thread_id = %s AND checkpoint_ns = %s AND channel = ANY(%s)
+"""
+
 PRUNE_UNKEPT_SQL = """
 SELECT checkpoint_id FROM checkpoints
 WHERE thread_id = %s AND checkpoint_ns = %s AND checkpoint_id <> ALL(%s)
@@ -260,9 +303,23 @@ CROSS JOIN LATERAL jsonb_each_text(deleted.versions) AS v
 """
 
 PRUNE_PARENTS_SQL = """
-UPDATE checkpoints SET parent_checkpoint_id = NULL
+UPDATE checkpoints SET parent_checkpoint_id = %s::jsonb ->> checkpoint_id
 WHERE thread_id = %s AND checkpoint_ns = %s
-AND checkpoint_id = ANY(%s) AND parent_checkpoint_id <> ALL(%s)
+AND parent_checkpoint_id IS DISTINCT FROM %s::jsonb ->> checkpoint_id
+"""
+
+# The checkpoints that name a channel may be deleted, so the oldest one kept
+# names them all for the next prune. The latest can't: with counters it would
+# pass for one that names all its own. A zero counter reads the same as a
+# missing one.
+PRUNE_COUNTERS_SQL = """
+UPDATE checkpoints SET metadata = jsonb_set(
+    metadata,
+    '{counters_since_delta_snapshot}',
+    %s::jsonb || COALESCE(metadata -> 'counters_since_delta_snapshot', '{}')
+)
+WHERE thread_id = %s AND checkpoint_ns = %s AND checkpoint_id = %s
+AND NOT COALESCE(metadata -> 'counters_since_delta_snapshot', '{}') ?& %s
 """
 
 PRUNE_REFERENCED_BLOBS_SQL = """
@@ -296,15 +353,45 @@ def _garbage_blobs(
     return garbage
 
 
-_Statements = Generator[tuple[str, Sequence[Any], bool], list[DictRow], None]
+_Statement = tuple[str, Sequence[Any], bool]
+_Statements = Generator[_Statement, list[DictRow], None]
 
 
-def _refuse_delta_threads(thread_ids: Sequence[str]) -> _Statements:
-    rows = yield PRUNE_DELTA_THREADS_SQL, (thread_ids, thread_ids), True
-    if delta := sorted(r["thread_id"] for r in rows):
-        raise NotImplementedError(
-            f"keep_latest can't prune threads that use a DeltaChannel: {', '.join(delta)}"
-        )
+def _delta_checkpoints(
+    thread_id: str, ns: str, head: str, channels: Sequence[str]
+) -> Generator[_Statement, list[DictRow], list[str]]:
+    """The checkpoints `head` reads its delta channels from, newest first: up its
+    ancestors, a channel's writes until the nearest stored value, as
+    `_try_advance_walks` walks them.
+
+    Includes every checkpoint down to the first that names all its DeltaChannels: a
+    channel that nothing names is stored there, and these hold its writes since.
+    """
+    chain = yield PRUNE_CHAIN_SQL, (channels, thread_id, ns), True
+    blobs = yield PRUNE_STORED_SQL, (thread_id, ns, channels), True
+    writes = yield PRUNE_WRITTEN_SQL, (thread_id, ns, channels), True
+    # Savers 3.1.0 and 3.1.1 find a snapshot only on the checkpoint with its marker.
+    marked = {(c["channel"], c["version"]) for c in chain if c["inline"]}
+    versions = {(b["channel"], b["version"]) for b in blobs} - marked
+    stored = {
+        (c["checkpoint_id"], c["channel"])
+        for c in chain
+        if c["inline"] or (c["channel"], c["version"]) in versions
+    }
+    used = stored | {(w["checkpoint_id"], w["channel"]) for w in writes}
+    unvisited = {c["checkpoint_id"]: c for c in chain}
+    read: list[str] = []
+    unread = set(channels)
+    unnamed = True
+    cid = head
+    # Visits each checkpoint once, so a loop of parent links ends the walk.
+    while (unread or unnamed) and (c := unvisited.pop(cid, None)):
+        if unnamed or any((cid, ch) in used for ch in unread):
+            read.append(cid)
+        unread = {ch for ch in unread if (cid, ch) not in stored}
+        unnamed = unnamed and not c["names_all"]
+        cid = c["parent_checkpoint_id"]
+    return read
 
 
 def _keep_latest(thread_id: str) -> _Statements:
@@ -316,8 +403,8 @@ def _keep_latest(thread_id: str) -> _Statements:
     """
     yield PRUNE_SNAPSHOT_SQL, (), False
     heads = yield PRUNE_HEADS_SQL, (thread_id,) * 4, True
-    # Catches a thread that started using a DeltaChannel after the batch check.
-    yield from _refuse_delta_threads([thread_id])
+    delta = yield PRUNE_DELTA_CHANNELS_SQL, (thread_id,) * 3, True
+    delta_channels = {r["checkpoint_ns"]: r["channels"] for r in delta}
     kept = {
         h["checkpoint_ns"]: [i for i in (h["head"], h["sends_parent"]) if i]
         for h in heads
@@ -339,12 +426,20 @@ def _keep_latest(thread_id: str) -> _Statements:
     for ns, ids in kept.items():
         if ns in calls:
             continue
+        if ns in delta_channels:
+            channels = delta_channels[ns]
+            read = yield from _delta_checkpoints(thread_id, ns, ids[0], channels)
+            ids = list(dict.fromkeys(ids + read))
+            zeros = Jsonb(dict.fromkeys(channels, (0, 0)))
+            params = (zeros, thread_id, ns, ids[-1], channels)
+            yield PRUNE_COUNTERS_SQL, params, False
         unkept = yield PRUNE_UNKEPT_SQL, (thread_id, ns, ids), True
         if unkept:
             deleted = [r["checkpoint_id"] for r in unkept]
             yield PRUNE_WRITES_SQL, (thread_id, ns, deleted), False
         freed = yield PRUNE_CHECKPOINTS_SQL, (thread_id, ns, ids), True
-        yield PRUNE_PARENTS_SQL, (thread_id, ns, ids, ids), False
+        parents = Jsonb(dict(zip_longest(ids, ids[1:])))
+        yield PRUNE_PARENTS_SQL, (parents, thread_id, ns, parents), False
         if freed:
             referenced = yield PRUNE_REFERENCED_BLOBS_SQL, (thread_id, ns), True
             for channel, versions in _garbage_blobs(freed, referenced).items():
@@ -467,7 +562,7 @@ def _build_delta_stage1_sql(
     checkpoint), so no row newer than the target is part of its chain.
 
     When `paged=False`, the WHERE has no cursor predicate and there's no
-    LIMIT/ORDER BY — kept as a non-public helper for tests/diagnostics.
+    LIMIT/ORDER BY, so one statement reads every checkpoint.
     """
     cols = []
     for i in range(len(channels)):

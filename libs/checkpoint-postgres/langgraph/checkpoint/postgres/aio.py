@@ -35,7 +35,6 @@ from langgraph.checkpoint.postgres.base import (
     _build_delta_stage2_sql,
     _DeltaStage2Row,
     _keep_latest,
-    _refuse_delta_threads,
 )
 from langgraph.checkpoint.postgres.shallow import AsyncShallowPostgresSaver
 
@@ -382,8 +381,6 @@ class AsyncPostgresSaver(BasePostgresSaver):
         Raises:
             TypeError: If `thread_ids` is a single string.
             ValueError: If `strategy` is unknown.
-            NotImplementedError: If `strategy` is `"keep_latest"` and a thread
-                uses a `DeltaChannel`.
             psycopg.errors.SerializationFailure: If another transaction, such
                 as a second prune, changes a thread's rows while `"keep_latest"`
                 prunes it.
@@ -402,8 +399,6 @@ class AsyncPostgresSaver(BasePostgresSaver):
                 for sql in PRUNE_DELETE_THREADS_SQL:
                     await cur.execute(sql, (thread_ids,))
             return
-        async with self._cursor() as cur:
-            await _aexecute(cur, _refuse_delta_threads(thread_ids))
         for thread_id in thread_ids:
             async with self._cursor() as cur:
                 if self.pipe:
@@ -470,6 +465,11 @@ class AsyncPostgresSaver(BasePostgresSaver):
         the async equivalent with internal stage-1 paging and per-channel
         UNION ALL stage-2.
         """
+        return await self._adelta_channel_history(config, channels, paged=True)
+
+    async def _adelta_channel_history(
+        self, config: RunnableConfig, channels: Sequence[str], *, paged: bool
+    ) -> Mapping[str, DeltaChannelHistory]:
         if not channels:
             return {}
         channels = list(channels)
@@ -482,7 +482,7 @@ class AsyncPostgresSaver(BasePostgresSaver):
                 return {ch: {"writes": []} for ch in channels}
             checkpoint_id = target.config["configurable"]["checkpoint_id"]
 
-        stage1_sql = _build_delta_stage1_sql(channels, paged=True, include_cursor=True)
+        stage1_sql = _build_delta_stage1_sql(channels, paged=paged, include_cursor=True)
         parent_of: dict[str, str | None] = {}
         ver_by_i_by_cid: list[dict[str, str | None]] = [{} for _ in channels]
         hb_by_i_by_cid: list[dict[str, bool]] = [{} for _ in channels]
@@ -500,9 +500,9 @@ class AsyncPostgresSaver(BasePostgresSaver):
                 for ch in channels:
                     # ver_i, blob channel, blob version, inline_i
                     stage1_params.extend([ch, ch, ch, ch])
-                stage1_params.extend(
-                    [thread_id, checkpoint_ns, cursor, _DELTA_PAGE_SIZE]
-                )
+                stage1_params.extend([thread_id, checkpoint_ns])
+                if paged:
+                    stage1_params.extend([cursor, _DELTA_PAGE_SIZE])
                 await cur.execute(stage1_sql, stage1_params)
                 page = await cur.fetchall()
                 if not page:
@@ -528,10 +528,20 @@ class AsyncPostgresSaver(BasePostgresSaver):
                     walk_cursor_by_ch,
                     seeded,
                 )
-                if len(seeded) == len(channels) or len(page) < _DELTA_PAGE_SIZE:
+                if (
+                    not paged
+                    or len(seeded) == len(channels)
+                    or len(page) < _DELTA_PAGE_SIZE
+                ):
                     break
                 cursor = oldest
                 stage1_sql = _build_delta_stage1_sql(channels, paged=True)
+
+        # No page held a walk's next ancestor: a prune relinked the chain between
+        # two pages, or the ancestor's ID sorts above the target's. So read every
+        # checkpoint in one statement, which no prune can split.
+        if paged and any(walk_cursor_by_ch.values()):
+            return await self._adelta_channel_history(config, channels, paged=False)
 
         channels_with_chain = [ch for ch in channels if chain_by_ch[ch]]
         channels_with_seed = [ch for ch in channels if seed_ver_by_ch[ch] is not None]
