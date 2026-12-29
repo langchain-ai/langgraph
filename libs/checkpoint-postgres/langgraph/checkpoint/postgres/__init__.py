@@ -424,9 +424,10 @@ class PostgresSaver(BasePostgresSaver):
         subgraph's, which keeps its latest checkpoint. Each thread is pruned in
         its own transaction, on one snapshot of it, so a run appending to the
         thread meanwhile is safe (with a `DeltaChannel`, if it runs this version
-        of the saver or later); forking or replaying from a checkpoint being
-        deleted is not. A thread that fails because another transaction changed
-        it leaves the threads before it pruned, and retrying is safe.
+        of the saver or later). Runs that overlap on the thread, or fork or
+        replay from a checkpoint being deleted, can lose earlier values without
+        an error. A thread that fails because another transaction changed it
+        leaves the threads before it pruned, and retrying is safe.
 
         A `DeltaChannel`'s latest value is rebuilt from older checkpoints, so
         `"keep_latest"` also keeps the ones holding its writes, back to its last
