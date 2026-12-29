@@ -868,7 +868,7 @@ def _acall(
             stream=stream,
         ),
         loop,
-        lazy=False,
+        lazy=True,
     )
     return fut
 
