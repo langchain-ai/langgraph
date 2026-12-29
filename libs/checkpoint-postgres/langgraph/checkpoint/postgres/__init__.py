@@ -534,6 +534,11 @@ class PostgresSaver(BasePostgresSaver):
           over-fetch of a single `channel = ANY(channels)` filter when
           channels have different chain depths.
         """
+        return self._delta_channel_history(config, channels, paged=True)
+
+    def _delta_channel_history(
+        self, config: RunnableConfig, channels: Sequence[str], *, paged: bool
+    ) -> Mapping[str, DeltaChannelHistory]:
         if not channels:
             return {}
         channels = list(channels)
@@ -548,7 +553,7 @@ class PostgresSaver(BasePostgresSaver):
 
         # Stage 1: paged K-JSONB-lookup scan, walking the parent chain in
         # Python after each page. Stops as soon as every channel has its seed.
-        stage1_sql = _build_delta_stage1_sql(channels, paged=True, include_cursor=True)
+        stage1_sql = _build_delta_stage1_sql(channels, paged=paged, include_cursor=True)
         parent_of: dict[str, str | None] = {}
         ver_by_i_by_cid: list[dict[str, str | None]] = [{} for _ in channels]
         hb_by_i_by_cid: list[dict[str, bool]] = [{} for _ in channels]
@@ -566,9 +571,9 @@ class PostgresSaver(BasePostgresSaver):
                 for ch in channels:
                     # ver_i, blob channel, blob version, inline_i
                     stage1_params.extend([ch, ch, ch, ch])
-                stage1_params.extend(
-                    [thread_id, checkpoint_ns, cursor, _DELTA_PAGE_SIZE]
-                )
+                stage1_params.extend([thread_id, checkpoint_ns])
+                if paged:
+                    stage1_params.extend([cursor, _DELTA_PAGE_SIZE])
                 cur.execute(stage1_sql, stage1_params)
                 page = cur.fetchall()
                 if not page:
@@ -596,15 +601,20 @@ class PostgresSaver(BasePostgresSaver):
                 )
                 # Stop if every channel is seeded, or the page was short
                 # (chain exhausted — no more rows to fetch).
-                if len(seeded) == len(channels) or len(page) < _DELTA_PAGE_SIZE:
+                if (
+                    not paged
+                    or len(seeded) == len(channels)
+                    or len(page) < _DELTA_PAGE_SIZE
+                ):
                     break
                 cursor = oldest
                 stage1_sql = _build_delta_stage1_sql(channels, paged=True)
 
         # No page held a walk's next ancestor: a prune relinked the chain between
-        # two pages, or the ancestor's ID sorts above the target's.
-        if any(walk_cursor_by_ch.values()):
-            return super().get_delta_channel_history(config=config, channels=channels)
+        # two pages, or the ancestor's ID sorts above the target's. So read every
+        # checkpoint in one statement, which no prune can split.
+        if paged and any(walk_cursor_by_ch.values()):
+            return self._delta_channel_history(config, channels, paged=False)
 
         # Stage 2: per-channel UNION ALL — one writes branch per channel
         # with non-empty chain, plus one blob branch per seeded channel.

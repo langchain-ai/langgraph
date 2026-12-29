@@ -10,7 +10,7 @@ from langgraph.checkpoint.base.id import uuid6
 from langgraph.checkpoint.conformance import validate
 from langgraph.checkpoint.conformance.initializer import checkpointer_test
 from langgraph.checkpoint.serde.types import TASKS, _DeltaSnapshot
-from psycopg import AsyncConnection
+from psycopg import AsyncConnection, AsyncCursor, Cursor
 
 from langgraph.checkpoint.postgres import PostgresSaver
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
@@ -19,7 +19,6 @@ from langgraph.checkpoint.postgres.base import (
     PRUNE_DELTA_CHANNELS_SQL,
     PRUNE_HEADS_SQL,
     PRUNE_REFERENCED_BLOBS_SQL,
-    BasePostgresSaver,
 )
 from tests.conftest import DEFAULT_POSTGRES_URI, DEFAULT_URI
 from tests.test_async import _saver as _async_saver
@@ -465,32 +464,53 @@ async def test_keep_latest_ends_at_a_parent_that_is_missing_or_loops(
         assert await _read(saver, configs[-1], ["m"]) == before
 
 
+@pytest.mark.parametrize("root", [None, "missing"])
 @pytest.mark.parametrize("name", ["base", "aio_base"])
-async def test_history_read_survives_a_prune_between_its_pages(
-    name: str, monkeypatch: pytest.MonkeyPatch
+async def test_history_read_survives_a_prune_between_any_two_statements(
+    name: str, root: str | None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     for module in ("postgres", "postgres.aio"):
         monkeypatch.setattr(f"langgraph.checkpoint.{module}._DELTA_PAGE_SIZE", 2)
-    ingest = BasePostgresSaver._ingest_stage1_page
+    cursor = Cursor if name == "base" else AsyncCursor
+    execute = cursor.execute
     async with _saver(name) as saver:
-        thread_id = str(uuid4())
-        configs = await _delta_thread(saver, thread_id, {"m": "wb.w...."})
-        before = await _read(saver, configs[-1], ["m"])
+        uri = DEFAULT_POSTGRES_URI + saver.conn.info.dbname
 
-        def prune_once(*args: Any) -> str | None:
-            monkeypatch.setattr(
-                BasePostgresSaver, "_ingest_stage1_page", staticmethod(ingest)
+        async def read_with_a_prune_before(statement: int) -> bool:
+            """Whether the read got to that statement."""
+            thread_id = str(uuid4())
+            lines = {"m": "wb.w....", "f": "w..w...."}
+            configs = await _delta_thread(saver, thread_id, lines)
+            await _sql(
+                saver,
+                "UPDATE checkpoints SET parent_checkpoint_id = %s WHERE thread_id = %s"
+                " AND parent_checkpoint_id IS NULL RETURNING 1",
+                root,
+                thread_id,
             )
-            uri = DEFAULT_POSTGRES_URI + saver.conn.info.dbname
-            with PostgresSaver.from_conn_string(uri) as pruner:
-                pruner.prune([thread_id])
-            return ingest(*args)
+            before = await _read(saver, configs[-1], lines)
+            ran = 0
 
-        monkeypatch.setattr(
-            BasePostgresSaver, "_ingest_stage1_page", staticmethod(prune_once)
-        )
-        assert await _read(saver, configs[-1], ["m"]) == before
-        assert [i for i, *_ in await _links(saver, configs)] == [1, 3, 7]
+            def hooked(*args: Any, **kwargs: Any) -> Any:
+                nonlocal ran
+                ran += 1
+                if ran == statement:
+                    with PostgresSaver.from_conn_string(uri) as pruner:
+                        pruner.prune([thread_id])
+                return execute(*args, **kwargs)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(cursor, "execute", hooked)
+                assert await _read(saver, configs[-1], lines) == before, statement
+            if ran < statement:
+                return False
+            assert [i for i, *_ in await _links(saver, configs)] == [0, 1, 3, 7]
+            return True
+
+        statement = 1
+        while await read_with_a_prune_before(statement):
+            statement += 1
+        assert statement > 6, "the read should take several pages"
 
 
 @pytest.mark.parametrize("name", ["base", "aio_base"])
