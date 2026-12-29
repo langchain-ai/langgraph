@@ -233,6 +233,7 @@ class PregelLoop:
 
     _migrate_checkpoint: Callable[[Checkpoint], None] | None
     submit: Submit
+    _submit_writes: Submit | None = None
     channels: Mapping[str, BaseChannel]
     # Futures from `checkpointer.put_writes` calls that produced delta-channel
     # writes. `_put_checkpoint` hands this list to the save it submits, which
@@ -551,12 +552,13 @@ class PregelLoop:
                     CONFIG_KEY_CHECKPOINT_ID: self.checkpoint["id"],
                 },
             )
+            submit_writes = self._submit_writes or self.submit
             if self.checkpointer_put_writes_accepts_task_path:
                 if hasattr(self, "tasks"):
                     task = self.tasks.get(task_id)
                 else:
                     task = None
-                fut = self.submit(
+                fut = submit_writes(
                     self.checkpointer_put_writes,
                     config,
                     writes_to_save,
@@ -564,7 +566,7 @@ class PregelLoop:
                     task_path_str(task.path) if task else "",
                 )
             else:
-                fut = self.submit(
+                fut = submit_writes(
                     self.checkpointer_put_writes,
                     config,
                     writes_to_save,
@@ -607,12 +609,13 @@ class PregelLoop:
             if task_id in self._written_task_ids:
                 by_task[task_id].append((channel, value))
         # submit writes to checkpointer
+        submit_writes = self._submit_writes or self.submit
         for task_id, writes in by_task.items():
             if self.checkpointer_put_writes_accepts_task_path and hasattr(
                 self, "tasks"
             ):
                 task = self.tasks.get(task_id)
-                self.submit(
+                submit_writes(
                     self.checkpointer_put_writes,
                     config,
                     writes,
@@ -620,7 +623,7 @@ class PregelLoop:
                     task_path_str(task.path) if task else "",
                 )
             else:
-                self.submit(
+                submit_writes(
                     self.checkpointer_put_writes,
                     config,
                     writes,
@@ -1566,9 +1569,10 @@ class PregelLoop:
                 CONFIG_KEY_CHECKPOINT_ID: anchor_config[CONF][CONFIG_KEY_CHECKPOINT_ID],
             },
         )
+        submit_writes = self._submit_writes or self.submit
         for (tid, path), entries in grouped.items():
             if self.checkpointer_put_writes_accepts_task_path:
-                fut = self.submit(
+                fut = submit_writes(
                     self.checkpointer_put_writes,
                     anchor_write_config,
                     entries,
@@ -1576,7 +1580,7 @@ class PregelLoop:
                     path,
                 )
             else:
-                fut = self.submit(
+                fut = submit_writes(
                     self.checkpointer_put_writes,
                     anchor_write_config,
                     entries,
@@ -1968,6 +1972,14 @@ class SyncPregelLoop(PregelLoop, AbstractContextManager):
         self._exit_delta_writes = (
             [] if self.durability == "exit" and self.checkpointer is not None else None
         )
+        # Enter the dedicated checkpointer-write executor before the node
+        # executor so it stays open until all running nodes finish on exit,
+        # and writes never wait behind queued node tasks (#10357).
+        self._submit_writes = (
+            self.stack.enter_context(BackgroundExecutor({"max_concurrency": 1}))
+            if self.checkpointer_put_writes is not None
+            else None
+        )
         self.submit = self.stack.enter_context(BackgroundExecutor(self.config))
         self.channels, self.managed = channels_from_checkpoint(
             self.specs,
@@ -2229,6 +2241,14 @@ class AsyncPregelLoop(PregelLoop, AbstractAsyncContextManager):
         self._error_handler_write_futs = []
         self._exit_delta_writes = (
             [] if self.durability == "exit" and self.checkpointer is not None else None
+        )
+        # Enter the dedicated checkpointer-write executor before the node
+        # executor so it stays open until all running nodes finish on exit,
+        # and writes never wait on the node concurrency semaphore (#10357).
+        self._submit_writes = (
+            await self.stack.enter_async_context(AsyncBackgroundExecutor({}))
+            if self.checkpointer_put_writes is not None
+            else None
         )
         self.submit = await self.stack.enter_async_context(
             AsyncBackgroundExecutor(self.config)

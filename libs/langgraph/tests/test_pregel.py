@@ -10385,3 +10385,61 @@ async def test_delta_channel_async_write_ordering() -> None:
 
     state = await graph.aget_state(config)
     assert len(state.values["messages"]) == 6  # 3 human + 3 AI
+
+
+def test_put_writes_not_blocked_by_queued_nodes() -> None:
+    """Regression test for #10357: finished node writes must persist while
+    other tasks in the same super-step wait on max_concurrency slots."""
+
+    class State(TypedDict):
+        paid: Annotated[list[int], operator.add]
+
+    class TrackingSaver(InMemorySaver):
+        def __init__(self) -> None:
+            super().__init__()
+            self.write_persisted = threading.Event()
+
+        def put_writes(
+            self,
+            config: RunnableConfig,
+            writes: Sequence[tuple[str, Any]],
+            task_id: str,
+            task_path: str = "",
+        ) -> None:
+            if any(channel == "paid" and value == [42] for channel, value in writes):
+                self.write_persisted.set()
+            super().put_writes(config, writes, task_id, task_path)
+
+    saver = TrackingSaver()
+    lock = threading.Lock()
+    started = 0
+    unblocked: list[bool] = []
+
+    def pay(order: dict[str, int]) -> dict[str, list[int]]:
+        nonlocal started
+        with lock:
+            started += 1
+            is_first = started == 1
+        if is_first:
+            return {"paid": [42]}
+        ok = saver.write_persisted.wait(timeout=2.0)
+        with lock:
+            unblocked.append(ok)
+        return {"paid": [order["n"]]}
+
+    builder = StateGraph(State)
+    builder.add_node("pay", pay)
+    builder.add_conditional_edges(
+        START, lambda _: [Send("pay", {"n": i}) for i in range(4)], ["pay"]
+    )
+    graph = builder.compile(checkpointer=saver)
+    result = graph.invoke(
+        {"paid": []},
+        {"configurable": {"thread_id": "issue-10357-sync"}, "max_concurrency": 2},
+        durability="sync",
+    )
+
+    assert saver.write_persisted.is_set()
+    assert unblocked == [True, True, True]
+    assert 42 in result["paid"]
+    assert len(result["paid"]) == 4

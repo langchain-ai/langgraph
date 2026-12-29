@@ -8,6 +8,7 @@ import random
 import threading
 import uuid
 from collections import Counter, defaultdict, deque
+from collections.abc import Sequence
 from dataclasses import replace
 from time import perf_counter
 from typing import (
@@ -10098,3 +10099,54 @@ async def test_node_error_handler_handles_subgraph_internal_failure_async() -> N
     assert result["foo"] == "handled_async_subgraph"
     assert captured["from_node_name"] == "subgraph_node"
     assert isinstance(captured["from_node_error"], BaseException)
+
+
+async def test_aput_writes_not_blocked_by_queued_nodes() -> None:
+    """Regression test for #10357: finished node writes must not wait on the
+    max_concurrency semaphore behind other tasks in the same super-step."""
+
+    class State(TypedDict):
+        paid: Annotated[list[int], operator.add]
+
+    class TrackingSaver(InMemorySaver):
+        def __init__(self) -> None:
+            super().__init__()
+            self.write_persisted = asyncio.Event()
+
+        async def aput_writes(
+            self,
+            config: RunnableConfig,
+            writes: Sequence[tuple[str, Any]],
+            task_id: str,
+            task_path: str = "",
+        ) -> None:
+            if any(channel == "paid" and value == [42] for channel, value in writes):
+                self.write_persisted.set()
+            await super().aput_writes(config, writes, task_id, task_path)
+
+    saver = TrackingSaver()
+    started = 0
+
+    async def pay(order: dict[str, int]) -> dict[str, list[int]]:
+        nonlocal started
+        started += 1
+        if started == 1:
+            return {"paid": [42]}
+        await asyncio.wait_for(saver.write_persisted.wait(), timeout=2.0)
+        return {"paid": [order["n"]]}
+
+    builder = StateGraph(State)
+    builder.add_node("pay", pay)
+    builder.add_conditional_edges(
+        START, lambda _: [Send("pay", {"n": i}) for i in range(4)], ["pay"]
+    )
+    graph = builder.compile(checkpointer=saver)
+    result = await graph.ainvoke(
+        {"paid": []},
+        {"configurable": {"thread_id": "issue-10357-async"}, "max_concurrency": 2},
+        durability="sync",
+    )
+
+    assert saver.write_persisted.is_set()
+    assert 42 in result["paid"]
+    assert len(result["paid"]) == 4
