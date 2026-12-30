@@ -31,7 +31,7 @@ def generate_checkpoint(
         channel_values=channel_values if channel_values is not None else {},
         channel_versions=channel_versions if channel_versions is not None else {},
         versions_seen=versions_seen if versions_seen is not None else {},
-        pending_sends=[],  # ty: ignore[invalid-key]
+        pending_sends=[],  # ty: ignore[unknown-typed-dict-constructor-key]
         updated_channels=None,
     )
 
