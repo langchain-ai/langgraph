@@ -1,5 +1,6 @@
 import json
 import os
+from collections.abc import Iterator
 from functools import partial
 from pathlib import Path
 from unittest.mock import patch
@@ -17,7 +18,7 @@ def deployment_metrics_response():
 
 
 @pytest.fixture(autouse=True)
-def disable_analytics_env() -> None:
+def disable_analytics_env() -> Iterator[None]:
     """Disable analytics for unit tests LANGGRAPH_CLI_NO_ANALYTICS."""
     # First check if the environment variable is already set, if so, log a warning prior
     # to overriding it.
