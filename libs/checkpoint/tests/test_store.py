@@ -1243,3 +1243,24 @@ def test_non_ascii(fake_embeddings: CharacterEmbeddings) -> None:
     assert result3[0].key == "3"
     assert result4[0].key == "4"
     assert result5[0].key == "5"
+
+
+class _PartialAsyncEncoder:
+    async def __call__(self, texts: list[str], *, model: str) -> list[list[float]]:
+        assert model == "demo"
+        return [[1.0, 0.0] for _ in texts]
+
+
+async def test_in_memory_store_with_partial_async_embedder() -> None:
+    from functools import partial
+
+    from langgraph.store.memory import InMemoryStore
+
+    encoder = _PartialAsyncEncoder()
+    embed = partial(encoder, model="demo")
+    store = InMemoryStore(index={"dims": 2, "embed": embed})
+
+    await store.aput(("docs",), "a", {"text": "hello"})
+    results = await store.asearch(("docs",), query="hello")
+
+    assert results[0].score == 1.0

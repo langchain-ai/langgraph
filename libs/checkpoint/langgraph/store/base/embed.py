@@ -412,6 +412,8 @@ def _is_async_callable(
     Returns:
         True if the function is async, False otherwise.
     """
+    while isinstance(func, functools.partial):
+        func = func.func
     return (
         asyncio.iscoroutinefunction(func)
         or hasattr(func, "__call__")  # noqa: B004
