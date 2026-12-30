@@ -608,6 +608,11 @@ class PregelRunner:
                 pass
             else:
                 # save error to checkpointer
+                # Consumed resume answers belong to the failed attempt only; keeping
+                # them would pin stale values to the task's still-pending interrupts.
+                kept = [w for w in task.writes if w[0] != RESUME]
+                task.writes.clear()
+                task.writes.extend(kept)
                 task.writes.append((ERROR, exception))
                 if self._should_route_to_error_handler(task) and not isinstance(
                     exception, GraphBubbleUp
