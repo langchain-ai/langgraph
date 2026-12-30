@@ -14,6 +14,10 @@ from langgraph._internal._typing import MISSING
 from langgraph.channels.binop import BinaryOperatorAggregate, _get_overwrite
 from langgraph.channels.delta import DeltaChannel
 from langgraph.channels.last_value import LastValue
+from langgraph.channels.named_barrier_value import (
+    NamedBarrierValue,
+    NamedBarrierValueAfterFinish,
+)
 from langgraph.channels.topic import Topic
 from langgraph.channels.untracked_value import UntrackedValue
 from langgraph.errors import EmptyChannelError, InvalidUpdateError
@@ -90,6 +94,47 @@ def test_topic_accumulate() -> None:
     assert channel.get() == ["a", "b", "b", "c", "d", "d"]
     assert channel.update(["e"])
     assert channel.get() == ["a", "b", "b", "c", "d", "d", "e"]
+
+
+def test_topic_checkpoint_is_isolated_from_channel_and_restore_input() -> None:
+    channel = Topic(str, accumulate=True).from_checkpoint(MISSING)
+    channel.update(["a"])
+
+    checkpoint = channel.checkpoint()
+    channel.update(["b"])
+    assert checkpoint == ["a"]
+
+    restored = Topic(str, accumulate=True).from_checkpoint(checkpoint)
+    checkpoint.append("c")
+    assert restored.get() == ["a"]
+
+
+def test_named_barrier_checkpoint_is_isolated_from_channel_and_restore_input() -> None:
+    channel = NamedBarrierValue(str, {"a", "b"}).from_checkpoint(MISSING)
+    channel.update(["a"])
+
+    checkpoint = channel.checkpoint()
+    channel.update(["b"])
+    assert checkpoint == {"a"}
+
+    restored = NamedBarrierValue(str, {"a", "b"}).from_checkpoint(checkpoint)
+    checkpoint.add("b")
+    assert restored.seen == {"a"}
+
+
+def test_named_barrier_after_finish_checkpoint_is_isolated() -> None:
+    channel = NamedBarrierValueAfterFinish(str, {"a"}).from_checkpoint(MISSING)
+    channel.update(["a"])
+    channel.finish()
+
+    checkpoint = channel.checkpoint()
+    channel.consume()
+    assert checkpoint == ({"a"}, True)
+
+    restored = NamedBarrierValueAfterFinish(str, {"a"}).from_checkpoint(checkpoint)
+    checkpoint[0].clear()
+    assert restored.seen == {"a"}
+    assert restored.finished is True
 
 
 def test_binop() -> None:
