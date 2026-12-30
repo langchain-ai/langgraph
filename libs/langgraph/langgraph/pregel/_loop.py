@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import binascii
 import concurrent.futures
+import threading
 from collections import defaultdict, deque
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import (
@@ -155,6 +156,9 @@ P = ParamSpec("P")
 
 
 WritesT = Sequence[tuple[str, Any]]
+
+_ACTIVE_RESUMES_LOCK = threading.Lock()
+_ACTIVE_RESUMES: set[tuple[int, str]] = set()
 
 
 def DuplexStream(*streams: StreamProtocol) -> StreamProtocol:
@@ -449,6 +453,32 @@ class PregelLoop:
         )
         runtime = self.config[CONF].get(CONFIG_KEY_RUNTIME)
         self.control = runtime.control if isinstance(runtime, Runtime) else None
+
+    def _acquire_resume_claim(self) -> tuple[int, str] | None:
+        if (
+            self.is_nested
+            or self.checkpointer is None
+            or not isinstance(self.input, Command)
+            or self.input.resume is None
+        ):
+            return None
+        thread_id = self.checkpoint_config[CONF].get(CONFIG_KEY_THREAD_ID)
+        if thread_id is None:
+            return None
+        key = (id(self.checkpointer), str(thread_id))
+        with _ACTIVE_RESUMES_LOCK:
+            if key in _ACTIVE_RESUMES:
+                raise RuntimeError(
+                    f"Concurrent Command(resume=...) on thread_id {thread_id!r} "
+                    "is not allowed while another resume is already in progress."
+                )
+            _ACTIVE_RESUMES.add(key)
+        return key
+
+    @staticmethod
+    def _release_resume_claim(key: tuple[int, str]) -> None:
+        with _ACTIVE_RESUMES_LOCK:
+            _ACTIVE_RESUMES.discard(key)
 
     def _push_graph_lifecycle_event(
         self,
@@ -1902,92 +1932,104 @@ class SyncPregelLoop(PregelLoop, AbstractContextManager):
     # context manager
 
     def __enter__(self) -> Self:
-        self._graph_lifecycle_events = deque()
-        if not self.checkpointer:
-            saved = None
-        elif self.checkpoint_config[CONF].get(CONFIG_KEY_CHECKPOINT_ID):
-            # Explicit checkpoint_id requested — fetch that exact checkpoint.
-            # This covers both normal replay and subgraphs resolved via
-            # checkpoint_map during time-travel.
-            saved = self.checkpointer.get_tuple(self.checkpoint_config)
-            if saved is not None:
-                self._addressed_checkpoint_superseded = checkpoint_superseded(
-                    self.checkpointer, self.checkpoint_config, saved
+        claim_key = self._acquire_resume_claim()
+        try:
+            if claim_key is not None:
+                self.stack.callback(self._release_resume_claim, claim_key)
+            self._graph_lifecycle_events = deque()
+            if not self.checkpointer:
+                saved = None
+            elif self.checkpoint_config[CONF].get(CONFIG_KEY_CHECKPOINT_ID):
+                # Explicit checkpoint_id requested — fetch that exact checkpoint.
+                # This covers both normal replay and subgraphs resolved via
+                # checkpoint_map during time-travel.
+                saved = self.checkpointer.get_tuple(self.checkpoint_config)
+                if saved is not None:
+                    self._addressed_checkpoint_superseded = checkpoint_superseded(
+                        self.checkpointer, self.checkpoint_config, saved
+                    )
+            elif replay_state := self.config[CONF].get(CONFIG_KEY_REPLAY_STATE):
+                # Subgraph replay: the parent is replaying and passed us a
+                # replay_state with its checkpoint_id. Look up our checkpoint
+                # from the parent's checkpoint_map instead of fetching latest.
+                saved = replay_state.get_checkpoint(
+                    self.config[CONF].get(CONFIG_KEY_CHECKPOINT_NS, ""),
+                    self.checkpointer,
+                    self.checkpoint_config,
                 )
-        elif replay_state := self.config[CONF].get(CONFIG_KEY_REPLAY_STATE):
-            # Subgraph replay: the parent is replaying and passed us a
-            # replay_state with its checkpoint_id. Look up our checkpoint
-            # from the parent's checkpoint_map instead of fetching latest.
-            saved = replay_state.get_checkpoint(
-                self.config[CONF].get(CONFIG_KEY_CHECKPOINT_NS, ""),
-                self.checkpointer,
-                self.checkpoint_config,
-            )
-            # Clear RESUMING so _first re-applies input instead of resuming.
-            # This recreates ephemeral routing channels so nodes trigger
-            # naturally via version comparison.
-            self.config[CONF].pop(CONFIG_KEY_RESUMING, None)
-        else:
-            # Normal case: fetch the most recent checkpoint for this
-            # graph/thread. Returns None on first invocation.
-            saved = self.checkpointer.get_tuple(self.checkpoint_config)
-            self._loaded_latest = True
+                # Clear RESUMING so _first re-applies input instead of resuming.
+                # This recreates ephemeral routing channels so nodes trigger
+                # naturally via version comparison.
+                self.config[CONF].pop(CONFIG_KEY_RESUMING, None)
+            else:
+                # Normal case: fetch the most recent checkpoint for this
+                # graph/thread. Returns None on first invocation.
+                saved = self.checkpointer.get_tuple(self.checkpoint_config)
+                self._loaded_latest = True
 
-        # Capture before the synthetic-empty fallback below overwrites `saved`.
-        # `_put_exit_delta_writes` uses this on first run (no persisted parent)
-        # to lazy-create a stub instead of anchoring delta writes on a parent.
-        self._has_persisted_parent = saved is not None
-        if saved is None:
-            saved = CheckpointTuple(
-                self.checkpoint_config, empty_checkpoint(), {"step": -2}, None, []
+            # Capture before the synthetic-empty fallback below overwrites `saved`.
+            # `_put_exit_delta_writes` uses this on first run (no persisted parent)
+            # to lazy-create a stub instead of anchoring delta writes on a parent.
+            self._has_persisted_parent = saved is not None
+            if saved is None:
+                saved = CheckpointTuple(
+                    self.checkpoint_config, empty_checkpoint(), {"step": -2}, None, []
+                )
+            elif self._migrate_checkpoint is not None:
+                self._migrate_checkpoint(saved.checkpoint)
+            self.checkpoint_config = {
+                **self.checkpoint_config,
+                **saved.config,
+                CONF: {
+                    CONFIG_KEY_CHECKPOINT_NS: "",
+                    **self.checkpoint_config.get(CONF, {}),
+                    **saved.config.get(CONF, {}),
+                },
+            }
+            self._initial_checkpoint_config = self.checkpoint_config
+            self.prev_checkpoint_config = saved.parent_config
+            self.checkpoint_id_saved = saved.checkpoint["id"]
+            self.checkpoint = saved.checkpoint
+            self._transcript_forks = TranscriptForks(saved.checkpoint)
+            self.checkpoint_metadata = saved.metadata
+            self.checkpoint_pending_writes = (
+                [(str(tid), k, v) for tid, k, v in saved.pending_writes]
+                if saved.pending_writes is not None
+                else []
             )
-        elif self._migrate_checkpoint is not None:
-            self._migrate_checkpoint(saved.checkpoint)
-        self.checkpoint_config = {
-            **self.checkpoint_config,
-            **saved.config,
-            CONF: {
-                CONFIG_KEY_CHECKPOINT_NS: "",
-                **self.checkpoint_config.get(CONF, {}),
-                **saved.config.get(CONF, {}),
-            },
-        }
-        self._initial_checkpoint_config = self.checkpoint_config
-        self.prev_checkpoint_config = saved.parent_config
-        self.checkpoint_id_saved = saved.checkpoint["id"]
-        self.checkpoint = saved.checkpoint
-        self._transcript_forks = TranscriptForks(saved.checkpoint)
-        self.checkpoint_metadata = saved.metadata
-        self.checkpoint_pending_writes = (
-            [(str(tid), k, v) for tid, k, v in saved.pending_writes]
-            if saved.pending_writes is not None
-            else []
-        )
-        self._delta_write_futs = []
-        self._error_handler_write_futs = []
-        self._exit_delta_writes = (
-            [] if self.durability == "exit" and self.checkpointer is not None else None
-        )
-        self.submit = self.stack.enter_context(BackgroundExecutor(self.config))
-        self.channels, self.managed = channels_from_checkpoint(
-            self.specs,
-            self.checkpoint,
-            saver=self.checkpointer,
-            config=self.checkpoint_config,
-        )
-        self.stack.push(self._suppress_interrupt)
-        self.status = "input"
-        self.step = self.checkpoint_metadata["step"] + 1
-        self.stop = self.step + self.config["recursion_limit"] + 1
-        self.checkpoint_previous_versions = self.checkpoint["channel_versions"].copy()
-        self.updated_channels = self._first(
-            input_keys=self.input_keys,
-            updated_channels=set(self.checkpoint.get("updated_channels"))  # type: ignore[arg-type]
-            if self.checkpoint.get("updated_channels")
-            else None,
-        )
+            self._delta_write_futs = []
+            self._error_handler_write_futs = []
+            self._exit_delta_writes = (
+                []
+                if self.durability == "exit" and self.checkpointer is not None
+                else None
+            )
+            self.submit = self.stack.enter_context(BackgroundExecutor(self.config))
+            self.channels, self.managed = channels_from_checkpoint(
+                self.specs,
+                self.checkpoint,
+                saver=self.checkpointer,
+                config=self.checkpoint_config,
+            )
+            self.stack.push(self._suppress_interrupt)
+            self.status = "input"
+            self.step = self.checkpoint_metadata["step"] + 1
+            self.stop = self.step + self.config["recursion_limit"] + 1
+            self.checkpoint_previous_versions = self.checkpoint[
+                "channel_versions"
+            ].copy()
+            self.updated_channels = self._first(
+                input_keys=self.input_keys,
+                updated_channels=set(self.checkpoint.get("updated_channels"))  # type: ignore[arg-type]
+                if self.checkpoint.get("updated_channels")
+                else None,
+            )
 
-        return self
+            return self
+        except BaseException:
+            if claim_key is not None:
+                self._release_resume_claim(claim_key)
+            raise
 
     def __exit__(
         self,
@@ -2164,94 +2206,108 @@ class AsyncPregelLoop(PregelLoop, AbstractAsyncContextManager):
     # context manager
 
     async def __aenter__(self) -> Self:
-        self._graph_lifecycle_events = deque()
-        if not self.checkpointer:
-            saved = None
-        elif self.checkpoint_config[CONF].get(CONFIG_KEY_CHECKPOINT_ID):
-            # Explicit checkpoint_id requested — fetch that exact checkpoint.
-            # This covers both normal replay and subgraphs resolved via
-            # checkpoint_map during time-travel.
-            saved = await self.checkpointer.aget_tuple(self.checkpoint_config)
-            if saved is not None:
-                self._addressed_checkpoint_superseded = await acheckpoint_superseded(
-                    self.checkpointer, self.checkpoint_config, saved
+        claim_key = self._acquire_resume_claim()
+        try:
+            if claim_key is not None:
+                self.stack.callback(self._release_resume_claim, claim_key)
+            self._graph_lifecycle_events = deque()
+            if not self.checkpointer:
+                saved = None
+            elif self.checkpoint_config[CONF].get(CONFIG_KEY_CHECKPOINT_ID):
+                # Explicit checkpoint_id requested — fetch that exact checkpoint.
+                # This covers both normal replay and subgraphs resolved via
+                # checkpoint_map during time-travel.
+                saved = await self.checkpointer.aget_tuple(self.checkpoint_config)
+                if saved is not None:
+                    self._addressed_checkpoint_superseded = (
+                        await acheckpoint_superseded(
+                            self.checkpointer, self.checkpoint_config, saved
+                        )
+                    )
+            elif replay_state := self.config[CONF].get(CONFIG_KEY_REPLAY_STATE):
+                # Subgraph replay: the parent is replaying and passed us a
+                # replay_state with its checkpoint_id. Look up our checkpoint
+                # from the parent's checkpoint_map instead of fetching latest.
+                saved = await replay_state.aget_checkpoint(
+                    self.config[CONF].get(CONFIG_KEY_CHECKPOINT_NS, ""),
+                    self.checkpointer,
+                    self.checkpoint_config,
                 )
-        elif replay_state := self.config[CONF].get(CONFIG_KEY_REPLAY_STATE):
-            # Subgraph replay: the parent is replaying and passed us a
-            # replay_state with its checkpoint_id. Look up our checkpoint
-            # from the parent's checkpoint_map instead of fetching latest.
-            saved = await replay_state.aget_checkpoint(
-                self.config[CONF].get(CONFIG_KEY_CHECKPOINT_NS, ""),
-                self.checkpointer,
-                self.checkpoint_config,
-            )
-            # Clear RESUMING so _first re-applies input instead of resuming.
-            # This recreates ephemeral routing channels so nodes trigger
-            # naturally via version comparison.
-            self.config[CONF].pop(CONFIG_KEY_RESUMING, None)
-        else:
-            # Normal case: fetch the most recent checkpoint for this
-            # graph/thread. Returns None on first invocation.
-            saved = await self.checkpointer.aget_tuple(self.checkpoint_config)
-            self._loaded_latest = True
+                # Clear RESUMING so _first re-applies input instead of resuming.
+                # This recreates ephemeral routing channels so nodes trigger
+                # naturally via version comparison.
+                self.config[CONF].pop(CONFIG_KEY_RESUMING, None)
+            else:
+                # Normal case: fetch the most recent checkpoint for this
+                # graph/thread. Returns None on first invocation.
+                saved = await self.checkpointer.aget_tuple(self.checkpoint_config)
+                self._loaded_latest = True
 
-        # Capture before the synthetic-empty fallback below overwrites `saved`.
-        # `_put_exit_delta_writes` uses this on first run (no persisted parent)
-        # to lazy-create a stub instead of anchoring delta writes on a parent.
-        self._has_persisted_parent = saved is not None
-        if saved is None:
-            saved = CheckpointTuple(
-                self.checkpoint_config, empty_checkpoint(), {"step": -2}, None, []
+            # Capture before the synthetic-empty fallback below overwrites `saved`.
+            # `_put_exit_delta_writes` uses this on first run (no persisted parent)
+            # to lazy-create a stub instead of anchoring delta writes on a parent.
+            self._has_persisted_parent = saved is not None
+            if saved is None:
+                saved = CheckpointTuple(
+                    self.checkpoint_config, empty_checkpoint(), {"step": -2}, None, []
+                )
+            elif self._migrate_checkpoint is not None:
+                self._migrate_checkpoint(saved.checkpoint)
+            self.checkpoint_config = {
+                **self.checkpoint_config,
+                **saved.config,
+                CONF: {
+                    CONFIG_KEY_CHECKPOINT_NS: "",
+                    **self.checkpoint_config.get(CONF, {}),
+                    **saved.config.get(CONF, {}),
+                },
+            }
+            self._initial_checkpoint_config = self.checkpoint_config
+            self.prev_checkpoint_config = saved.parent_config
+            self.checkpoint_id_saved = saved.checkpoint["id"]
+            self.checkpoint = saved.checkpoint
+            self._transcript_forks = TranscriptForks(saved.checkpoint)
+            self.checkpoint_metadata = saved.metadata
+            self.checkpoint_pending_writes = (
+                [(str(tid), k, v) for tid, k, v in saved.pending_writes]
+                if saved.pending_writes is not None
+                else []
             )
-        elif self._migrate_checkpoint is not None:
-            self._migrate_checkpoint(saved.checkpoint)
-        self.checkpoint_config = {
-            **self.checkpoint_config,
-            **saved.config,
-            CONF: {
-                CONFIG_KEY_CHECKPOINT_NS: "",
-                **self.checkpoint_config.get(CONF, {}),
-                **saved.config.get(CONF, {}),
-            },
-        }
-        self._initial_checkpoint_config = self.checkpoint_config
-        self.prev_checkpoint_config = saved.parent_config
-        self.checkpoint_id_saved = saved.checkpoint["id"]
-        self.checkpoint = saved.checkpoint
-        self._transcript_forks = TranscriptForks(saved.checkpoint)
-        self.checkpoint_metadata = saved.metadata
-        self.checkpoint_pending_writes = (
-            [(str(tid), k, v) for tid, k, v in saved.pending_writes]
-            if saved.pending_writes is not None
-            else []
-        )
-        self._delta_write_futs = []
-        self._error_handler_write_futs = []
-        self._exit_delta_writes = (
-            [] if self.durability == "exit" and self.checkpointer is not None else None
-        )
-        self.submit = await self.stack.enter_async_context(
-            AsyncBackgroundExecutor(self.config)
-        )
-        self.channels, self.managed = await achannels_from_checkpoint(
-            self.specs,
-            self.checkpoint,
-            saver=self.checkpointer,
-            config=self.checkpoint_config,
-        )
-        self.stack.push(self._suppress_interrupt)
-        self.status = "input"
-        self.step = self.checkpoint_metadata["step"] + 1
-        self.stop = self.step + self.config["recursion_limit"] + 1
-        self.checkpoint_previous_versions = self.checkpoint["channel_versions"].copy()
-        self.updated_channels = self._first(
-            input_keys=self.input_keys,
-            updated_channels=set(self.checkpoint.get("updated_channels"))  # type: ignore[arg-type]
-            if self.checkpoint.get("updated_channels")
-            else None,
-        )
+            self._delta_write_futs = []
+            self._error_handler_write_futs = []
+            self._exit_delta_writes = (
+                []
+                if self.durability == "exit" and self.checkpointer is not None
+                else None
+            )
+            self.submit = await self.stack.enter_async_context(
+                AsyncBackgroundExecutor(self.config)
+            )
+            self.channels, self.managed = await achannels_from_checkpoint(
+                self.specs,
+                self.checkpoint,
+                saver=self.checkpointer,
+                config=self.checkpoint_config,
+            )
+            self.stack.push(self._suppress_interrupt)
+            self.status = "input"
+            self.step = self.checkpoint_metadata["step"] + 1
+            self.stop = self.step + self.config["recursion_limit"] + 1
+            self.checkpoint_previous_versions = self.checkpoint[
+                "channel_versions"
+            ].copy()
+            self.updated_channels = self._first(
+                input_keys=self.input_keys,
+                updated_channels=set(self.checkpoint.get("updated_channels"))  # type: ignore[arg-type]
+                if self.checkpoint.get("updated_channels")
+                else None,
+            )
 
-        return self
+            return self
+        except BaseException:
+            if claim_key is not None:
+                self._release_resume_claim(claim_key)
+            raise
 
     async def __aexit__(
         self,
