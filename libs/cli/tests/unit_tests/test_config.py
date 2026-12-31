@@ -258,6 +258,20 @@ def test_validate_config():
         )
 
 
+@pytest.mark.parametrize("graphs", [None, []])
+def test_validate_config_rejects_invalid_graphs(graphs):
+    with pytest.raises(click.UsageError, match="`graphs` must be a dictionary"):
+        validate_config({"dependencies": ["."], "graphs": graphs})
+
+
+@pytest.mark.parametrize(
+    "spec", [{}, {"path": None}, {"path": ""}, {"path": 42}, "", "   ", None]
+)
+def test_validate_config_rejects_invalid_graph_path(spec):
+    with pytest.raises(click.UsageError, match="Graph 'agent'.*non-empty string path"):
+        validate_config({"dependencies": ["."], "graphs": {"agent": spec}})
+
+
 @pytest.mark.parametrize(
     "dependency",
     [

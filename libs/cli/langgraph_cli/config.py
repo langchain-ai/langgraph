@@ -355,12 +355,9 @@ def _resolve_compatible_api_version(
     return max(candidates, key=lambda item: _api_version_sort_key(item[0]))[1]
 
 
-def _is_node_graph(spec: str | dict) -> bool:
+def _is_node_graph(path: str) -> bool:
     """Check if a graph is a Node.js graph based on the file extension."""
-    if isinstance(spec, dict):
-        spec = spec.get("path")
-
-    file_path = spec.split(":")[0]
+    file_path = path.split(":")[0]
     file_ext = os.path.splitext(file_path)[1]
 
     return file_ext in [
@@ -387,9 +384,20 @@ def validate_config(
     """Validate a configuration dictionary."""
 
     graphs = config.get("graphs", {})
+    if not isinstance(graphs, dict):
+        raise click.UsageError("`graphs` must be a dictionary.")
 
-    some_node = any(_is_node_graph(spec) for spec in graphs.values())
-    some_python = any(not _is_node_graph(spec) for spec in graphs.values())
+    some_node = some_python = False
+    for graph_id, spec in graphs.items():
+        path = spec.get("path") if isinstance(spec, dict) else spec
+        if not isinstance(path, str) or not path.strip():
+            raise click.UsageError(
+                f"Graph '{graph_id}' must have a non-empty string path."
+            )
+        if _is_node_graph(path):
+            some_node = True
+        else:
+            some_python = True
 
     node_version = config.get(
         "node_version", DEFAULT_NODE_VERSION if some_node else None
@@ -437,7 +445,7 @@ def validate_config(
         "image_distro": image_distro,
         "dependencies": config.get("dependencies", []),
         "dockerfile_lines": config.get("dockerfile_lines", []),
-        "graphs": config.get("graphs", {}),
+        "graphs": graphs,
         "env": config.get("env", {}),
         "store": config.get("store"),
         "auth": config.get("auth"),
