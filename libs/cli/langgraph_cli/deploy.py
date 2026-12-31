@@ -793,7 +793,12 @@ def _resolve_env_path(
     if isinstance(env_field, dict) and env_field:
         return None
     if isinstance(env_field, str):
-        env_path = (config_path.parent / env_field).resolve()
+        project_dir = config_path.parent.resolve()
+        env_path = (project_dir / env_field).resolve()
+        if not env_path.is_relative_to(project_dir):
+            raise click.ClickException(
+                f"Env file '{env_field}' specified in langgraph.json must resolve within the project directory."
+            )
         if not env_path.exists():
             _get_emitter().note(
                 f"Warning: env file '{env_field}' specified in langgraph.json not found."

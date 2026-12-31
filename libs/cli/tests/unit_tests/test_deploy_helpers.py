@@ -278,6 +278,32 @@ class TestResolveEnvPath:
         config_path.touch()
         assert _resolve_env_path({}, config_path) == tmp_path / ".env"
 
+    def test_relative_env_path_traversal_raises(self, tmp_path):
+        project_dir = tmp_path / "project"
+        project_dir.mkdir()
+        outside_env = tmp_path / "outside.env"
+        outside_env.write_text("MARKER=not-a-secret\n")
+        config_path = project_dir / "langgraph.json"
+        config_path.touch()
+
+        with pytest.raises(
+            click.ClickException, match="must resolve within the project directory"
+        ):
+            _resolve_env_path({"env": "../outside.env"}, config_path)
+
+    def test_absolute_env_path_outside_project_raises(self, tmp_path):
+        project_dir = tmp_path / "project"
+        project_dir.mkdir()
+        outside_env = tmp_path / "outside.env"
+        outside_env.write_text("MARKER=not-a-secret\n")
+        config_path = project_dir / "langgraph.json"
+        config_path.touch()
+
+        with pytest.raises(
+            click.ClickException, match="must resolve within the project directory"
+        ):
+            _resolve_env_path({"env": str(outside_env)}, config_path)
+
 
 class TestEnvWithoutDeploymentName:
     def test_removes_deployment_name_only(self):
