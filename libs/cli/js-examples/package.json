@@ -29,8 +29,8 @@
     "jest/**/js-yaml": "3.15.2",
     "@eslint/eslintrc/js-yaml": "4.3.2",
     "**/babel-plugin-istanbul/test-exclude": "8.0.0",
-    "**/glob/minimatch": "11.0.10",
-    "**/test-exclude/minimatch": "11.0.10"
+    "**/glob/minimatch": "11.0.25",
+    "**/test-exclude/minimatch": "11.0.25"
   },
   "devDependencies": {
     "@eslint/eslintrc": "^3.3.7",
