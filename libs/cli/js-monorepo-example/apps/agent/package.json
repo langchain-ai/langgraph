@@ -9,10 +9,10 @@
   },
   "dependencies": {
     "@js-monorepo-example/shared": "*",
-    "@langchain/core": "^1.5.2",
-    "@langchain/langgraph": "^1.7.7"
+    "@langchain/core": "^1.5.7",
+    "@langchain/langgraph": "^1.8.2"
   },
   "devDependencies": {
-    "typescript": "^7.0.2"
+    "typescript": "^7.1.2"
   }
 }
