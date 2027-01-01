@@ -48,25 +48,14 @@ def test_warn_non_wolfi_distro_with_debian(capsys):
     )
 
 
-def test_warn_non_wolfi_distro_with_default_debian(capsys):
-    """Test that warning is shown when image_distro is missing (defaults to debian)."""
-    config = {}  # No image_distro key, should default to debian
+def test_warn_non_wolfi_distro_with_default_wolfi(capsys):
+    """Test that no warning is shown when image_distro is missing (defaults to wolfi)."""
+    config = {}
 
     warn_non_wolfi_distro(config)
 
     captured = capsys.readouterr()
-    assert (
-        "⚠️  Security Recommendation: Consider switching to Wolfi Linux for enhanced security."
-        in captured.out
-    )
-    assert (
-        "Wolfi is a security-oriented, minimal Linux distribution designed for containers."
-        in captured.out
-    )
-    assert (
-        'To switch, add \'"image_distro": "wolfi"\' to your langgraph.json config file.'
-        in captured.out
-    )
+    assert captured.out == ""
 
 
 def test_warn_non_wolfi_distro_with_wolfi(capsys):
@@ -146,10 +135,10 @@ def test_warn_non_wolfi_distro_various_configs(capsys):
         # (config, should_warn, description)
         ({"image_distro": "debian"}, True, "explicit debian"),
         ({"image_distro": "wolfi"}, False, "explicit wolfi"),
-        ({}, True, "missing image_distro (defaults to debian)"),
+        ({}, False, "missing image_distro (defaults to wolfi)"),
         ({"image_distro": "alpine"}, True, "other distro"),
         ({"image_distro": "ubuntu"}, True, "ubuntu distro"),
-        ({"other_config": "value"}, True, "unrelated config keys"),
+        ({"other_config": "value"}, False, "unrelated config keys"),
     ]
 
     for config, should_warn, description in test_cases:
@@ -187,6 +176,36 @@ def test_warn_non_wolfi_distro_does_not_modify_config():
     warn_non_wolfi_distro(config_copy)
 
     assert config_copy == original_config  # Config should remain unchanged
+
+
+def test_warn_non_wolfi_distro_apt_migration_notice(capsys):
+    """Warn when Wolfi default is paired with apt/apt-get dockerfile_lines."""
+    config = {
+        "dockerfile_lines": ["RUN apt-get update && apt-get install -y libmagic-dev"]
+    }
+
+    warn_non_wolfi_distro(config)
+
+    captured = capsys.readouterr()
+    assert "Migration Notice" in captured.out
+    assert '"image_distro": "debian"' in captured.out
+
+    emitted: list[str] = []
+    warn_non_wolfi_distro(config, emit=emitted.append)
+    assert any("Migration Notice" in line for line in emitted)
+
+    # Silent for apk, comments, and custom base_image
+    for silent_config in (
+        {"dockerfile_lines": ["RUN apk add --no-cache libmagic-dev"]},
+        {"dockerfile_lines": ["# RUN apt-get update"]},
+        {
+            "base_image": "my-registry/custom-debian",
+            "dockerfile_lines": ["RUN apt-get update"],
+        },
+    ):
+        capsys.readouterr()
+        warn_non_wolfi_distro(silent_config)
+        assert capsys.readouterr().out == ""
 
 
 def test_a_table_without_rows_still_renders_its_headers():

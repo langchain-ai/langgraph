@@ -134,7 +134,7 @@ services:
                 - cli_1: {str(pathlib.Path(__file__).parent.parent.parent.parent.absolute())}
             dockerfile_inline: |
                 # syntax=docker/dockerfile:1.4
-                FROM langchain/langgraph-api:3.11
+                FROM langchain/langgraph-api:3.11-wolfi
                 # -- Adding local package . --
                 COPY . /deps/cli
                 # -- End of local package . --
@@ -1478,7 +1478,7 @@ def test_dockerfile_command_shows_wolfi_warning() -> None:
         "python_version": "3.11",
         "graphs": {"agent": "agent.py:graph"},
         "dependencies": ["."],
-        # No image_distro specified - should default to debian and show warning
+        "image_distro": "debian",
     }
 
     with temporary_config_folder(config_content) as temp_dir:
@@ -1502,31 +1502,66 @@ def test_dockerfile_command_shows_wolfi_warning() -> None:
 
 
 def test_dockerfile_command_no_wolfi_warning_when_wolfi_set() -> None:
-    """Test the 'dockerfile' command does NOT show warning when image_distro is wolfi."""
+    """Test the 'dockerfile' command does NOT show warning when image_distro is wolfi or omitted."""
+    runner = CliRunner()
+    for config_content in (
+        {
+            "python_version": "3.11",
+            "graphs": {"agent": "agent.py:graph"},
+            "dependencies": ["."],
+            "image_distro": "wolfi",
+        },
+        {
+            "python_version": "3.11",
+            "graphs": {"agent": "agent.py:graph"},
+            "dependencies": ["."],
+        },
+    ):
+        with temporary_config_folder(config_content) as temp_dir:
+            save_path = temp_dir / "Dockerfile"
+            agent_path = temp_dir / "agent.py"
+            agent_path.touch()
+
+            result = runner.invoke(
+                cli,
+                [
+                    "dockerfile",
+                    str(save_path),
+                    "--config",
+                    str(temp_dir / "config.json"),
+                ],
+            )
+
+            # Assert command was successful
+            assert result.exit_code == 0, result.output
+
+            # Check that warning is NOT shown
+            assert "Security Recommendation" not in result.output
+            assert "Wolfi Linux" not in result.output
+
+
+def test_dockerfile_command_warns_on_apt_with_default_wolfi() -> None:
+    """Test 'dockerfile' warns when apt-get is used without opting into debian."""
     runner = CliRunner()
     config_content = {
         "python_version": "3.11",
         "graphs": {"agent": "agent.py:graph"},
         "dependencies": ["."],
-        "image_distro": "wolfi",  # Explicitly set to wolfi - should not show warning
+        "dockerfile_lines": ["RUN apt-get update && apt-get install -y libmagic-dev"],
     }
 
     with temporary_config_folder(config_content) as temp_dir:
         save_path = temp_dir / "Dockerfile"
-        agent_path = temp_dir / "agent.py"
-        agent_path.touch()
+        (temp_dir / "agent.py").touch()
 
         result = runner.invoke(
             cli,
             ["dockerfile", str(save_path), "--config", str(temp_dir / "config.json")],
         )
 
-        # Assert command was successful
         assert result.exit_code == 0, result.output
-
-        # Check that warning is NOT shown
-        assert "Security Recommendation" not in result.output
-        assert "Wolfi Linux" not in result.output
+        assert "Migration Notice" in result.output
+        assert '"image_distro": "debian"' in result.output
 
 
 def test_build_command_shows_wolfi_warning() -> None:
@@ -1536,7 +1571,7 @@ def test_build_command_shows_wolfi_warning() -> None:
         "python_version": "3.11",
         "graphs": {"agent": "agent.py:graph"},
         "dependencies": ["."],
-        # No image_distro specified - should default to debian and show warning
+        "image_distro": "debian",
     }
 
     with temporary_config_folder(config_content) as temp_dir:

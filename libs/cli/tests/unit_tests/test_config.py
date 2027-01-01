@@ -150,7 +150,7 @@ def test_validate_config():
         "pip_config_file": None,
         "pip_installer": "auto",
         "source": None,
-        "image_distro": "debian",
+        "image_distro": "wolfi",
         "dockerfile_lines": [],
         "env": {},
         "store": None,
@@ -176,7 +176,7 @@ def test_validate_config():
         "pip_config_file": "pipconfig.txt",
         "pip_installer": "auto",
         "source": None,
-        "image_distro": "debian",
+        "image_distro": "wolfi",
         "dockerfile_lines": ["ARG meow"],
         "dependencies": [".", "langchain"],
         "graphs": {
@@ -518,7 +518,7 @@ def test_validate_config_image_distro():
     )
     assert config["image_distro"] == "wolfi"
 
-    # Missing image_distro should default to 'debian'
+    # Missing image_distro should default to 'wolfi'
     config = validate_config(
         {
             "python_version": "3.11",
@@ -526,7 +526,7 @@ def test_validate_config_image_distro():
             "graphs": {"agent": "./agent.py:graph"},
         }
     )
-    assert config["image_distro"] == "debian"
+    assert config["image_distro"] == "wolfi"
 
     # Bullseye should raise deprecation error
     with pytest.raises(click.UsageError, match="Bullseye images were deprecated"):
@@ -577,6 +577,16 @@ def test_validate_config_image_distro():
         {
             "node_version": "20",
             "graphs": {"agent": "./agent.js:graph"},
+        }
+    )
+    assert config["image_distro"] == "wolfi"
+
+    # Test Node.js config with explicit debian opt-in
+    config = validate_config(
+        {
+            "node_version": "20",
+            "graphs": {"agent": "./agent.js:graph"},
+            "image_distro": "debian",
         }
     )
     assert config["image_distro"] == "debian"
@@ -909,7 +919,7 @@ def test_config_to_docker_simple():
     )
     expected_docker_stdin = f"""\
 # syntax=docker/dockerfile:1.4
-FROM langchain/langgraph-api:3.11
+FROM langchain/langgraph-api:3.11-wolfi
 # -- Installing local requirements --
 COPY --from=outer-requirements.txt requirements.txt /deps/outer-graphs_reqs_a/graphs_reqs_a/requirements.txt
 RUN PYTHONDONTWRITEBYTECODE=1 uv pip install --system --no-cache-dir -c /api/constraints.txt -r /deps/outer-graphs_reqs_a/graphs_reqs_a/requirements.txt
@@ -973,7 +983,7 @@ def test_config_to_docker_outside_path():
     expected_docker_stdin = (
         """\
 # syntax=docker/dockerfile:1.4
-FROM langchain/langgraph-api:3.11
+FROM langchain/langgraph-api:3.11-wolfi
 # -- Adding non-package dependency unit_tests --
 COPY . /deps/outer-unit_tests/unit_tests
 RUN set -ex && \\
@@ -1033,7 +1043,7 @@ def test_config_to_docker_pipconfig():
     )
     expected_docker_stdin = (
         """\
-FROM langchain/langgraph-api:3.11
+FROM langchain/langgraph-api:3.11-wolfi
 ADD pipconfig.txt /pipconfig.txt
 # -- Adding non-package dependency unit_tests --
 COPY . /deps/outer-unit_tests/unit_tests
@@ -1096,7 +1106,7 @@ def test_config_to_docker_local_deps():
         base_image="langchain/langgraph-api-custom",
     )
     expected_docker_stdin = f"""\
-FROM langchain/langgraph-api-custom:3.11
+FROM langchain/langgraph-api-custom:3.11-wolfi
 # -- Adding non-package dependency graphs --
 COPY ./graphs /deps/outer-graphs/src
 RUN set -ex && \\
@@ -1143,7 +1153,7 @@ dependencies = ["langchain"]"""
     )
     os.remove(pyproject_path)
     expected_docker_stdin = (
-        """FROM langchain/langgraph-api:3.11
+        """FROM langchain/langgraph-api:3.11-wolfi
 # -- Adding local package . --
 COPY . /deps/unit_tests
 # -- End of local package . --
@@ -1176,7 +1186,7 @@ def test_config_to_docker_end_to_end():
         ),
         base_image="langchain/langgraph-api",
     )
-    expected_docker_stdin = f"""FROM langchain/langgraph-api:3.12
+    expected_docker_stdin = f"""FROM langchain/langgraph-api:3.12-wolfi
 ARG meow
 ARG foo
 ADD pipconfig.txt /pipconfig.txt
@@ -1221,7 +1231,7 @@ def test_config_to_docker_nodejs():
         ),
         base_image="langchain/langgraphjs-api",
     )
-    expected_docker_stdin = """FROM langchain/langgraphjs-api:20
+    expected_docker_stdin = """FROM langchain/langgraphjs-api:20-wolfi
 ARG meow
 ARG foo
 ADD . /deps/unit_tests
@@ -1523,7 +1533,7 @@ def test_config_to_docker_gen_ui_python():
         base_image="langchain/langgraph-api",
     )
 
-    expected_docker_stdin = f"""FROM langchain/langgraph-api:3.11
+    expected_docker_stdin = f"""FROM langchain/langgraph-api:3.11-wolfi
 RUN /storage/install-node.sh
 # -- Adding non-package dependency unit_tests --
 COPY . /deps/outer-unit_tests/unit_tests
@@ -1570,7 +1580,7 @@ def test_config_to_docker_multiplatform():
         base_image="langchain/langgraph-api",
     )
 
-    expected_docker_stdin = f"""FROM langchain/langgraph-api:3.11
+    expected_docker_stdin = f"""FROM langchain/langgraph-api:3.11-wolfi
 RUN /storage/install-node.sh
 # -- Adding non-package dependency unit_tests --
 COPY . /deps/outer-unit_tests/unit_tests
@@ -2845,7 +2855,7 @@ def test_config_to_compose_simple_config():
         build:
             context: .
             dockerfile_inline: |
-                FROM langchain/langgraph-api:3.11
+                FROM langchain/langgraph-api:3.11-wolfi
                 # -- Adding non-package dependency unit_tests --
                 COPY . /deps/outer-unit_tests/unit_tests
                 RUN set -ex && \\
@@ -2886,7 +2896,7 @@ def test_config_to_compose_env_vars():
         build:
             context: .
             dockerfile_inline: |
-                FROM langchain/langgraph-api-custom:3.11
+                FROM langchain/langgraph-api-custom:3.11-wolfi
                 # -- Adding non-package dependency unit_tests --
                 COPY . /deps/outer-unit_tests/unit_tests
                 RUN set -ex && \\
@@ -2931,7 +2941,7 @@ def test_config_to_compose_env_file():
         build:
             context: .
             dockerfile_inline: |
-                FROM langchain/langgraph-api:3.11
+                FROM langchain/langgraph-api:3.11-wolfi
                 # -- Adding non-package dependency unit_tests --
                 COPY . /deps/outer-unit_tests/unit_tests
                 RUN set -ex && \\
@@ -2969,7 +2979,7 @@ def test_config_to_compose_watch():
         build:
             context: .
             dockerfile_inline: |
-                FROM langchain/langgraph-api:3.11
+                FROM langchain/langgraph-api:3.11-wolfi
                 # -- Adding non-package dependency unit_tests --
                 COPY . /deps/outer-unit_tests/unit_tests
                 RUN set -ex && \\
@@ -3016,7 +3026,7 @@ def test_config_to_compose_end_to_end():
         build:
             context: .
             dockerfile_inline: |
-                FROM langchain/langgraph-api:3.11
+                FROM langchain/langgraph-api:3.11-wolfi
                 # -- Adding non-package dependency unit_tests --
                 COPY . /deps/outer-unit_tests/unit_tests
                 RUN set -ex && \\
@@ -3057,7 +3067,7 @@ def test_config_to_compose_end_to_end():
 def test_docker_tag_image_distro():
     """Test docker_tag function with different image_distro configurations."""
 
-    # Test 1: Default distro (debian) - no suffix
+    # Test 1: Default distro (wolfi) - adds -wolfi suffix
     config = validate_config(
         {
             "python_version": "3.11",
@@ -3066,9 +3076,9 @@ def test_docker_tag_image_distro():
         }
     )
     tag = docker_tag(config)
-    assert tag == "langchain/langgraph-api:3.11"
+    assert tag == "langchain/langgraph-api:3.11-wolfi"
 
-    # Test 2: Explicit debian distro - no suffix (same as default)
+    # Test 2: Explicit debian distro opt-in - no suffix
     config = validate_config(
         {
             "python_version": "3.11",
@@ -3080,7 +3090,7 @@ def test_docker_tag_image_distro():
     tag = docker_tag(config)
     assert tag == "langchain/langgraph-api:3.11"
 
-    # Test 3: Wolfi distro - should add suffix
+    # Test 3: Explicit wolfi distro - adds -wolfi suffix
     config = validate_config(
         {
             "python_version": "3.11",
@@ -3092,11 +3102,22 @@ def test_docker_tag_image_distro():
     tag = docker_tag(config)
     assert tag == "langchain/langgraph-api:3.11-wolfi"
 
-    # Test 4: Node.js with default distro
+    # Test 4: Node.js with default distro (wolfi)
     config = validate_config(
         {
             "node_version": "20",
             "graphs": {"agent": "./agent.js:graph"},
+        }
+    )
+    tag = docker_tag(config)
+    assert tag == "langchain/langgraphjs-api:20-wolfi"
+
+    # Test 4b: Node.js with explicit debian opt-in - no suffix
+    config = validate_config(
+        {
+            "node_version": "20",
+            "graphs": {"agent": "./agent.js:graph"},
+            "image_distro": "debian",
         }
     )
     tag = docker_tag(config)
@@ -3203,13 +3224,26 @@ def test_docker_tag_different_node_versions_with_distro():
 def test_docker_tag_with_api_version(in_config: bool):
     """Test docker_tag function with api_version parameter."""
 
-    # Test 1: Python config with api_version and default distro
+    # Test 1: Python config with api_version and default distro (wolfi)
     version = "0.2.74"
     config = validate_config(
         {
             "python_version": "3.11",
             "dependencies": ["."],
             "graphs": {"agent": "./agent.py:graph"},
+            "api_version": version if in_config else None,
+        }
+    )
+    tag = docker_tag(config, api_version=version if not in_config else None)
+    assert tag == f"langchain/langgraph-api:{version}-py3.11-wolfi"
+
+    # Test 1b: Python config with api_version and explicit debian opt-in
+    config = validate_config(
+        {
+            "python_version": "3.11",
+            "dependencies": ["."],
+            "graphs": {"agent": "./agent.py:graph"},
+            "image_distro": "debian",
             "api_version": version if in_config else None,
         }
     )
@@ -3229,11 +3263,23 @@ def test_docker_tag_with_api_version(in_config: bool):
     tag = docker_tag(config, api_version=version if not in_config else None)
     assert tag == f"langchain/langgraph-api:{version}-py3.12-wolfi"
 
-    # Test 3: Node.js config with api_version and default distro
+    # Test 3: Node.js config with api_version and default distro (wolfi)
     config = validate_config(
         {
             "node_version": "20",
             "graphs": {"agent": "./agent.js:graph"},
+            "api_version": version if in_config else None,
+        }
+    )
+    tag = docker_tag(config, api_version=version if not in_config else None)
+    assert tag == f"langchain/langgraphjs-api:{version}-node20-wolfi"
+
+    # Test 3b: Node.js config with api_version and explicit debian opt-in
+    config = validate_config(
+        {
+            "node_version": "20",
+            "graphs": {"agent": "./agent.js:graph"},
+            "image_distro": "debian",
             "api_version": version if in_config else None,
         }
     )
@@ -3267,7 +3313,7 @@ def test_docker_tag_with_api_version(in_config: bool):
         base_image="my-registry/custom-image",
         api_version=version if not in_config else None,
     )
-    assert tag == f"my-registry/custom-image:{version}-py3.11"
+    assert tag == f"my-registry/custom-image:{version}-py3.11-wolfi"
 
     # Test 6: api_version with different Python versions
     for python_version in ["3.11", "3.12", "3.13"]:
@@ -3280,7 +3326,7 @@ def test_docker_tag_with_api_version(in_config: bool):
             }
         )
         tag = docker_tag(config, api_version=version if not in_config else None)
-        assert tag == f"langchain/langgraph-api:{version}-py{python_version}"
+        assert tag == f"langchain/langgraph-api:{version}-py{python_version}-wolfi"
 
     # Test 7: Without api_version should work as before
     config = validate_config(
@@ -3291,7 +3337,7 @@ def test_docker_tag_with_api_version(in_config: bool):
         }
     )
     tag = docker_tag(config)
-    assert tag == "langchain/langgraph-api:3.11"
+    assert tag == "langchain/langgraph-api:3.11-wolfi"
 
     # Test 8: api_version with multiplatform config (should default to Python)
     config = validate_config(
@@ -3304,7 +3350,7 @@ def test_docker_tag_with_api_version(in_config: bool):
         }
     )
     tag = docker_tag(config, api_version=version if not in_config else None)
-    assert tag == f"langchain/langgraph-api:{version}-py3.11"
+    assert tag == f"langchain/langgraph-api:{version}-py3.11-wolfi"
 
     # Test 9: api_version with _INTERNAL_docker_tag should ignore api_version
     config = validate_config(
@@ -3332,7 +3378,7 @@ def test_docker_tag_with_api_version(in_config: bool):
         base_image="langchain/langgraph-server",
         api_version=version if not in_config else None,
     )
-    assert tag == f"langchain/langgraph-server:{version}-py3.11"
+    assert tag == f"langchain/langgraph-server:{version}-py3.11-wolfi"
 
 
 @pytest.mark.parametrize("in_config", [False, True])
@@ -3349,7 +3395,7 @@ def test_docker_tag_with_prerelease_api_version(version: str, in_config: bool):
     )
 
     tag = docker_tag(config, api_version=version if not in_config else None)
-    assert tag == f"langchain/langgraph-api:{version}-py3.11"
+    assert tag == f"langchain/langgraph-api:{version}-py3.11-wolfi"
 
 
 def test_docker_tag_with_compatible_api_version_promotes_to_latest_patch():
@@ -3401,7 +3447,7 @@ def test_docker_tag_with_compatible_api_version_freezes_dev_until_rc():
     ):
         tag = docker_tag(config)
 
-    assert tag == "langchain/langgraph-api:0.11.0.dev5-py3.12"
+    assert tag == "langchain/langgraph-api:0.11.0.dev5-py3.12-wolfi"
 
 
 def test_docker_tag_with_stable_floating_api_version_promotes_to_future_stable():
@@ -3456,7 +3502,7 @@ def test_docker_tag_with_stable_floating_api_version_ignores_future_prereleases(
     ):
         tag = docker_tag(config)
 
-    assert tag == "langchain/langgraph-api:0.11.0-py3.12"
+    assert tag == "langchain/langgraph-api:0.11.0-py3.12-wolfi"
 
 
 def test_validate_config_rejects_unrecognized_api_version_range_operator():
@@ -3524,7 +3570,7 @@ def test_config_to_docker_with_api_version():
     # Check that the FROM line uses the api_version
     lines = actual_docker_stdin.split("\n")
     from_line = lines[0]
-    assert from_line == "FROM langchain/langgraph-api:0.2.74-py3.11"
+    assert from_line == "FROM langchain/langgraph-api:0.2.74-py3.11-wolfi"
 
     # Test Node.js config with api_version
     graphs = {"agent": "./agent.js:graph"}
@@ -3538,7 +3584,7 @@ def test_config_to_docker_with_api_version():
     # Check that the FROM line uses the api_version
     lines = actual_docker_stdin.split("\n")
     from_line = lines[0]
-    assert from_line == "FROM langchain/langgraphjs-api:0.2.74-node20"
+    assert from_line == "FROM langchain/langgraphjs-api:0.2.74-node20-wolfi"
 
 
 def test_config_to_compose_with_api_version():
@@ -3560,7 +3606,7 @@ def test_config_to_compose_with_api_version():
     )
 
     # Check that the compose file includes the correct FROM line with api_version
-    assert "FROM langchain/langgraph-api:0.2.74-py3.11" in actual_compose_str
+    assert "FROM langchain/langgraph-api:0.2.74-py3.11-wolfi" in actual_compose_str
 
     # Test Node.js config with api_version
     config = validate_config(

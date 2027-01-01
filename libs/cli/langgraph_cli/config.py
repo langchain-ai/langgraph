@@ -142,7 +142,7 @@ def _validate_local_dependency_files(config_path: pathlib.Path, config: Config) 
 MIN_PYTHON_VERSION = "3.11"
 DEFAULT_PYTHON_VERSION = "3.11"
 
-DEFAULT_IMAGE_DISTRO = "debian"
+DEFAULT_IMAGE_DISTRO = "wolfi"
 
 
 _BUILD_TOOLS = ("pip", "setuptools", "wheel")
@@ -1724,8 +1724,8 @@ def docker_tag(
     api_version = api_version or config.get("api_version")
     base_image = base_image or default_base_image(config)
 
-    image_distro = config.get("image_distro")
-    distro_tag = "" if image_distro == DEFAULT_IMAGE_DISTRO else f"-{image_distro}"
+    image_distro = config.get("image_distro") or DEFAULT_IMAGE_DISTRO
+    distro_tag = "" if image_distro == "debian" else f"-{image_distro}"
 
     if config.get("_INTERNAL_docker_tag"):
         return f"{base_image}:{config['_INTERNAL_docker_tag']}"

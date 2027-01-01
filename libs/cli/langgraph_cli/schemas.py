@@ -664,7 +664,7 @@ class Config(TypedDict, total=False):
     """Optional. Linux distribution for the base image.
 
     Must be one of 'wolfi', 'debian', or 'bookworm'.
-    If omitted, defaults to 'debian' ('latest').
+    If omitted, defaults to 'wolfi'.
     """
 
     pip_config_file: str | None
@@ -695,9 +695,11 @@ class Config(TypedDict, total=False):
     """Optional. Additional Docker instructions that will be appended to your base Dockerfile.
 
     Useful for installing OS packages, setting environment variables, etc.
+    The default base image uses Wolfi Linux (`apk`); set `"image_distro": "debian"`
+    if your instructions require `apt-get`.
     Example:
         dockerfile_lines=[
-            "RUN apt-get update && apt-get install -y libmagic-dev",
+            "RUN apk add --no-cache libmagic-dev",
             "ENV MY_CUSTOM_VAR=hello_world"
         ]
     """
