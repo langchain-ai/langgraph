@@ -7,6 +7,7 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import Annotated, Any
 
 import pytest
@@ -19,12 +20,14 @@ from langchain_core.messages import (
 )
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import (
+    BaseCheckpointSaver,
     Checkpoint,
     CheckpointMetadata,
     TranscriptConflictError,
 )
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.serde.types import _TranscriptRef, _TranscriptWrite
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from typing_extensions import TypedDict
 
 from langgraph.channels.delta import DeltaChannel
@@ -174,7 +177,7 @@ def two_edits(schema: type, saver: InMemorySaver) -> CompiledStateGraph:
     )
 
 
-def ask_after_reply(schema: type, saver: InMemorySaver) -> CompiledStateGraph:
+def ask_after_reply(schema: type, saver: BaseCheckpointSaver) -> CompiledStateGraph:
     def ask(state: dict) -> dict:
         return {"messages": [HumanMessage(interrupt("approve?"), id="answer")]}
 
@@ -343,6 +346,34 @@ async def test_async_interrupt_and_resume(durability: Durability) -> None:
     assert (await graph.aget_state(CONFIG)).values == out
     transcript_id = saver.ref(CONFIG).transcript_id
     assert saver.sent() == [(transcript_id, seq) for seq in range(1, 4)]
+
+
+async def test_sqlite_interrupt_and_resume_after_reopen(
+    durability: Durability, tmp_path: Path
+) -> None:
+    db = str(tmp_path / "checkpoints.sqlite")
+    async with AsyncSqliteSaver.from_conn_string(db) as saver:
+        graph = ask_after_reply(State, saver)
+        await graph.ainvoke(
+            {"messages": [HumanMessage("hi", id="h")]}, CONFIG, durability=durability
+        )
+
+    async with AsyncSqliteSaver.from_conn_string(db) as saver:
+        graph = ask_after_reply(State, saver)
+        waiting = await graph.aget_state(CONFIG)
+        assert waiting.next == ("ask",)
+        assert [m.content for m in waiting.values["messages"]] == ["hi", "reply"]
+        out = await graph.ainvoke(Command(resume="yes"), CONFIG, durability=durability)
+        assert [m.content for m in out["messages"]] == ["hi", "reply", "yes"]
+        assert (await graph.aget_state(CONFIG)).values == out
+
+        await graph.aupdate_state(
+            CONFIG, {"messages": [HumanMessage("edited", id="h")]}
+        )
+        assert [
+            m.content for m in (await graph.aget_state(CONFIG)).values["messages"]
+        ] == ["edited", "reply", "yes"]
+        assert (await graph.aget_state(waiting.config)).values == waiting.values
 
 
 def test_update_state_appends_and_edits_like_add_messages() -> None:

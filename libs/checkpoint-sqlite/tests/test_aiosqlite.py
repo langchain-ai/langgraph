@@ -1,3 +1,5 @@
+import asyncio
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -5,11 +7,75 @@ from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import (
     Checkpoint,
     CheckpointMetadata,
+    TranscriptConflictError,
     create_checkpoint,
     empty_checkpoint,
 )
+from langgraph.checkpoint.serde.types import (
+    _TranscriptEntry,
+    _TranscriptRef,
+    _TranscriptWrite,
+)
 
+from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+
+
+async def test_transcript_conflict_across_connections_and_thread_delete(
+    tmp_path: Path,
+) -> None:
+    db = str(tmp_path / "checkpoints.sqlite")
+    config: RunnableConfig = {"configurable": {"thread_id": "t", "checkpoint_ns": ""}}
+    with SqliteSaver.from_conn_string(db) as old_saver:
+        initial = empty_checkpoint()
+        old_config = old_saver.put(config, initial, {}, {})
+
+    def checkpoint(base: int, text: str) -> Checkpoint:
+        cp = empty_checkpoint()
+        cp["channel_values"] = {
+            "messages": _TranscriptWrite(
+                "log", base, base + 1, [_TranscriptEntry(base + 1, text, text)]
+            )
+        }
+        cp["channel_versions"] = {"messages": base + 1}
+        return cp
+
+    async with (
+        AsyncSqliteSaver.from_conn_string(db) as first,
+        AsyncSqliteSaver.from_conn_string(db) as second,
+    ):
+        assert await first.aget(old_config) == initial
+        saved = await first.aput(old_config, checkpoint(0, "root"), {}, {"messages": 1})
+        contenders = [checkpoint(1, name) for name in ("first", "second")]
+        results = await asyncio.gather(
+            first.aput(saved, contenders[0], {}, {"messages": 2}),
+            second.aput(saved, contenders[1], {}, {"messages": 2}),
+            return_exceptions=True,
+        )
+        assert (
+            sum(isinstance(result, TranscriptConflictError) for result in results) == 1
+        )
+        (winner,) = [result for result in results if isinstance(result, dict)]
+        assert {row.checkpoint["id"] async for row in first.alist(config)} == {
+            initial["id"],
+            saved["configurable"]["checkpoint_id"],
+            winner["configurable"]["checkpoint_id"],
+        }
+        ref = _TranscriptRef("log", 2)
+        transcript = await asyncio.to_thread(
+            second.get_transcript, config=winner, ref=ref
+        )
+        assert [e.value for e in transcript.entries] == [
+            "root",
+            "first" if winner is results[0] else "second",
+        ]
+        with pytest.raises(asyncio.InvalidStateError):
+            second.get_transcript(config=winner, ref=ref)
+        await first.adelete_thread("t")
+        assert await second.aget(winner) is None
+        with pytest.raises(ValueError):
+            await second.aget_transcript(config=winner, ref=ref)
+        await second.aput(config, checkpoint(0, "new root"), {}, {"messages": 1})
 
 
 class TestAsyncSqliteSaver:
