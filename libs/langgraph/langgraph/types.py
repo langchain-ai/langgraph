@@ -285,6 +285,8 @@ class _ToolStartedPayload(TypedDict):
 
     Absent when the tool was called with a plain string.
     """
+    parent_tool_call_id: NotRequired[str]
+    """ID of the tool call this one was made from, when a tool calls another tool."""
 
 
 class _ToolOutputDeltaPayload(TypedDict):

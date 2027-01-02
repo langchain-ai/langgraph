@@ -120,6 +120,7 @@ class StreamToolCallHandler(BaseCallbackHandler, _StreamingCallbackHandler):
         input_str: str,
         *,
         run_id: UUID,
+        parent_run_id: UUID | None,
         metadata: dict[str, Any] | None,
         tags: list[str] | None,
         inputs: dict[str, Any] | None,
@@ -158,6 +159,10 @@ class StreamToolCallHandler(BaseCallbackHandler, _StreamingCallbackHandler):
         }
         if inputs is not None:
             payload["input"] = inputs
+        # A tool called from inside another tool (e.g. a code-interpreter
+        # `eval`) points back at the call that ran it.
+        if parent_run_id is not None and parent_run_id in self._run_to_call:
+            payload["parent_tool_call_id"] = self._run_to_call[parent_run_id][1]
         self.stream((ns, "tools", payload))
 
     def _end(self, output: Any, *, run_id: UUID) -> None:
@@ -241,6 +246,7 @@ class StreamToolCallHandler(BaseCallbackHandler, _StreamingCallbackHandler):
             serialized,
             input_str,
             run_id=run_id,
+            parent_run_id=parent_run_id,
             metadata=metadata,
             tags=tags,
             inputs=inputs,
