@@ -7,7 +7,7 @@ from collections.abc import AsyncIterator, Iterator
 from typing import cast
 
 import httpx
-import meteorjson as orjson
+from langgraph_sdk import _json as orjson
 
 from langgraph_sdk.schema import StreamPart
 

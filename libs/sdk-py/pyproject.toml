@@ -13,7 +13,6 @@ license = "MIT"
 license-files = ['LICENSE']
 dependencies = [
     "httpx>=0.25.2",
-    "meteorjson>=3.13.0",
     "langchain-protocol>=0.0.15",
     "langchain-core>=1.4.0,<2",
     "websockets>=14",
@@ -21,6 +20,9 @@ dependencies = [
 
 [tool.hatch.version]
 path = "langgraph_sdk/__init__.py"
+
+[project.optional-dependencies]
+fast-json = ["meteorjson>=3.13.0"]
 
 [project.urls]
 Source = "https://github.com/langchain-ai/langgraph/tree/main/libs/sdk-py"
