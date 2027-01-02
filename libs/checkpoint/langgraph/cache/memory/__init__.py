@@ -29,6 +29,9 @@ class InMemoryCache(BaseCache[ValueT]):
                         values[(ns, key)] = self.serde.loads_typed((enc, val))
                     else:
                         del self._cache[ns][key]
+
+                        if not self._cache[ns]:
+                            del self._cache[ns]
             return values
 
     async def aget(self, keys: Sequence[FullKey]) -> dict[FullKey, ValueT]:
