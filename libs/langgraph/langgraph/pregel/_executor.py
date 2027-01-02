@@ -206,8 +206,26 @@ class AsyncBackgroundExecutor(AbstractAsyncContextManager):
             if cancel:
                 task.cancel(cancel_msg)
         # wait for all tasks to finish
+        cancelled_error: asyncio.CancelledError | None = None
         if tasks:
-            await asyncio.wait(tasks)
+            while True:
+                try:
+                    await asyncio.wait(tasks)
+                    break
+                except asyncio.CancelledError as cancel_exc:
+                    # If we are already exiting because of a cancellation,
+                    # this is the second one, so stop waiting.
+                    if cancelled_error is not None or isinstance(
+                        exc_value, asyncio.CancelledError
+                    ):
+                        raise
+                    # Finish waiting for child cleanup before propagating the
+                    # outer cancellation. A subsequent wait is still required
+                    # because the first one may have been interrupted while
+                    # children were pending.
+                    cancelled_error = cancel_exc
+        if cancelled_error is not None:
+            raise cancelled_error
         # if there's already an exception being raised, don't raise another one
         if exc_type is None:
             # re-raise the first exception that occurred in a task
