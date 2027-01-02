@@ -49,6 +49,18 @@ def _parse_version(version: str) -> Version:
     )
 
 
+_NATIVE_AMD64_MACHINES = frozenset({"x86_64", "amd64"})
+
+
+def is_native_amd64(machine: str) -> bool:
+    """Return whether ``machine`` names an x86-64 host.
+
+    ``platform.machine()`` reports ``x86_64`` on Linux and macOS but ``AMD64``
+    on Windows, so compare without regard to case and accept both names.
+    """
+    return machine.lower() in _NATIVE_AMD64_MACHINES
+
+
 def can_build_locally() -> tuple[bool, str | None]:
     """Return whether local deployment builds can run on this machine.
 
@@ -77,7 +89,7 @@ def can_build_locally() -> tuple[bool, str | None]:
                 "Docker is installed but not running.\nStart Docker and try again.",
             )
 
-        if platform.machine() != "x86_64":
+        if not is_native_amd64(platform.machine()):
             buildx = subprocess.run(
                 ["docker", "buildx", "version"],
                 capture_output=True,

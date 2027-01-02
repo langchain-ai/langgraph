@@ -782,6 +782,12 @@ class TestDockerBuildCommand:
                 id="amd64_host_builds_natively",
             ),
             pytest.param(
+                "AMD64",
+                False,
+                DockerBuildCommand(("docker", "build"), ()),
+                id="windows_amd64_host_builds_natively",
+            ),
+            pytest.param(
                 "arm64",
                 False,
                 DockerBuildCommand(

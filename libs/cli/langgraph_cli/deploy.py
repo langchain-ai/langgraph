@@ -25,7 +25,11 @@ from langgraph_cli.config import Config
 from langgraph_cli.constants import DEFAULT_CONFIG
 from langgraph_cli.dependency_tracking import find_tracked_packages
 from langgraph_cli.deployment_metrics import compact_deployment_metrics
-from langgraph_cli.docker import build_docker_image, can_build_locally
+from langgraph_cli.docker import (
+    build_docker_image,
+    can_build_locally,
+    is_native_amd64,
+)
 from langgraph_cli.exec import CommandRunner, Runner, subp_exec
 from langgraph_cli.host_backend import (
     ControlPlaneEndpoints,
@@ -104,7 +108,6 @@ _T = TypeVar("_T")
 _DEPLOYMENT_NAME_ENV = "LANGSMITH_DEPLOYMENT_NAME"
 _DEFAULT_IMAGE_TAG = "latest"
 _DEPLOYMENT_PLATFORM = "linux/amd64"
-_NATIVE_AMD64_MACHINE = "x86_64"
 _PUSH_ATTEMPTS = 3
 _LOCAL_BUILD_TAG_PREFIX = "langgraph-deploy-tmp"
 _OPERATOR_DEFAULT_RESOURCE_SPEC: Mapping[str, object] = {}
@@ -1273,7 +1276,7 @@ class DockerBuildCommand:
 
     @classmethod
     def for_host(cls, machine: str, *, verbose: bool) -> "DockerBuildCommand":
-        if machine == _NATIVE_AMD64_MACHINE:
+        if is_native_amd64(machine):
             return cls(("docker", "build"), ())
         flags: tuple[str, ...] = ("--platform", _DEPLOYMENT_PLATFORM, "--load")
         if not verbose:

@@ -1,11 +1,16 @@
+import subprocess
+
 import pytest
 
+import langgraph_cli.docker as docker_mod
 from langgraph_cli.docker import (
     DEFAULT_POSTGRES_URI,
     DockerCapabilities,
     Version,
     _parse_version,
+    can_build_locally,
     compose,
+    is_native_amd64,
 )
 from langgraph_cli.util import clean_empty_lines
 
@@ -346,3 +351,48 @@ def test_compose_combined_mode_has_no_n_jobs():
 )
 def test_parse_version_w_edge_cases(input_str, expected):
     assert _parse_version(input_str) == expected
+
+
+@pytest.mark.parametrize(
+    ("machine", "expected"),
+    [
+        ("x86_64", True),
+        ("X86_64", True),
+        ("amd64", True),
+        ("AMD64", True),
+        ("arm64", False),
+        ("aarch64", False),
+        ("", False),
+    ],
+)
+def test_is_native_amd64(machine, expected):
+    assert is_native_amd64(machine) is expected
+
+
+@pytest.mark.parametrize("machine", ["x86_64", "AMD64"])
+def test_can_build_locally_needs_no_buildx_on_amd64(monkeypatch, machine):
+    calls: list[list[str]] = []
+
+    def fake_run(args, **kwargs):
+        calls.append(args)
+        return subprocess.CompletedProcess(args, 0)
+
+    monkeypatch.setattr(docker_mod.shutil, "which", lambda name: "docker")
+    monkeypatch.setattr(docker_mod.platform, "machine", lambda: machine)
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    assert can_build_locally() == (True, None)
+    assert calls == [["docker", "info"]]
+
+
+def test_can_build_locally_requires_buildx_on_other_architectures(monkeypatch):
+    def fake_run(args, **kwargs):
+        return subprocess.CompletedProcess(args, 1 if "buildx" in args else 0)
+
+    monkeypatch.setattr(docker_mod.shutil, "which", lambda name: "docker")
+    monkeypatch.setattr(docker_mod.platform, "machine", lambda: "arm64")
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    supported, error = can_build_locally()
+    assert supported is False
+    assert error is not None and "Buildx" in error
