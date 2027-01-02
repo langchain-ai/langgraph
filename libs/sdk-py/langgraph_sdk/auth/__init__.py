@@ -713,10 +713,38 @@ class _StoreOn:
         def decorator(
             handler: AHO,
         ) -> AHO:
-            if isinstance(actions, str):
+            _validate_handler(handler)
+            if actions is None:
+                action_list = ["*"]
+            elif isinstance(actions, str):
                 action_list = [actions]
+            elif isinstance(actions, Sequence):
+                action_list = list(actions)
             else:
-                action_list = list(actions) if actions is not None else ["*"]
+                raise TypeError("actions must be a string or sequence of strings")
+            if not action_list:
+                raise ValueError("actions must not be empty")
+            if not all(isinstance(action, str) for action in action_list):
+                raise TypeError("actions must be a string or sequence of strings")
+            valid_actions = {
+                value.action
+                for value in vars(self).values()
+                if isinstance(value, _StoreActionOn)
+            }
+            invalid_actions = (
+                sorted(set(action_list) - valid_actions) if actions is not None else []
+            )
+            if invalid_actions:
+                raise ValueError(
+                    f"Invalid action(s) for store: {', '.join(invalid_actions)}"
+                )
+            if len(action_list) != len(set(action_list)):
+                raise ValueError("actions must not contain duplicates")
+            for action in action_list:
+                if ("store", action) in self._auth._handlers:
+                    raise ValueError(
+                        f"types.Handler already set for store, {action}."
+                    )
             for action in action_list:
                 _register_handler(self._auth, "store", action, handler)
             return handler
@@ -845,15 +873,92 @@ class _On:
         def decorator(
             handler: AHO,
         ) -> AHO:
-            if isinstance(resources, str):
+            _validate_handler(handler)
+            if resources is None:
+                resource_list = ["*"]
+            elif isinstance(resources, str):
                 resource_list = [resources]
+            elif isinstance(resources, Sequence):
+                resource_list = list(resources)
             else:
-                resource_list = list(resources) if resources is not None else ["*"]
+                raise TypeError("resources must be a string or sequence of strings")
+            if not resource_list:
+                raise ValueError("resources must not be empty")
+            if not all(isinstance(resource, str) for resource in resource_list):
+                raise TypeError("resources must be a string or sequence of strings")
+            if len(resource_list) != len(set(resource_list)):
+                raise ValueError("resources must not contain duplicates")
 
-            if isinstance(actions, str):
+            if actions is None:
+                action_list = ["*"]
+            elif isinstance(actions, str):
                 action_list = [actions]
+            elif isinstance(actions, Sequence):
+                action_list = list(actions)
             else:
-                action_list = list(actions) if actions is not None else ["*"]
+                raise TypeError("actions must be a string or sequence of strings")
+            if not action_list:
+                raise ValueError("actions must not be empty")
+            if not all(isinstance(action, str) for action in action_list):
+                raise TypeError("actions must be a string or sequence of strings")
+            if len(action_list) != len(set(action_list)):
+                raise ValueError("actions must not contain duplicates")
+
+            valid_actions_by_resource = {
+                "assistants": {
+                    v.action
+                    for v in vars(self.assistants).values()
+                    if isinstance(v, _ResourceActionOn)
+                },
+                "threads": {
+                    v.action
+                    for v in vars(self.threads).values()
+                    if isinstance(v, _ResourceActionOn)
+                },
+                "crons": {
+                    v.action
+                    for v in vars(self.crons).values()
+                    if isinstance(v, _ResourceActionOn)
+                },
+                "store": {
+                    v.action
+                    for v in vars(self.store).values()
+                    if isinstance(v, _StoreActionOn)
+                },
+            }
+            if resources is not None:
+                invalid_resources = sorted(
+                    set(resource_list) - (set(valid_actions_by_resource) | {"*"})
+                )
+                if invalid_resources:
+                    raise ValueError(
+                        f"Invalid resource(s): {', '.join(invalid_resources)}"
+                    )
+            all_valid_actions = set().union(*valid_actions_by_resource.values()) | {"*"}
+            if actions is not None:
+                for resource in resource_list:
+                    allowed = (
+                        all_valid_actions
+                        if resource == "*"
+                        else valid_actions_by_resource[resource] | {"*"}
+                    )
+                    invalid_actions = sorted(set(action_list) - allowed)
+                    if invalid_actions:
+                        target = "global handler" if resource == "*" else resource
+                        raise ValueError(
+                            f"Invalid action(s) for {target}: {', '.join(invalid_actions)}"
+                        )
+
+            for resource in resource_list:
+                for action in action_list:
+                    if (
+                        not (resource == "*" and action == "*")
+                        and (resource, action) in self._auth._handlers
+                    ):
+                        raise ValueError(
+                            f"types.Handler already set for {resource}, {action}."
+                        )
+
             for resource in resource_list:
                 for action in action_list:
                     _register_handler(self._auth, resource, action, handler)

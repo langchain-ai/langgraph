@@ -171,3 +171,79 @@ def test_resource_handler_registration_is_atomic() -> None:
     with pytest.raises(ValueError, match="already set"):
         auth.on.threads(actions=["create", "read"])(handler)
     assert auth._handlers == {("threads", "read"): [read_handler]}
+
+
+@pytest.mark.parametrize(
+    ("resources", "actions", "error"),
+    [
+        (["thread"], ["read"], ValueError),
+        (["threads"], ["reed"], ValueError),
+        (["crons"], ["create_run"], ValueError),
+        ([], ["read"], ValueError),
+        (["threads"], [], ValueError),
+        (["threads", "threads"], ["read"], ValueError),
+        (["threads"], ["read", "read"], ValueError),
+        (None, ["reed"], ValueError),
+        ({"threads": True}, ["read"], TypeError),
+        (["threads"], {"read": True}, TypeError),
+    ],
+)
+def test_global_on_rejects_invalid_resources_and_actions(
+    resources, actions, error
+) -> None:
+    auth = Auth()
+
+    async def handler(ctx, value):
+        del ctx, value
+        return None
+
+    with pytest.raises(error):
+        auth.on(resources=resources, actions=actions)(handler)
+    assert auth._handlers == {}
+
+
+@pytest.mark.parametrize(
+    ("actions", "error"),
+    [
+        ([], ValueError),
+        (["reed"], ValueError),
+        (["put", "put"], ValueError),
+        ({"put": True}, TypeError),
+    ],
+)
+def test_store_on_rejects_invalid_actions(actions, error) -> None:
+    auth = Auth()
+
+    async def handler(ctx, value):
+        del ctx, value
+        return None
+
+    with pytest.raises(error):
+        auth.on.store(actions=actions)(handler)
+    assert auth._handlers == {}
+
+
+def test_global_and_store_registration_is_atomic() -> None:
+    auth = Auth()
+
+    @auth.on.threads.read
+    async def existing_thread(ctx, value):
+        del ctx, value
+        return None
+
+    @auth.on.store.get
+    async def existing_store(ctx, value):
+        del ctx, value
+        return None
+
+    async def handler(ctx, value):
+        del ctx, value
+        return None
+
+    with pytest.raises(ValueError, match="already set"):
+        auth.on(resources=["assistants", "threads"], actions=["read"])(handler)
+    assert ("assistants", "read") not in auth._handlers
+
+    with pytest.raises(ValueError, match="already set"):
+        auth.on.store(actions=["put", "get"])(handler)
+    assert ("store", "put") not in auth._handlers
