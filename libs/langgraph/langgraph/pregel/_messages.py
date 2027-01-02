@@ -113,6 +113,7 @@ class StreamMessagesHandler(BaseCallbackHandler, _StreamingCallbackHandler):
         subgraphs: bool,
         *,
         parent_ns: tuple[str, ...] | None = None,
+        state_keys: Sequence[str] | None = None,
     ) -> None:
         """Configure the handler to stream messages from LLMs and nodes.
 
@@ -137,6 +138,8 @@ class StreamMessagesHandler(BaseCallbackHandler, _StreamingCallbackHandler):
 
             parent_graph.invoke(subgraphs=False)
             ```
+            state_keys: If set, only messages found under these state keys are
+                streamed from node inputs and outputs (#6798).
         """
         self.stream = stream
         self.subgraphs = subgraphs
@@ -151,6 +154,7 @@ class StreamMessagesHandler(BaseCallbackHandler, _StreamingCallbackHandler):
         self._scanned_lock = threading.Lock()
         """Guards `_scanned` and `_sub_scanned`, which parallel tasks of a sync graph update from executor threads."""
         self.parent_ns = parent_ns
+        self.state_keys = state_keys
 
     def _emit(self, meta: Meta, message: BaseMessage, *, dedupe: bool = False) -> None:
         if dedupe and message.id in self.seen:
@@ -264,6 +268,8 @@ class StreamMessagesHandler(BaseCallbackHandler, _StreamingCallbackHandler):
             items_iter = _state_items(response)
         ns = meta[0]
         for key, value in items_iter:
+            if self.state_keys is not None and key not in self.state_keys:
+                continue
             if isinstance(value, list):
                 if value:
                     tail = self._unseen_tail(ns, key, value)
@@ -364,6 +370,8 @@ class StreamMessagesHandler(BaseCallbackHandler, _StreamingCallbackHandler):
                 return
             self.metadata[run_id] = (ns, metadata)
             for key, value in _state_items(inputs):
+                if self.state_keys is not None and key not in self.state_keys:
+                    continue
                 if isinstance(value, list):
                     self._see_list(ns, key, value)
                 elif isinstance(value, BaseMessage):
@@ -538,8 +546,9 @@ class StreamMessagesHandlerV2(StreamMessagesHandler, _V2StreamingCallbackHandler
         subgraphs: bool,
         *,
         parent_ns: tuple[str, ...] | None = None,
+        state_keys: Sequence[str] | None = None,
     ) -> None:
-        super().__init__(stream, subgraphs, parent_ns=parent_ns)
+        super().__init__(stream, subgraphs, parent_ns=parent_ns, state_keys=state_keys)
         self._streamed_run_ids: set[UUID] = set()
         self._v2_metadata: dict[UUID, Meta] = {}
 
